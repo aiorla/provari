@@ -3,22 +3,47 @@
 This guide explains every command and option of provari. For what provari
 is and a quick start, see the [README](README.md).
 
+- [Games](#games)
 - [Proving a position](#proving-a-position)
 - [Searching many positions](#searching-many-positions)
 - [Checking proofs](#checking-proofs)
 - [Exploring a proof](#exploring-a-proof)
 - [Making a proof smaller](#making-a-proof-smaller)
 - [UCI](#uci)
+- [Evaluating positions](#evaluating-positions)
 - [Proof files](#proof-files)
 - [The browser build](#the-browser-build)
 - [The benchmark](#the-benchmark)
 
+## Games
+
+provari searches Atomic by default. `--variant chess`, `chess960`,
+`3check` (Three-check) or `crazyhouse` names another game for `prove`, `bench`,
+`check` and `eval`; `line` and `refine` read the game from the proof, and
+`uci` from `UCI_Variant`. Every game follows Lichess's rules. The
+tablebases and the provability model are Atomic's alone. Each game's
+search is guided by its network: Atomic's by provari's network and model,
+chess, Three-check, Crazyhouse and Antichess by varifish's network for the
+game, and Chess960 by chess's, each taken by its name from the working
+directory or next to the program, where `fetch.sh` puts them (`--network
+FILE` names another); `--guide hand` searches without. Antichess is played
+by `uci`; its other commands need a build with
+`--features antichess-tablebases`.
+
+Chess960 is chess but for castling, from the king's and its rook's own
+squares: its FEN writes the rights as X-FEN or Shredder-FEN does (`HAha`
+for the rooks' files), and its proofs keep the FEN as their root. Chess
+and the other games castle only with the king on the e-file and the rooks
+in the corners, and drop any other rights a FEN gives.
+
 ## Proving a position
 
-In a win, every line ends with the defender's king exploded or mated, or in a
-position that the tablebases score as won. provari follows Lichess's Atomic
-rules with the 50-move rule, and one rule of its own: no line of a proof may
-repeat a position. Any win counts; `--shorten` looks for shorter ones.
+In a win, every line ends as the game does for the defender: in Atomic, its
+king exploded or mated, or a position that the tablebases score as won; in
+Three-check, mated or checked a third time; in Antichess, with no piece or
+move left. provari follows Lichess's rules with the 50-move rule, and one
+rule of its own: no line of a proof may repeat a position. Any win counts;
+`--shorten` looks for shorter ones.
 
 `provari prove` says what it found: a win with its length and a longest line,
 or that there is none, or, when its budget runs out first, the line the search
@@ -51,6 +76,7 @@ without `--progress` a search keeps none.
 
 | Option | Default | What it does |
 |---|---|---|
+| `--variant V` | `atomic` | The game: `atomic`, `chess`, `chess960`, `3check` or `crazyhouse`. |
 | `--seconds S` | 10 | The time budget. |
 | `--nodes N` | none | A node budget; with `--seconds`, whichever comes first. |
 | `--memory MB` | from the budget | Each search's memory: 192 MB for 10 s, 1.5 GB for 60 s. |
@@ -61,15 +87,13 @@ without `--progress` a search keeps none.
 | `--shorten` | off | After a win, looks for shorter ones within the budget. |
 | `--tablebases DIR` | none | The tablebases' folders, separated by `:` (`;` on Windows). |
 | `--proofs PATH` | none | Where to write the proof (for `bench`, a folder). |
-| `--out PATH` | | Where `bench` and `convert` write. |
+| `--out PATH` | | Where `bench` writes. |
 | `--workers N` | 1 | Searches, checks or conversions at a time. |
 | `--progress S` | 1 for the status line, else none | How often a search reports its progress, in seconds; 0 for never. |
 | `--json` | off | Prints the result, and the progress, as JSON. |
 | `--guide model\|network\|hand\|none` | the strongest available | What guides the search. |
-| `--model FILE`, `--network FILE` | built in | Another model or network. A network is in Atomic-Stockfish's format (legacy Atomic V1) or one of varifish's for Atomic (SFNNv20) pruned for provari, as the releases carry; a model is fitted to one network. |
-| `--no-eval` | | The same as `--guide none`. |
+| `--model FILE`, `--network FILE` | the game's own, by name in the working directory or next to the program | Another model or network. Atomic's network is one of varifish's (SFNNv20) pruned for provari, from provari's `networks` release, and a model is fitted to one network; another game's network is varifish's for it, from varifish's `networks` release. `data/networks.txt` names each game's, and `fetch.sh` downloads them; a search without its own says where to download it and goes with the hand-crafted guide. |
 | `--seed S` | 0 | Varies the search, deterministically. |
-| `--search dfpn\|exhaustive` | `dfpn` | Proof-number search, or a plain win-in-N search as a baseline. |
 
 ## Searching many positions
 
@@ -90,15 +114,19 @@ the rules of [shakmaty](https://github.com/niklasf/shakmaty) and none of the
 search's code. It prints a JSON line for each proof with `valid`: true,
 false, or null when it cannot check it (tablebases missing, or past its
 limits, such as `--seconds S` per proof). It exits with 1 unless every proof
-is valid. `--compact-only` refuses proofs in JSON lines. A check walks at
-most 20 million positions, some 10 GB; for larger proofs, `--memory MB` sets
+is valid. It reads every game's proofs, and `--variant V` also refuses one
+of another game; `--tablebases DIR` gives it Atomic's tables, for the
+proofs whose lines end at them. A valid proof's line gives the 50-move
+counter its root may go up to and still be won (`highest_counter`). A check
+walks at most 20 million positions, some 10 GB; for larger proofs, `--memory MB` sets
 the memory its walks may take, 2,000 positions a MB, shared among
 `--workers`.
 
 ## Exploring a proof
 
 `provari line PROOF [MOVES]` shows, after the moves given (SAN or UCI), the
-proof's move, every defence with the moves it lasts, and a longest line.
+proof's move, every defence with the moves it lasts, and a longest line. It
+reads every game's proofs; `--tablebases DIR` gives it Atomic's tables.
 `--pgn FILE` writes the proof's tree for a PGN viewer, and `--until N` stops
 its lines once the proof wins within N moves, which keeps the tree small.
 
@@ -111,15 +139,20 @@ holds and shrinks. `--nodes N`, `--seconds S` or both budget all its
 searches together; nodes alone repeat a run exactly. `--objective size`, the
 default, makes the proof's tree smaller, its positions counted along every
 line; `--objective positions` the distinct positions it lists. It reads
-proofs in the compact format, from either side's move, or in JSON lines,
-writes them in the compact format, and prints what changed as a JSON line.
-The searches take `--tablebases`, `--network`, `--model`, `--guide` and
-`--seed` as `prove` does. Check the refined proof like any other.
+every game's proofs, from either side's move, searches with the game's own
+search, writes them again, and prints what changed as a JSON line. The
+searches take the game's options as `prove` does: `--seed`, `--network`
+for every game but Antichess, and for Atomic also `--tablebases`, `--model`
+and `--guide`. Check the refined proof like any other.
 
 ## UCI
 
-`provari uci` makes provari an Atomic engine for chess GUIs. Each `go`
-searches for a win as `provari prove` does, limited by `mate N`, `nodes`,
+`provari uci` makes provari an engine for chess GUIs, of the game that
+`UCI_Variant` names: `atomic`, `chess`, `chess960`, `3check`,
+`crazyhouse` or `antichess`, chess with `UCI_Chess960` on being Chess960,
+as GUIs ask for it. `--variant V` sets its first game, and `--network FILE` guides
+that game alone; every other game takes its own network, as `prove` does.
+Each `go` searches for a win as `provari prove` does, limited by `mate N`, `nodes`,
 `movetime` or the clock, or with `infinite` until `stop`. A win is reported
 as a mate (`score mate N`), or as a tablebase win (`score cp`, 20000 less the
 line's plies) when its lines may end in the tablebases, which under `mate N`
@@ -138,31 +171,55 @@ proof number and the line as `provari prove` shows them, in an
 | `Attacker` | `Mover` | Whose win to search for: `Mover`, `White` or `Black`. |
 | `Shorten` | false | After a win, looks for shorter ones and reports each. |
 | `UCI_ShowCurrLine` | false | Sends the line being searched (`currline`). |
-| `UCI_Variant` | `atomic` | `atomic` only. |
+| `UCI_Chess960` | false | Plays Chess960 where `UCI_Variant` is chess, and writes every castling as the king's move to its rook's square, as Chess960's GUIs read it. |
+| `UCI_Variant` | `atomic`, or `--variant`'s | The game: `atomic`, `chess`, `chess960`, `3check`, `crazyhouse` or `antichess`. |
+
+## Evaluating positions
+
+`provari eval [--variant V] NETWORK < FENS` reads a FEN a line and prints the
+network's evaluation of each for the side to move. Atomic's network is read
+pruned for provari or whole; chess's, Three-check's and Crazyhouse's are
+varifish's, whole.
 
 ## Proof files
 
-Proofs are written in the compact format of [FORMAT.md](FORMAT.md): only the
-attacker's moves, compressed, as the checker generates the defences itself.
-A proof file named `*.jsonl` is written in JSON lines instead, readable but
-some 600 times larger, which `provari convert` turns into the compact format.
+Every game's proofs are written in the format of [FORMAT.md](FORMAT.md),
+version 2, as `NAME.pvr`: only the attacker's moves, compressed, as the
+checker generates the defences itself. Version 1, Atomic's alone up to
+provari 0.5.0, is read no longer.
 
 ## The browser build
 
-For the browser, `web/build.sh [--tablebases DIR] [OUT]` builds the
-WebAssembly version into `web/dist` (or OUT), with `web/worker.js`, which
-runs it in a page's worker and a search's other threads in workers of their
-own, and the data it loads, the tables in a folder named after their
-contents, which the worker fetches all at once when a proof or a search
-first needs them. Its threads share memory, which browsers allow
-only on a cross-origin isolated page (served with
+For the browser, `web/build.sh` builds the WebAssembly version into
+`web/dist` (or the folder given last), with `web/worker.js`, which runs it in
+a page's worker and a search's other threads in workers of their own. One
+module proves every game; a page's worker loads one game (`load`'s `game`,
+Atomic by default) and the files the build gives it:
+
+```sh
+web/build.sh --network atomic=data/network.nnue --model data/model.json \
+    --tablebases DIR \
+    --network chess=CHESS.nnue --network chess960=CHESS.nnue \
+    --network 3check=3CHECK.nnue --network crazyhouse=CRAZYHOUSE.nnue \
+    [--share DIR]... [OUT]
+```
+
+Atomic's network and model, as `prove` takes them, and the 3-4 piece tables
+from DIR, in a folder named after their contents, which the worker fetches
+all at once when a proof or a search first needs them; and for chess,
+Chess960 (chess's network), Three-check, Crazyhouse and Antichess,
+varifish's network for the game, whose search it guides, as `--network` does. A game without a network is searched without
+one. With `--share DIR`, a folder served beside the build's (varifish's build
+for a game, say), a file whose bytes are already there is named there rather
+than copied, so that a browser fetches it once for both. `manifest.json`
+names each game's files under `games`. The threads share memory, which
+browsers allow only on a cross-origin isolated page (served with
 `Cross-Origin-Opener-Policy: same-origin` and
-`Cross-Origin-Embedder-Policy: require-corp`). It needs the network and the
-model in `data/`, clang for zstd's C code,
-`rustup target add wasm32-wasip1-threads` and
+`Cross-Origin-Embedder-Policy: require-corp`). The build needs clang for
+zstd's C code, `rustup target add wasm32-wasip1-threads` and
 `rustup component add llvm-tools`. `node web/compare.mjs` checks the browser
-build against the native one, with the worker running in Node
-(`web/node.mjs`).
+build against the native one for every game it has, with the worker running
+in Node (`web/node.mjs`).
 
 ## The benchmark
 

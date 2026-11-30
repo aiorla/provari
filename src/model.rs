@@ -203,7 +203,6 @@ fn dot(weights: &[f32; LAYER], layer: &Transformed) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::{LAYER, dot};
-    use crate::nnue::Transformed;
     use crate::nnue::tests::Random;
 
     /// The dot product over all 1024 terms.
@@ -231,9 +230,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .try_into()
                 .unwrap();
-            let halves = random.halves(trial as u64 % 101);
-            let mut layer = Transformed::default();
-            layer.fill([&halves[0], &halves[1]]);
+            let layer = random.layer(trial as u64 % 101);
             let expected = dense(&weights, &layer.values);
             assert_eq!(
                 dot(&weights, &layer).to_bits(),

@@ -1,7 +1,8 @@
 //! Depth-first proof-number search (df-pn, Nagai 2002) for wins in chess
-//! variants: the search itself, which every variant shares, and the
-//! `Variant` trait, through which a variant says what it alone knows. Atomic
-//! is the variant provari proves (`atomic`).
+//! variants: the search itself, which every variant shares. A variant is a
+//! game's rules (`chess::Rules`), which say what it alone knows and where
+//! its search departs from the common one (`chess`); Atomic's departs most
+//! (`atomic`).
 //!
 //! Every position has a proof number, how many unsettled leaves must still be
 //! won to win it, and a disproof number, how many must fail to refute it. The
@@ -70,6 +71,7 @@
 //! search's time, so a search keeps its line only while it reports, or when
 //! asked (`keep_line`).
 
+use std::cmp::Reverse;
 use std::collections::TryReserveError;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -79,7 +81,9 @@ use crate::clock::Instant;
 
 use shakmaty::Color;
 
+use self::chess::{Shared, State};
 use crate::board::{Move, Position};
+use crate::chess::{Play, Rules};
 use crate::model::FEATURES;
 use crate::pause::Pause;
 use crate::proofs::{Proof, Proofs};
@@ -87,7 +91,7 @@ use crate::search::Status;
 use crate::table::{self, Known, Table};
 use crate::variant;
 
-const INFINITY: u32 = 1 << 30;
+pub(crate) const INFINITY: u32 = 1 << 30;
 
 /// The highest 50-move counter at which the game goes on.
 const LAST: u32 = 99;
@@ -121,11 +125,13 @@ const SPREAD: u64 = 1;
 /// times as fast as a read after every child.
 const REFRESH_AFTER: u64 = 16;
 
-#[cfg(feature = "antichess")]
-pub mod antichess;
 mod atomic;
+pub mod chess;
+mod guide;
+mod network;
 
 pub use atomic::Guide;
+pub use network::Networked;
 
 /// What the search needs of a variant's board: its own board, built for
 /// speed, whose moves fit in 16 bits as `Move` holds them.
@@ -146,118 +152,14 @@ pub trait Board: Clone + Send + Sync {
     fn pieces(&self) -> u32;
     /// A legal move in UCI's notation.
     fn uci(&self, m: Move) -> String;
+    /// A legal move's place among `PIECE_TO` by the piece that moves, or is
+    /// dropped, and its destination: where the history of moves counts it.
+    fn piece_to(&self, m: Move) -> usize;
 }
 
-/// What a variant tells the search, as a type parameter of it (`Dfpn`): its
-/// positions, the state each search thread keeps for it, and what the search
-/// asks of it while it searches. Each function that takes the search is
-/// called at one place of `Dfpn::mid` or `Dfpn::solve`, and may read and
-/// change the search as `mid` would there.
-pub trait Variant: Sized + 'static {
-    /// A position as the program reads it, from shakmaty.
-    type Root: shakmaty::Position;
-    /// A position as the search plays it.
-    type Board: Board;
-    /// The 1+ε trick's ε, as its inverse: a child may run until it is this
-    /// share dearer than the second best (`widen`).
-    const EPSILON: u32;
-
-    /// What every thread of a search shares and reads, such as the guide
-    /// and the tablebases.
-    type Shared<'a>: Copy + Send;
-    /// What each thread keeps for the variant as it searches, which a
-    /// helper thread hands back as it ends (`gather`).
-    type State<'a>: Send;
-
-    /// A thread's state, from what the threads share.
-    fn state(shared: Self::Shared<'_>) -> Self::State<'_>;
-
-    /// What the threads share, from a thread's state.
-    fn shared<'a>(state: &Self::State<'a>) -> Self::Shared<'a>;
-
-    /// The search's board of a position.
-    fn board(root: &Self::Root) -> Self::Board;
-
-    /// How a root has ended for `attacker`, if it has.
-    fn status(root: &Self::Root, attacker: Color) -> Status;
-
-    /// Scores a position's moves into `children`, with `remaining` attacker
-    /// moves left, and returns the step its evaluation scaled their
-    /// starting numbers by, which a group opened later reuses.
-    fn children(
-        search: &mut Dfpn<'_, Self>,
-        pos: &Self::Board,
-        attacking: bool,
-        remaining: u32,
-        children: &mut Vec<Child>,
-    ) -> Option<f32>;
-
-    /// After a position's children are scored, `fresh` when the table knew
-    /// nothing of it: what the variant learns from them all at once.
-    fn scored(
-        search: &mut Dfpn<'_, Self>,
-        pos: &Self::Board,
-        attacking: bool,
-        fresh: bool,
-        remaining: u32,
-        children: &mut [Child],
-    );
-
-    /// The value of a position with no legal move.
-    fn no_moves(search: &mut Dfpn<'_, Self>, pos: &Self::Board) -> Value;
-
-    /// Scores the moves a group held into `children`, after the others, as
-    /// `children` would have with this `step`.
-    fn open_group(
-        search: &mut Dfpn<'_, Self>,
-        pos: &Self::Board,
-        remaining: u32,
-        children: &mut Vec<Child>,
-        step: Option<f32>,
-    );
-
-    /// After the defence `children[best]`, which leads to `next`, is proven.
-    fn defence_proven(
-        search: &mut Dfpn<'_, Self>,
-        pos: &Self::Board,
-        next: &Self::Board,
-        best: usize,
-        remaining: u32,
-        children: &mut [Child],
-    );
-
-    /// After the defence `m` refuted the position.
-    fn refuted(search: &mut Dfpn<'_, Self>, pos: &Self::Board, m: Move);
-
-    /// Records a proven position: attacking, through the shortest winning
-    /// move; defending, through every defence.
-    fn record_proof(
-        search: &mut Dfpn<'_, Self>,
-        pos: &Self::Board,
-        hash: u64,
-        children: &[Child],
-        attacking: bool,
-    );
-
-    /// The proof of a won position whose proof is not kept, because it comes
-    /// out the same whenever it is worked out again.
-    fn recomputed(search: &Dfpn<'_, Self>, pos: &Self::Board) -> Option<Proof>;
-
-    /// Whether `m` wins at once, as the table's notes of mates in one say,
-    /// in a position the table notes one for.
-    fn mates_with(search: &Dfpn<'_, Self>, pos: &Self::Board, m: Move) -> bool;
-
-    /// Takes in a helper thread's state once its part of a search together
-    /// ends (`search_together`), into the state of the thread that started
-    /// it: for what the variant counts over every thread.
-    #[inline(always)]
-    fn gather<'a>(_state: &mut Self::State<'a>, _helper: Self::State<'a>) {}
-
-    /// Resets the variant's per-thread search state when `Dfpn::clear` forgets
-    /// the search's tables between solves.
-    #[inline(always)]
-    fn clear(_state: &mut Self::State<'_>) {}
-}
+/// How many places `Board::piece_to` tells apart: a piece's code, 1 to 6 or
+/// 0 for none, and a square.
+pub const PIECE_TO: usize = 7 * 64;
 
 /// Where progress lines go instead of standard error.
 pub type ProgressSink = Box<dyn FnMut(&serde_json::Value)>;
@@ -315,7 +217,12 @@ impl<P: Board> Sampler<P> {
         }
     }
 
-    /// Reservoir sampling, for each side apart.
+    /// Reservoir sampling, for each side apart. Inlined where the search
+    /// expands a position, as the compiler did by itself before one driver
+    /// ran every game's search: with a call there, Atomic searched 0.5%
+    /// slower on an M2 in each of the five builds timed, and as fast as
+    /// before in the two with this.
+    #[inline(always)]
     fn offer(&mut self, pos: &P, attacking: bool, depth: usize) {
         if depth > self.max_depth || (pos.pieces() as usize) < self.min_pieces {
             return;
@@ -338,8 +245,8 @@ impl<P: Board> Sampler<P> {
 
 #[derive(Clone, Copy, Default)]
 pub struct Numbers {
-    proof: u32,
-    disproof: u32,
+    pub(crate) proof: u32,
+    pub(crate) disproof: u32,
 }
 
 const WON: Numbers = Numbers {
@@ -474,9 +381,9 @@ impl Drop for Part<'_> {
 }
 
 /// What a thread that helps a search takes from it: all but its own state.
-struct Settings<'a, V: Variant> {
+struct Settings<'a, V: Rules> {
     attacker: Color,
-    variant: V::Shared<'a>,
+    variant: Shared<'a, V>,
     deadline: Instant,
     stop: Option<&'a AtomicBool>,
     limit: u64,
@@ -487,18 +394,18 @@ struct Settings<'a, V: Variant> {
 }
 
 // By hand, as a derive would ask the variant itself to be `Copy`.
-impl<V: Variant> Clone for Settings<'_, V> {
+impl<V: Rules> Clone for Settings<'_, V> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<V: Variant> Copy for Settings<'_, V> {}
+impl<V: Rules> Copy for Settings<'_, V> {}
 
-pub struct Dfpn<'a, V: Variant = variant::Atomic> {
+pub struct Dfpn<'a, V: Rules = variant::Atomic> {
     attacker: Color,
     /// What this thread keeps for the variant.
-    var: V::State<'a>,
+    var: State<'a, V>,
     /// The table and the proofs, which other threads may share.
     store: Arc<Store>,
     /// Whether other threads search with this one, sharing its store.
@@ -573,7 +480,7 @@ pub struct Dfpn<'a, V: Variant = variant::Atomic> {
     checked: u64,
 }
 
-impl<'a, V: Variant> Dfpn<'a, V> {
+impl<'a, V: Rules> Dfpn<'a, V> {
     /// A search for `attacker`'s wins, with a table and proofs of these
     /// megabytes, for `threads` threads that search together, sharing the
     /// table and the proofs: this search is one of them, and starts the
@@ -581,7 +488,7 @@ impl<'a, V: Variant> Dfpn<'a, V> {
     /// memory cannot be had, as a browser may refuse it.
     fn with_threads(
         attacker: Color,
-        variant: V::Shared<'a>,
+        variant: Shared<'a, V>,
         deadline: Instant,
         (table_mb, proofs_mb): (usize, usize),
         threads: usize,
@@ -621,7 +528,7 @@ impl<'a, V: Variant> Dfpn<'a, V> {
     fn with_store(store: Arc<Store>, settings: Settings<'a, V>) -> Dfpn<'a, V> {
         Dfpn {
             attacker: settings.attacker,
-            var: V::state(settings.variant),
+            var: State::new(settings.variant),
             together: store.threads > 1,
             filtering: store.table.filtering(),
             store,
@@ -666,7 +573,7 @@ impl<'a, V: Variant> Dfpn<'a, V> {
     fn settings(&self) -> Settings<'a, V> {
         Settings {
             attacker: self.attacker,
-            variant: V::shared(&self.var),
+            variant: self.var.shared(),
             deadline: self.deadline,
             stop: self.stop,
             limit: self.limit,
@@ -680,6 +587,11 @@ impl<'a, V: Variant> Dfpn<'a, V> {
     /// Searches for a win of `attacker`, who need not be the side to move.
     pub fn set_attacker(&mut self, attacker: Color) {
         self.attacker = attacker;
+    }
+
+    /// The side whose win the search looks for.
+    pub fn attacker(&self) -> Color {
+        self.attacker
     }
 
     /// Perturbs the search: each position's step moves by up to 1% either
@@ -755,7 +667,7 @@ impl<'a, V: Variant> Dfpn<'a, V> {
     }
 
     /// How many attacker moves the proven win takes, if one is found in time.
-    pub fn solve(&mut self, root: &V::Root) -> Option<u32> {
+    pub fn solve(&mut self, root: &V::Pos) -> Option<u32> {
         self.line_len = 0;
         self.root_moves.clear();
         self.peak = 0;
@@ -764,7 +676,7 @@ impl<'a, V: Variant> Dfpn<'a, V> {
         // settled here, for the attacker as set.
         match V::status(root, self.attacker) {
             Status::Won => {
-                self.add_proof(V::board(root).hash(), Proof::FINISHED);
+                self.add_proof(V::Board::of(root).hash(), Proof::FINISHED);
                 self.root_numbers = Some((0, INFINITY));
                 return Some(0);
             }
@@ -775,7 +687,7 @@ impl<'a, V: Variant> Dfpn<'a, V> {
             Status::Open => {}
         }
         self.root_attacking = shakmaty::Position::turn(root) == self.attacker;
-        let root = V::board(root);
+        let root = V::Board::of(root);
         self.line_root = Some(root.clone());
         let numbers = if self.together {
             self.search_together(&root)
@@ -830,7 +742,7 @@ impl<'a, V: Variant> Dfpn<'a, V> {
             // build's next spawn may wait for (web/worker.js).
             for helper in helpers {
                 match helper.join() {
-                    Ok((_, state)) => V::gather(&mut self.var, state),
+                    Ok((_, state)) => self.var.gather(state),
                     Err(panic) => std::panic::resume_unwind(panic),
                 }
             }
@@ -880,7 +792,7 @@ impl<'a, V: Variant> Dfpn<'a, V> {
     /// shorter win exists.
     pub fn shorten(
         &mut self,
-        root: &V::Root,
+        root: &V::Pos,
         mut length: u32,
         mut improved: impl FnMut(&Self, u32),
     ) -> Shortening {
@@ -952,7 +864,7 @@ impl<'a, V: Variant> Dfpn<'a, V> {
         self.stopped = false;
         self.mates_dropped = None;
         self.root_numbers = None;
-        V::clear(&mut self.var);
+        self.var.clear();
     }
 
     /// The proofs kept, and the most the proofs' memory takes.
@@ -1016,7 +928,7 @@ impl<'a, V: Variant> Dfpn<'a, V> {
             self.buffers.resize_with(level + 1, Vec::new);
         }
         let mut children = std::mem::take(&mut self.buffers[level]);
-        let step = V::children(self, pos, attacking, remaining, &mut children);
+        let step = self.score(pos, attacking, remaining, &mut children);
         V::scored(
             self,
             pos,
@@ -1058,11 +970,11 @@ impl<'a, V: Variant> Dfpn<'a, V> {
             {
                 break (value, best);
             }
-            if children[best].group {
+            if V::GROUP.is_some() && children[best].group {
                 children.swap_remove(best);
                 opened = Some(children.len());
                 self.path.pop();
-                V::open_group(self, pos, remaining, &mut children, step);
+                self.open(pos, remaining, &mut children, step);
                 self.path.push(hash);
                 continue;
             }
@@ -1107,8 +1019,8 @@ impl<'a, V: Variant> Dfpn<'a, V> {
             }
         };
         self.path.pop();
-        if !attacking && value.numbers.disproof == 0 {
-            V::refuted(self, pos, children[best].m);
+        if V::HISTORY && !attacking && value.numbers.disproof == 0 {
+            self.credit(pos, children[best].m, false);
         }
         // Repeating this position, or one after it, refutes it on any line.
         let value = if value.cycle >= depth {
@@ -1239,6 +1151,7 @@ impl<'a, V: Variant> Dfpn<'a, V> {
     /// 50-move counter is `counter`: their children's counters are at most one
     /// more, so only the line's positions that many plies back, with the
     /// children's side to move, could repeat.
+    #[inline(always)]
     fn mark_repetitions(&mut self, counter: u32) {
         self.repetitions = [0; 16];
         let len = self.path.len();
@@ -1492,7 +1405,7 @@ impl<'a, V: Variant> Dfpn<'a, V> {
     /// moves, where nothing is dropped: a longer proof a position keeps could
     /// then stand in for its short one and pass the limit.
     fn drop_short(&mut self) -> bool {
-        if self.most.is_some() {
+        if !V::DROPS_SHORT || self.most.is_some() {
             return false;
         }
         if self.together {
@@ -1755,6 +1668,75 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A proven position's proof through its children, from what `reach` says of
+/// each: its proof's length, the highest counter it holds at, and whether it
+/// is the defender mated; nothing for a child that is not proven. The
+/// attacker to move wins through the shortest winning move, the one that
+/// holds at the highest counter of those, and the proof comes with whether
+/// that move mates; a group of moves held back is no move. The defender to
+/// move loses through every reply, so has no proof while one of them has
+/// none. A proof holds one counter lower here than at the child, and a
+/// capture or pawn move, which resets the counter, frees it.
+#[inline]
+fn proof_through(
+    children: &[Child],
+    attacking: bool,
+    reach: impl Fn(&Child) -> Option<(u32, u32, bool)>,
+) -> Option<(Proof, bool)> {
+    let seen = |child: &Child| -> Option<(u32, u32, bool)> {
+        let (length, limit, mates) = reach(child)?;
+        Some((length, before(child.counter, limit), mates))
+    };
+    if attacking {
+        children
+            .iter()
+            .filter(|child| !child.group)
+            .filter_map(|child| seen(child).map(|reached| (child.m, reached)))
+            .min_by_key(|&(_, (length, limit, _))| (length, Reverse(limit)))
+            .map(|(m, (length, limit, mates))| {
+                let proof = Proof {
+                    m: Some(m),
+                    length: length + 1,
+                    limit,
+                };
+                (proof, mates)
+            })
+    } else {
+        children
+            .iter()
+            .map(seen)
+            .try_fold(
+                Proof {
+                    m: None,
+                    length: 0,
+                    limit: LAST,
+                },
+                |proof, reached| {
+                    let (length, limit, _) = reached?;
+                    Some(Proof {
+                        m: None,
+                        length: proof.length.max(length),
+                        limit: proof.limit.min(limit),
+                    })
+                },
+            )
+            .map(|proof| (proof, false))
+    }
+}
+
+/// The highest counter a proof holds at before the move that leads to it,
+/// from the highest it holds at after the move, where the counter is
+/// `counter`: one lower, or any when the move, a capture or a pawn move,
+/// reset the counter.
+#[inline]
+fn before(counter: u32, limit: u32) -> u32 {
+    if counter == 0 {
+        LAST
+    } else {
+        limit.saturating_sub(1).min(LAST)
+    }
+}
+
 /// Whether a child's proof, by its length and limit, is a finished game: for
 /// a defender position, mated.
 fn mated(length: u32, limit: u32) -> bool {
@@ -1958,7 +1940,7 @@ fn capped(value: u32) -> u32 {
     value.min(INFINITY)
 }
 
-/// The 1+ε trick, ε = 1/`epsilon` (`Variant::EPSILON`): a child may run
+/// The 1+ε trick, ε = 1/`epsilon` (`Rules::EPSILON`): a child may run
 /// until it is somewhat worse than the second-best one, which spares many
 /// switches between near-equal children.
 #[inline(always)]
@@ -1978,7 +1960,7 @@ mod tests {
 
     use shakmaty::{Position as _, uci::UciMove, variant::Atomic};
 
-    use super::atomic::{perturb_model_step, scale};
+    use super::guide::{perturb_model_step, scale};
     use super::{
         Child, Dfpn, Guide, INFINITY, Level, Numbers, Proof, Proofs, Value, combine, crowd, share,
         split,
@@ -1988,7 +1970,7 @@ mod tests {
     use crate::tablebase::Tablebase;
 
     /// The length of a search's win as `provari prove` writes its proof, in
-    /// the compact format, which the checker confirms.
+    /// the proof format, which the checker confirms.
     fn checked_length(search: &Dfpn, root: &Atomic) -> u32 {
         checked_length_with(search, root, None)
     }
@@ -2003,23 +1985,21 @@ mod tests {
         let prover = tables.map(|(prover, _)| prover);
         let write =
             |winning_move: &mut dyn FnMut(&Atomic, &Key, bool) -> Option<shakmaty::Move>| {
-                crate::format::walk_search(root, root.turn(), prover, |pos, furthest| {
-                    let key = (pos.hash(), pos.halfmoves());
-                    winning_move(&pos.to_atomic(), &key, furthest)
-                        .and_then(|m| crate::format::board_move(pos, &m))
+                crate::format::write(root, root.turn(), crate::format::MOST, prover, |pos| {
+                    let board = Position::of(pos);
+                    winning_move(pos, &(board.hash(), board.halfmoves()), false)
                 })
                 .unwrap()
             };
-        let (header, indices, _) =
-            write(&mut |pos, key, furthest| search.winning_move(pos, key, furthest));
+        let proof = write(&mut |pos, key, furthest| search.winning_move(pos, key, furthest));
         // Short wins worked out ahead by other threads give the same proof.
         if search.short_drops() > 0 {
-            let (_, ahead, _) = search.with_moves_ahead(4, write);
-            assert_eq!(ahead, indices);
+            let ahead = search.with_moves_ahead(4, write);
+            assert_eq!(ahead.bytes, proof.bytes);
         }
-        let bytes = crate::format::file(&header, &indices).unwrap();
+        let (header, bytes) = (proof.header, proof.bytes);
         let checker = tables.map(|(_, checker)| checker);
-        let checked = crate::check::check_proof("proof", &bytes, checker);
+        let checked = crate::chess::check::check_proof("proof", &bytes, checker);
         assert_eq!(checked["valid"], true, "{checked}");
         header.moves
     }
@@ -2098,7 +2078,7 @@ mod tests {
             values.push(f32::from_bits(state as u32));
         }
         for x in values {
-            let (ours, theirs) = (super::atomic::round_by_truncation(x), x.round());
+            let (ours, theirs) = (super::guide::round_by_truncation(x), x.round());
             assert!(
                 ours.to_bits() == theirs.to_bits() || (ours.is_nan() && theirs.is_nan()),
                 "{x}: {ours} for {theirs}"
@@ -2216,7 +2196,7 @@ mod tests {
             let mut search = Dfpn::new(&root, None, Guide::None, deadline, split(4, 0));
             search.set_attacker(!pos.turn());
             let mut children = Vec::new();
-            search.children(&pos, false, u32::MAX, &mut children);
+            search.score(&pos, false, u32::MAX, &mut children);
             let open = |children: &[Child]| {
                 children
                     .iter()
@@ -2983,21 +2963,24 @@ mod tests {
 
     /// A search with the network and the model takes every position's value
     /// and first layer from its parent's, and grades a plain move without
-    /// its position: both as computed from scratch, which `network_value`
+    /// its position: both as computed from scratch, which `Frames::value`
     /// and `grade` assert at each position and move where debug assertions
     /// are on, as in tests. The searches open with pieces to blow up, kings
     /// that move and an ending; the test passes without checking when
-    /// `data/network.nnue` or `data/model.json` is absent.
+    /// Atomic's default network or model is not in `data/`, where
+    /// `data/fetch.sh` puts them.
     #[test]
     fn a_search_values_positions_as_from_scratch() {
-        use std::path::Path;
-
-        let (network, model) = (Path::new("data/network.nnue"), Path::new("data/model.json"));
+        let file = |what| {
+            let (name, _) = crate::defaults::listed(what).unwrap();
+            std::path::Path::new("data").join(name)
+        };
+        let (network, model) = (file("atomic"), file("atomic-model"));
         if !cfg!(debug_assertions) || !network.exists() || !model.exists() {
             return;
         }
-        let network = crate::nnue::Network::load(network).unwrap();
-        let model = crate::model::Model::load(model).unwrap();
+        let network = crate::nnue::Network::load(&network).unwrap();
+        let model = crate::model::Model::load(&model).unwrap();
         let mut nodes = 0;
         for fen in [
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -3073,7 +3056,7 @@ mod tests {
         assert!(nodes > 150_000, "{nodes}");
     }
 
-    /// `clear` resets `stopped` and Atomic's history tables so that reusing a
+    /// `clear` resets `stopped` and the history of moves so that reusing a
     /// `Dfpn` after a stopped search behaves as a fresh one of the same size.
     #[test]
     fn clear_resets_stopped_and_history_for_next_solve() {

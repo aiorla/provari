@@ -2,7 +2,7 @@
 
 <h1>provari</h1>
 
-Finds forced wins in Atomic chess, and proves them.
+Finds forced wins in Atomic chess and other variants, and proves them.
 
 [Download](https://github.com/aiorla/provari/releases/latest)
 ·
@@ -24,11 +24,13 @@ Give provari a position of [Atomic chess](https://lichess.org/variant/atomic)
 and it searches for a forced win for the side to move. When it finds one, it
 writes a proof: the winning move in every position the win can reach,
 against every defence. `provari check` then verifies the proof on its own,
-so a win can be trusted without trusting the search that found it.
+so a win can be trusted without trusting the search that found it. With
+`--variant`, it searches chess, Chess960, Three-check and Crazyhouse too, and
+as a UCI engine Antichess ([Games](USAGE.md#games)).
 
 - **Proof-number search**, guided by a neural network, that finds wins
   engines miss.
-- **Small proof files**: the 15-move win below takes 701 bytes.
+- **Small proof files**: the 15-move win below takes 610 bytes.
 - **An independent checker**, which shares no code with the search.
 - **Threads** and **tablebases**: several cores, and Lichess's Atomic tables
   up to 6 pieces.
@@ -46,7 +48,7 @@ mini (M2) with 1 GB of memory:
 
 | Program | 1 s | 10 s | 60 s |
 |---|---|---|---|
-| provari 0.5.0 | **12** | **25** | **37** |
+| provari 0.6.0 | **12** | **25** | **37** |
 | [varifish](https://github.com/aiorla/varifish) 0.1.0 | 5 | 8 | 15 |
 | Atomic-Stockfish (38255c52, 2026-10-22) | 4 | 8 | 14 |
 | Multi-Variant Stockfish (3851b9df, 2019-11-06) | 4 | 9 | 16 |
@@ -60,9 +62,11 @@ mini (M2) with 1 GB of memory:
 Download the archive for your computer from the
 [latest release](https://github.com/aiorla/provari/releases/latest): Windows
 (x86-64), Linux (x86-64) or macOS (Apple silicon). Each holds the program,
-with its network built in, this README, the [guide](USAGE.md), the
-[proof format](FORMAT.md) and the license. On Linux, provari needs Ubuntu
-22.04, Debian 12 or newer (glibc 2.34).
+this README, the [guide](USAGE.md), the [proof format](FORMAT.md), the
+license, and `fetch.sh`, which downloads the networks that guide its
+searches next to the program, where it looks for them: run `sh fetch.sh`
+in the archive's folder (on Windows, from Git Bash). On Linux, provari needs
+Ubuntu 22.04, Debian 12 or newer (glibc 2.34).
 
 ### Tablebases (optional)
 
@@ -81,9 +85,9 @@ provari prove 'r1b1kbnr/ppp3pp/n4q2/3pppN1/1P1PP3/8/P1P2PPP/RNBQKB1R w KQkq - 0 
 searches the position for up to 10 seconds and prints:
 
 ```
-White mates in 15, found in 554 ms and 326k nodes.
-Longest line: 1. dxe5 Bd7 2. Bb5 Nxb4 3. exd5 Bd6 4. Ba3 Rd8 5. Qh5+ g6 6. Qe2+ Be5 7. Ne6 Ra8 8. Ng7+ Kd8 9. Ne6+ Ke8 10. Qd2 Bd6 11. Ng7+ Kf8 12. Qd5 Be6 13. Nxf5 Ke8 14. Qf7+ Kd8 15. Qxc7#
-Proof written to win.pvr (1.1k moves).
+White mates in 15, found in 535 ms and 326k nodes.
+Longest line: 1. dxe5 Bd7 2. Bb5 Nxb4 3. exd5 Bd6 4. Ba3 Rd8 5. Qh5+ g6 6. Qe2+ Be5 7. Ne6 Ra8 8. Ng7+ Kd8 9. Ne6+ Ke8 10. Qd2 Bd6 11. Ng7+ Kf8 12. Qd5 Be6 13. Nxf5 Ke8 14. Qe6+ Ne7 15. Qxe7#
+Proof written to win.pvr (816 moves).
 ```
 
 Then `provari check win.pvr` verifies the proof, and `provari line win.pvr`
@@ -99,8 +103,7 @@ Command Prompt, quote the FEN with double quotes.
 | `provari check PROOF...` | Verifies proofs. |
 | `provari line PROOF [MOVES]` | Shows a proof's lines, or writes its tree as PGN. |
 | `provari refine PROOF --out REFINED.pvr` | Makes a proof smaller. |
-| `provari convert PROOF.jsonl... --out DIR` | Converts JSON-lines proofs to the compact format. |
-| `provari eval NETWORK < FENS` | Prints a network's evaluations. |
+| `provari eval [--variant V] NETWORK < FENS` | Prints a network's evaluations. |
 | `provari uci` | Runs as a UCI engine. |
 | `provari --help` | Lists the commands and the main options. |
 
@@ -124,14 +127,16 @@ prints while it runs, the UCI engine's options and the proof files.
 With [Rust](https://rustup.rs):
 
 ```sh
-data/fetch.sh
-cargo build --release --features bundled
+cargo build --release
+data/fetch.sh target/release
 ```
 
-builds `target/release/provari` with its network built in, as the releases
-are; `data/fetch.sh` downloads it and checks it (on Windows, run it from Git
-Bash). Without `--features bundled`, give the network and the model as files
-(`--network FILE`, `--model FILE`). `cargo test` runs the tests, and
+builds `target/release/provari` and downloads every game's network, and
+Atomic's model, next to it, each checked against its SHA-256 (on Windows,
+run it from Git Bash). `data/networks.txt` lists them. A search takes them
+from the working directory or from next to the program, and says where to
+download one that is in neither; `--network FILE` and `--model FILE` name
+others. `cargo test` runs the tests, and
 [the guide](USAGE.md#the-browser-build) explains the browser build.
 
 ## Acknowledgements
@@ -146,10 +151,20 @@ Bash). Without `--features bundled`, give the network and the model as files
   [varifish](https://github.com/aiorla/varifish), which derives from
   Stockfish and Atomic-Stockfish: provari's network evaluation translates
   theirs.
-- The network that the releases carry is varifish's `atomic-b0d279b9e021`,
-  pruned for provari, trained on positions of varifish's games labelled by
-  networks that derive from `atomic_run3b_e202_l05`, which Belzedar trained
-  for Atomic-Stockfish and which provari carried before it.
+- The networks that guide its searches, which `fetch.sh` downloads: for
+  Atomic, varifish's `atomic-b0d279b9e021`, pruned for provari, trained on
+  positions of varifish's games labelled by networks that derive from
+  `atomic_run3b_e202_l05`, which Belzedar trained for Atomic-Stockfish and
+  which provari carried before it; for chess and Chess960, Stockfish's
+  network, unchanged, trained by the Stockfish developers on
+  [Leela Chess Zero](https://storage.lczero.org/files/training_data)'s data
+  under the
+  [Open Database License](https://opendatacommons.org/licenses/odbl/odbl-10.txt);
+  for Three-check, Crazyhouse and Antichess, varifish's, trained on
+  positions of games that
+  [Fairy-Stockfish](https://github.com/fairy-stockfish/Fairy-Stockfish)
+  played and scored with networks by nishibuya, Belzedar and Fabian
+  Fichter.
 
 ## License
 
@@ -158,3 +173,7 @@ provari is free software under the
 share it, sell it or build on it; whenever you distribute it, include the
 license and the source code, or where to find it, and share your changes
 under the same license. It comes without any warranty.
+
+Chess's network is Stockfish's, under Stockfish's license, the same. The
+other games' networks are provari's and varifish's own, under the same
+license.

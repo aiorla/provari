@@ -35,6 +35,10 @@ mod web {
         pub fn elapsed(&self) -> Duration {
             Instant::now().duration_since(*self)
         }
+
+        pub fn checked_add(&self, duration: Duration) -> Option<Instant> {
+            Some(*self + duration)
+        }
     }
 
     impl Add<Duration> for Instant {

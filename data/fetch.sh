@@ -1,25 +1,18 @@
 #!/bin/sh
-# Fetches the network and the model that this version of provari carries, as
-# data/network.nnue and data/model.json, from the networks release of
-# provari's repository, where each file is named after its digest, and checks
-# them against the SHA-256 below. With --legacy, it also fetches
-# Atomic-Stockfish's network, run3b, which provari carried before varifish's, as
-# data/legacy.nnue for the tests of that format. Files already in place and
-# right are kept. PROVARI_NETWORKS names another place to fetch them from.
-# Usage: data/fetch.sh [--legacy]
+# Fetches the networks and the model that provari's searches take by default,
+# as networks.txt beside it lists them, into DIR (its own folder by default)
+# under their own names, each checked against its SHA-256: all of them, or
+# those for each WHAT given (atomic, atomic-model, chess, 3check,
+# crazyhouse, antichess). Files already in place and right are kept. PROVARI_NETWORKS
+# names another place to fetch them from, where each file has its own name.
+# Usage: data/fetch.sh [DIR [WHAT...]]
 set -e
-network=3d76258c556ce216d088f89ff094dadab4310e3838110c64f66049b6ab5c40b1
-model=51be8f472304ce535a385ad88906c75a976e5c8d2b267162bd9818a59231882b
-legacy=99dc67eabf26a64faeeca3a88b4c38597a840b8d4a874b9f2cf658c6f92a04a6
-base=${PROVARI_NETWORKS:-https://github.com/aiorla/provari/releases/download/networks}
-case $1 in
-  "" | --legacy) ;;
-  *)
-    echo "usage: data/fetch.sh [--legacy]" >&2
-    exit 2
-    ;;
-esac
-cd "$(dirname "$0")"
+list=$(cd "$(dirname "$0")" && pwd)/networks.txt
+dir=${1:-$(dirname "$0")}
+[ $# -gt 0 ] && shift
+wanted=" $* "
+mkdir -p "$dir"
+cd "$dir"
 if command -v sha256sum >/dev/null 2>&1; then
   sha256() { sha256sum "$1" | cut -d' ' -f1; }
 elif command -v shasum >/dev/null 2>&1; then
@@ -28,28 +21,31 @@ else
   echo "needs sha256sum or shasum" >&2
   exit 1
 fi
-# Fetches a file unless it is in place with the digest given, from the
-# release's file of that kind (network or model) and digest.
+# Fetches a file unless it is in place with the digest given.
 fetch() {
-  if [ -f "$1" ] && [ "$(sha256 "$1")" = "$3" ]; then
+  if [ -f "$1" ] && [ "$(sha256 "$1")" = "$2" ]; then
     echo "$1 is in place"
     return
   fi
-  name=$2-$(printf %s "$3" | cut -c1-12).${1##*.}
-  if ! curl -fsSL -o "$1.part" "$base/$name"; then
+  url=$3
+  if [ -n "$PROVARI_NETWORKS" ]; then
+    url=$PROVARI_NETWORKS/$1
+  fi
+  if ! curl -fsSL -o "$1.part" "$url"; then
     rm -f "$1.part"
+    echo "cannot fetch $url" >&2
     exit 1
   fi
-  if [ "$(sha256 "$1.part")" != "$3" ]; then
+  if [ "$(sha256 "$1.part")" != "$2" ]; then
     rm -f "$1.part"
-    echo "$name has the wrong SHA-256" >&2
+    echo "$url has the wrong SHA-256" >&2
     exit 1
   fi
   mv "$1.part" "$1"
-  echo "fetched $name as $1"
+  echo "fetched $1"
 }
-fetch network.nnue network "$network"
-fetch model.json model "$model"
-if [ "$1" = --legacy ]; then
-  fetch legacy.nnue network "$legacy"
-fi
+grep -v '^#' "$list" | while read -r what name digest url; do
+  if [ -n "$name" ] && { [ "$wanted" = "  " ] || [ "${wanted#* "$what" }" != "$wanted" ]; }; then
+    fetch "$name" "$digest" "$url"
+  fi
+done

@@ -1,6 +1,7 @@
 //! Fairy-Stockfish's Antichess network (`antichess-dd3cbe53cd4e.nnue`, from
-//! its list of variant networks), which the search reads to guess which
-//! replies are Black's best (`dfpn::antichess`).
+//! its list of variant networks), which guided the search before varifish's
+//! own (`network`) and still can, to compare the two, in a program with the
+//! `antichess` feature (`aid::Guide`).
 //!
 //! Its layout is Stockfish 14's for variants: a first layer of 512 values per
 //! side from 768 features, one for each kind of piece (six roles, ours or
@@ -132,6 +133,11 @@ impl Network {
         Network::parse(&data).map_err(|err| format!("{}: {err}", path.display()))
     }
 
+    /// A network from a file's bytes, refusing any other layout.
+    pub fn from_bytes(data: &[u8]) -> Result<Network, String> {
+        Network::parse(data)
+    }
+
     fn parse(data: &[u8]) -> Result<Network, String> {
         let mut reader = Reader { data, at: 0 };
         if reader.u32()? != VERSION {
@@ -257,33 +263,59 @@ impl Network {
 
     /// `update` from the boards alone.
     pub fn update_board(&self, acc: &Accumulator, parent: &Board, child: &Board) -> Accumulator {
+        let mut next = Accumulator {
+            values: [[0; HALF]; 2],
+            material: [[0; BUCKETS]; 2],
+        };
+        self.update_into(acc, parent, child, &mut next);
+        next
+    }
+
+    /// `update_board` into a first layer already there, which it overwrites.
+    pub fn update_into(
+        &self,
+        acc: &Accumulator,
+        parent: &Board,
+        child: &Board,
+        next: &mut Accumulator,
+    ) {
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // Safety: the processor has AVX2.
-            return unsafe { self.update_avx2(acc, parent, child) };
+            return unsafe { self.update_avx2(acc, parent, child, next) };
         }
-        self.update_generic(acc, parent, child)
+        self.update_generic(acc, parent, child, next)
     }
 
     /// `update` compiled for AVX2, which adds sixteen values at a time.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn update_avx2(&self, acc: &Accumulator, parent: &Board, child: &Board) -> Accumulator {
-        self.update_generic(acc, parent, child)
+    unsafe fn update_avx2(
+        &self,
+        acc: &Accumulator,
+        parent: &Board,
+        child: &Board,
+        next: &mut Accumulator,
+    ) {
+        self.update_generic(acc, parent, child, next)
     }
 
     /// In one pass over each side's values: the parent's, plus the row of
     /// the piece the move put on a square, minus those of the pieces it
     /// took off.
     #[inline(always)]
-    fn update_generic(&self, acc: &Accumulator, parent: &Board, child: &Board) -> Accumulator {
+    fn update_generic(
+        &self,
+        acc: &Accumulator,
+        parent: &Board,
+        child: &Board,
+        next: &mut Accumulator,
+    ) {
         let Some((on, off, also_off)) = moved(parent, child) else {
-            return self.refresh_board(child);
+            *next = self.refresh_board(child);
+            return;
         };
-        let mut next = Accumulator {
-            values: [[0; HALF]; 2],
-            material: acc.material,
-        };
+        next.material = acc.material;
         for (side, color) in Color::ALL.into_iter().enumerate() {
             let feature = |(square, piece)| Network::feature(color, square, piece);
             let (add, sub, also) = (feature(on), feature(off), also_off.map(feature));
@@ -309,7 +341,6 @@ impl Network {
                 *term -= also.map_or(0, |also| material(also)[bucket]);
             }
         }
-        next
     }
 
     /// Adds or removes a piece's rows on both sides.
@@ -334,9 +365,16 @@ impl Network {
     /// The evaluation for the side to move, from its first layer, in
     /// Fairy-Stockfish's units (an endgame pawn is about 200).
     pub fn evaluate(&self, acc: &Accumulator, pos: &Antichess) -> i32 {
-        let pieces = pos.board().occupied().count();
+        self.evaluate_for(acc, pos.board().occupied().count(), pos.turn())
+    }
+
+    /// `evaluate` from what it reads of the position: how many pieces it
+    /// has, and the side to move. Kept out of line: a search calls it from
+    /// one place, and inlined there it grows that function's frame by half.
+    #[inline(never)]
+    pub fn evaluate_for(&self, acc: &Accumulator, pieces: usize, turn: Color) -> i32 {
         let bucket = ((pieces.max(1) - 1) / 4).min(BUCKETS - 1);
-        let (us, them) = match pos.turn() {
+        let (us, them) = match turn {
             Color::White => (0, 1),
             Color::Black => (1, 0),
         };

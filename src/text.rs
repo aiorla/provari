@@ -17,7 +17,7 @@ use std::io::{IsTerminal, Write};
 use std::time::Duration;
 
 use serde_json::Value;
-use shakmaty::{Color, Position as _, uci::UciMove, variant::Atomic};
+use shakmaty::{Color, Position, uci::UciMove};
 
 use provari::{dfpn::ProgressSink, lines};
 
@@ -86,7 +86,12 @@ pub fn closeness(proof: u64, peak: u64) -> String {
 /// it, `open[i]` being the moves still open where the `i`th was played:
 /// "1. Nc7+ (1 left)", "Qxc7", "2. c3 (7 left)". A move that is not legal
 /// ends the line.
-pub fn plies(root: &Atomic, attacker: Color, moves: &[Value], open: &[Value]) -> Vec<String> {
+pub fn plies<P: Position + Clone>(
+    root: &P,
+    attacker: Color,
+    moves: &[Value],
+    open: &[Value],
+) -> Vec<String> {
     let mut pos = root.clone();
     let mut plies = Vec::with_capacity(moves.len());
     for (i, uci) in moves.iter().enumerate() {
@@ -109,7 +114,11 @@ pub fn plies(root: &Atomic, attacker: Color, moves: &[Value], open: &[Value]) ->
 
 /// A progress record's root numbers and line: what follows its counts in a
 /// status line, and what `provari uci` sends as an `info string`.
-pub fn progress(record: &Value, root: &Atomic, attacker: Color) -> (String, Vec<String>) {
+pub fn progress<P: Position + Clone>(
+    record: &Value,
+    root: &P,
+    attacker: Color,
+) -> (String, Vec<String>) {
     let number = |key: &str| record[key].as_u64().unwrap_or_default();
     let empty = Vec::new();
     let list = |key: &str| record[key].as_array().unwrap_or(&empty);
@@ -122,7 +131,12 @@ pub fn progress(record: &Value, root: &Atomic, attacker: Color) -> (String, Vec<
 /// A progress record as a status line, in `width` columns less one when
 /// given, the line's last plies dropped to fit and spaces after it to cover
 /// a longer one before.
-pub fn status(record: &Value, root: &Atomic, attacker: Color, width: Option<usize>) -> String {
+pub fn status<P: Position + Clone>(
+    record: &Value,
+    root: &P,
+    attacker: Color,
+    width: Option<usize>,
+) -> String {
     let number = |key: &str| record[key].as_u64().unwrap_or_default();
     let (numbers, plies) = progress(record, root, attacker);
     let mut text = format!(
@@ -172,7 +186,7 @@ impl Status {
 
     /// Prints each progress record of a search of `root` for `attacker` as a
     /// status line.
-    pub fn sink(&self, root: Atomic, attacker: Color) -> ProgressSink {
+    pub fn sink<P: Position + Clone + 'static>(&self, root: P, attacker: Color) -> ProgressSink {
         let terminal = self.terminal;
         Box::new(move |record| {
             let width = terminal.then(columns);
@@ -262,15 +276,21 @@ fn terminal_columns() -> Option<usize> {
     None
 }
 
-/// How a game already over ended, won by `winner` if by anyone, with `turn`
-/// to move.
-fn over(reason: &str, winner: Option<Color>, turn: Color) -> String {
+/// How a game of `variant` already over ended, won by `winner` if by
+/// anyone, with `turn` to move.
+fn over(variant: &str, reason: &str, winner: Option<Color>, turn: Color) -> String {
     let how = match (reason, winner) {
-        ("variant_loss", Some(winner)) => format!(
+        ("variant_loss", Some(winner)) if variant == "atomic" => format!(
             "{}'s king has exploded, and {} has won",
             name(!winner),
             name(winner)
         ),
+        ("variant_loss", Some(winner)) if variant == "3check" => {
+            format!("{} has given its third check, and has won", name(winner))
+        }
+        ("variant_loss", Some(winner)) if variant == "antichess" => {
+            format!("{} has no piece or move left, and has won", name(winner))
+        }
         ("checkmate", Some(winner)) => format!(
             "{} is checkmated, and {} has won",
             name(!winner),
@@ -286,18 +306,24 @@ fn over(reason: &str, winner: Option<Color>, turn: Color) -> String {
 }
 
 /// A `provari prove` result for people, from its JSON, for `attacker`'s win
-/// from `root`: what it found, how long that took, and a line, the longest
+/// from `root` in `variant`: what it found, how long that took, and a line, the longest
 /// of a win, else the one the search stopped on, with the replies left after
 /// each attacker move; and where it wrote the proof. Its error, if any, is
 /// for standard error.
-pub fn result(result: &Value, root: &Atomic, attacker: Color, proof: Option<&str>) -> String {
+pub fn result<P: Position + Clone>(
+    result: &Value,
+    root: &P,
+    attacker: Color,
+    proof: Option<&str>,
+    variant: &str,
+) -> String {
     if let Some(reason) = result["over"].as_str() {
         let winner = match result["winner"].as_str() {
             Some("white") => Some(Color::White),
             Some("black") => Some(Color::Black),
             _ => None,
         };
-        return over(reason, winner, root.turn());
+        return over(variant, reason, winner, root.turn());
     }
     let side = name(attacker);
     let number = |key: &str| result[key].as_u64();
@@ -311,6 +337,9 @@ pub fn result(result: &Value, root: &Atomic, attacker: Color, proof: Option<&str
             true => format!(
                 "{side} wins within {mate} moves, where every line mates or reaches a tablebase win"
             ),
+            false if matches!(variant, "3check" | "antichess") => {
+                format!("{side} wins in {mate}")
+            }
             false => format!("{side} mates in {mate}"),
         };
         if let Some(first) = number("first_mate").filter(|&first| first != mate) {
@@ -457,6 +486,29 @@ mod tests {
     /// Results read as sentences: a win with its longest line and its
     /// proof, a refutation, and a search cut short with its hardest line.
     #[test]
+    /// Every game's results read the same, with its own words for a win
+    /// and for a game over by its own rule.
+    fn speaks_of_every_game() {
+        let root: shakmaty::variant::ThreeCheck =
+            provari::chess::parse_fen("4k3/8/8/8/8/8/8/R3K3 w - - 2+3 0 1").unwrap();
+        let win = json!({
+            "found": true, "mate": 2, "first_mate_ms": 0, "nodes": 11, "ms": 0,
+            "line": ["a1a8", "e8d7", "a8a7"], "proof_moves": 0,
+        });
+        assert_eq!(
+            result(&win, &root, Color::White, Some("w.pvr"), "3check"),
+            "White wins in 2, found in 0 ms and 11 nodes.\n\
+             Longest line: 1. Ra8+ Kd7 2. Ra7#\n\
+             Proof written to w.pvr (0 moves)."
+        );
+        let over = json!({ "over": "variant_loss", "winner": "white" });
+        assert_eq!(
+            result(&over, &root, Color::White, None, "3check"),
+            "The game is over: White has given its third check, and has won."
+        );
+    }
+
+    #[test]
     fn says_what_a_search_found() {
         let root =
             provari::position("r1b1kb1r/pp1p1qp1/2n1p3/1B3P1p/3PP3/2P5/PP4PP/R2QK2R w KQkq - 0 1")
@@ -466,7 +518,7 @@ mod tests {
             "line": ["b5c6", "a7a6"], "proof_moves": 34,
         });
         assert_eq!(
-            result(&win, &root, Color::White, Some("win.pvr")),
+            result(&win, &root, Color::White, Some("win.pvr"), "atomic"),
             "White mates in 8, found in 41 ms and 1.2k nodes.\n\
              Longest line: 1. Bxc6 a6\n\
              Proof written to win.pvr (34 moves)."
@@ -476,7 +528,7 @@ mod tests {
             "ms": 120, "mate_ms": 97, "mate_nodes": 3304, "shortest": true,
         });
         assert_eq!(
-            result(&shortened, &root, Color::White, None),
+            result(&shortened, &root, Color::White, None, "atomic"),
             "White mates in 7, shortened from 8, found in 97 ms and 3.3k nodes. \
              No shorter win exists."
         );
@@ -485,13 +537,13 @@ mod tests {
         });
         let exposed = provari::position("4k3/3p4/8/8/8/8/8/3QK3 w - - 0 1").unwrap();
         assert_eq!(
-            result(&at_once, &exposed, Color::White, None),
+            result(&at_once, &exposed, Color::White, None, "atomic"),
             "White mates in 1, found in 0 ms and 1 node.\nLongest line: 1. Qxd7#"
         );
         let refuted =
             json!({ "found": false, "nodes": 2048, "ms": 1500, "most": 3, "refuted": true });
         assert_eq!(
-            result(&refuted, &root, Color::Black, None),
+            result(&refuted, &root, Color::Black, None, "atomic"),
             "Black has no win in at most 3 moves, settled in 1.5 s and 2.0k nodes."
         );
         let unproven = json!({
@@ -499,7 +551,7 @@ mod tests {
             "line": ["b5c6", "a7a6", "d1b3"], "open": [24, 3, 31],
         });
         assert_eq!(
-            result(&unproven, &root, Color::White, None),
+            result(&unproven, &root, Color::White, None, "atomic"),
             "No win found for White in 12.0 s and 2.0M nodes.\n\
              Hardest line: 1. Bxc6 (3 left) a6 2. Qb3\n\
              The root's numbers: pn 16.0k, dn 3.2k."
@@ -508,7 +560,7 @@ mod tests {
         let exploded =
             provari::position("rnbq1bnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQ - 0 1").unwrap();
         assert_eq!(
-            result(&over, &exploded, Color::Black, None),
+            result(&over, &exploded, Color::Black, None, "atomic"),
             "The game is over: Black's king has exploded, and White has won."
         );
     }

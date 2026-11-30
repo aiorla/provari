@@ -9,12 +9,12 @@
 //! never repeat a position, since every line's remaining length shrinks.
 
 use shakmaty::{
-    Bitboard, CastlingMode, Color, EnPassantMode, File, Move, MoveList, Piece, Position,
-    PositionError, Rank, Role, Square, attacks,
+    Bitboard, CastlingMode, Color, EnPassantMode, File, Move, MoveList, Position, PositionError,
+    Rank, attacks,
     fen::Fen,
     uci::UciMove,
     variant::Antichess,
-    zobrist::{Zobrist64, Zobrist128, ZobristValue},
+    zobrist::{Zobrist64, Zobrist128},
 };
 
 /// The highest 50-move counter at which a game that has not ended goes on.
@@ -150,73 +150,6 @@ pub fn count_moves(pos: &Antichess) -> usize {
     let single = pawns.shift(forward) & empty;
     let fourth = Bitboard::from_rank(turn.fold_wb(Rank::Fourth, Rank::Fifth));
     quiet + promotions(single) + (single.shift(forward) & empty & fourth).count()
-}
-
-/// The key of the position after `m` from `parent`, whose key is
-/// `parent_key`: the same as `key` of that position, from what the move
-/// changes, without playing it.
-pub fn child_key(parent: &Antichess, parent_key: u64, m: Move) -> u64 {
-    let piece = |square: Square, color: Color, role: Role| {
-        Zobrist64::zobrist_for_piece(square, Piece { color, role }).0
-    };
-    let us = parent.turn();
-    let mut key = parent_key ^ Zobrist64::zobrist_for_white_turn().0;
-    match m {
-        Move::Normal {
-            role,
-            from,
-            capture,
-            to,
-            promotion,
-        } => {
-            key ^= piece(from, us, role) ^ piece(to, us, promotion.unwrap_or(role));
-            if let Some(captured) = capture {
-                key ^= piece(to, !us, captured);
-            }
-        }
-        Move::EnPassant { from, to } => {
-            let captured = Square::from_coords(to.file(), from.rank());
-            key ^= piece(from, us, Role::Pawn) ^ piece(to, us, Role::Pawn);
-            key ^= piece(captured, !us, Role::Pawn);
-        }
-        Move::Castle { .. } | Move::Put { .. } => unreachable!("not an Antichess move: {m:?}"),
-    }
-    key ^ en_passant_key(parent) ^ pushed_key(parent, m)
-}
-
-/// What a capturable en passant square adds to a position's key.
-fn en_passant_key(pos: &Antichess) -> u64 {
-    match pos.maybe_ep_square() {
-        Some(square) => capturable_key(square, !pos.turn(), pos.our(Role::Pawn)),
-        None => 0,
-    }
-}
-
-/// What the en passant square of a pawn's double step `m` adds to the key of
-/// the position after it.
-fn pushed_key(parent: &Antichess, m: Move) -> u64 {
-    match m {
-        Move::Normal {
-            role: Role::Pawn,
-            from,
-            to,
-            ..
-        } if from.rank().distance(to.rank()) == 2 => {
-            let square = Square::new((from.to_u32() + to.to_u32()) / 2);
-            capturable_key(square, parent.turn(), parent.their(Role::Pawn))
-        }
-        _ => 0,
-    }
-}
-
-/// What en passant `square`, behind a pawn of `pushed`'s color, adds to a
-/// key when one of `capturers` can take there.
-fn capturable_key(square: Square, pushed: Color, capturers: Bitboard) -> u64 {
-    if (attacks::pawn_attacks(pushed, square) & capturers).any() {
-        Zobrist64::zobrist_for_en_passant_file(square.file()).0
-    } else {
-        0
-    }
 }
 
 /// A move in 16 bits: its origin, its destination, and a promotion. That is

@@ -7,7 +7,6 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use provari::antichess::format;
 use provari::antichess::tablebases::{Tablebases, WHOLE_SET};
 
 /// A rook and a pawn against a king, which White wins in 50 plies, 25 moves
@@ -27,7 +26,7 @@ fn proves_a_long_win_from_the_tables() {
         std::process::id()
     ));
     std::fs::create_dir_all(&scratch).expect("a scratch directory");
-    let proof = scratch.join("rook-and-pawn.apr");
+    let proof = scratch.join("rook-and-pawn.pvr");
     let output = Command::new(env!("CARGO_BIN_EXE_provari"))
         .args([
             "prove",
@@ -65,16 +64,15 @@ fn proves_a_long_win_from_the_tables() {
     assert!(result["nodes"].as_u64().is_some_and(|nodes| nodes < 100));
 
     let bytes = std::fs::read(&proof).expect("the proof file");
-    let (header, indices) = format::decode(&bytes).expect("a proof");
+    let (header, _) = provari::chess::format::decode(&bytes).expect("a proof");
     assert_eq!(header.moves, 25);
     assert_eq!(
         header.root,
         format!("7k/8/5K2/8/8/1R6/P7/8 w - - {limit} 1")
     );
-    let steps = format::steps(&header, &indices).expect("a proof that checks");
-    assert_eq!(
-        steps.len() as u64,
-        result["proof_positions"].as_u64().unwrap()
-    );
+    // Its lines play the tables' wins out: the checker needs no tables.
+    let line = provari::chess::check::check_proof("proof", &bytes, None);
+    assert_eq!(line["valid"], true, "{line}");
+    assert_eq!(line["won_positions"], result["proof_positions"]);
     std::fs::remove_dir_all(&scratch).expect("the scratch directory goes");
 }

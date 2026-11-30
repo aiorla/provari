@@ -1,0 +1,11 @@
+# The networks and the model provari's searches take by default, one file a
+# line: what it is for, its name, its SHA-256 and where to download it.
+# provari looks for each by its name in the working directory, then next to
+# the program; data/fetch.sh fetches them all. `--network` and `--model`
+# name others.
+atomic network-3d76258c556c.nnue 3d76258c556ce216d088f89ff094dadab4310e3838110c64f66049b6ab5c40b1 https://github.com/aiorla/provari/releases/download/networks/network-3d76258c556c.nnue
+atomic-model model-51be8f472304.json 51be8f472304ce535a385ad88906c75a976e5c8d2b267162bd9818a59231882b https://github.com/aiorla/provari/releases/download/networks/model-51be8f472304.json
+chess chess-684d0e60e71d.nnue 684d0e60e71dc6a995cc5026fa623d46b96ae52931894609e981914cf3dd3d94 https://github.com/aiorla/varifish/releases/download/networks/chess-684d0e60e71d.nnue
+3check 3check-ae396b7e8123.nnue ae396b7e8123fd3923ecf781ef5b58b368303f404d41a7e5bc278d9941129dd1 https://github.com/aiorla/varifish/releases/download/networks/3check-ae396b7e8123.nnue
+crazyhouse crazyhouse-b39a7a9b9831.nnue b39a7a9b9831241fda4df559e151a754779adfa4801e78b873ef50656fb7f3ab https://github.com/aiorla/varifish/releases/download/networks/crazyhouse-b39a7a9b9831.nnue
+antichess antichess-64def68f336c.nnue 64def68f336c18a4bc63694a121c42dddf0a3d7b453fe694bbbac082e60ee2ab https://github.com/aiorla/varifish/releases/download/networks/antichess-64def68f336c.nnue

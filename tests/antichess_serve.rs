@@ -71,7 +71,7 @@ fn scratch(name: &str) -> PathBuf {
 #[test]
 fn answers_each_search_from_nothing() {
     let dir = scratch("proofs");
-    let proof = dir.join("d6.apr");
+    let proof = dir.join("d6.pvr");
     let mut server = Server::start();
 
     let won = server.ask(&json!({"id": "d6", "fen": D6, "most": 14, "proof": proof}).to_string());
@@ -89,7 +89,7 @@ fn answers_each_search_from_nothing() {
         won["nodes"].as_u64().expect("nodes")
     );
     let bytes = std::fs::read(&proof).expect("the proof file");
-    let (header, _) = provari::antichess::format::decode(&bytes).expect("a proof");
+    let (header, _) = provari::chess::format::decode(&bytes).expect("a proof");
     assert_eq!(header.moves, 14);
     assert!(
         header
@@ -112,17 +112,10 @@ fn answers_each_search_from_nothing() {
         String::from_utf8_lossy(&checked.stderr)
     );
     let checked: Value = serde_json::from_slice(&checked.stdout).expect("a JSON line");
+    assert_eq!(checked["valid"], true);
     assert_eq!(checked["moves"], 14);
-    assert_eq!(checked["white_positions"], won["proof_positions"]);
-    let by_pieces = checked["white_positions_by_pieces"]
-        .as_array()
-        .expect("a census");
-    assert_eq!(by_pieces.len(), 33);
-    assert_eq!(
-        by_pieces.iter().filter_map(Value::as_u64).sum::<u64>(),
-        checked["white_positions"].as_u64().expect("positions")
-    );
-    let damaged = dir.join("damaged.apr");
+    assert_eq!(checked["won_positions"], won["proof_positions"]);
+    let damaged = dir.join("damaged.pvr");
     std::fs::write(&damaged, &bytes[..bytes.len() - 1]).expect("a damaged copy");
     assert!(!check(&damaged).status.success());
 
@@ -155,7 +148,7 @@ fn answers_each_search_from_nothing() {
 #[test]
 fn shares_what_earlier_searches_proved() {
     let dir = scratch("shared");
-    let proof = dir.join("d6.apr");
+    let proof = dir.join("d6.pvr");
     let mut server = Server::with(&[
         "serve",
         "--variant",

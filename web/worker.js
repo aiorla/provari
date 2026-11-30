@@ -1,5 +1,6 @@
-// provari in a worker: loads the WebAssembly build and the data the page
-// asks for once, then answers its requests one at a time. The page sends
+// provari in a worker: loads the WebAssembly build and the data of the game
+// the page asks for (`load`'s `game`, Atomic by default) once, then answers
+// its requests, each for that game, one at a time. The page sends
 // {id, type, ...} and gets back {id, result} or {id, error}, with `fatal`
 // once the module can no longer be trusted; a search reports {progress}
 // as it goes, and while it shortens a win, {found} with each shorter win's
@@ -458,6 +459,8 @@ function said(error) {
 // opened, which the first request to need them waits for.
 let tablesAt = null;
 let tablesOpened = null;
+// The game this worker proves and shows, from `load`, which its requests name.
+let variant = "atomic";
 
 /**
  * Opens the build's tables, fetched all at once, the first time a request
@@ -478,14 +481,19 @@ function tables() {
 }
 
 /**
- * Loads the module and, for a search, the network, the model and the tables
- * from the build's manifest, the tables while the network downloads; other
- * requests wait for the tables only where they need them. Files are named
- * after their contents, so that browsers never mix two builds, and the
- * tables after theirs, in a folder of their own (`tables_folder`).
+ * Loads the module and, for a search, its game's files from the build's
+ * manifest (`games`): the game's network, and Atomic's model and tables, the
+ * tables while the network downloads; other requests wait for the tables only
+ * where they need them. Files are named after their contents, so that
+ * browsers never mix two builds, and the tables after theirs, in a folder of
+ * their own (`tables_folder`); a network may be another build's file, named
+ * from this one's folder.
  */
-async function load({ base, manifest, search, stop }) {
+async function load({ base, manifest, game = "atomic", search, stop }) {
   const started = performance.now();
+  const files = manifest.games?.[game];
+  if (files === undefined) throw new Error(`this build of provari does not prove ${game}`);
+  variant = game;
   postMessage({ loading: "provari" });
   const build = chosen(manifest);
   const { module, bytes } = await compiled(base + build);
@@ -510,16 +518,18 @@ async function load({ base, manifest, search, stop }) {
   provari._initialize();
   const channel = `provari-${crypto.randomUUID()}`;
   pool = { module, slots: newSlots(), channel, workers: [], ready: 0, waiting: [], failed: null };
-  tablesAt = { base, folder: manifest.tables_folder || "tables", names: manifest.tables };
+  tablesAt = { base, folder: files.tables_folder || "tables", names: files.tables ?? [] };
   if (!search) return { result: { build, channel, ms: Math.round(performance.now() - started) } };
-  postMessage({ loading: "network" });
   const opened = tables();
   // A failure waits for the network, which says it first.
   opened.catch(() => {});
-  const network = await fetchedWithProgress(base + manifest.network, "network", manifest.network_bytes ?? 0);
-  ok(json(provari.load_network(...put(network))));
-  ok(json(provari.load_model(...put(await fetched(base + manifest.model)))));
-  postMessage({ loading: "tablebases" });
+  if (files.network !== undefined) {
+    postMessage({ loading: "network" });
+    const network = await fetchedWithProgress(base + files.network, "network", files.network_bytes ?? 0);
+    ok(json(provari.load_network(...put(encoder.encode(game)), ...put(network))));
+  }
+  if (files.model !== undefined) ok(json(provari.load_model(...put(await fetched(base + files.model)))));
+  if (tablesAt.names.length > 0) postMessage({ loading: "tablebases" });
   const pieces = await opened;
   return { result: { pieces, build, channel, ms: Math.round(performance.now() - started) } };
 }
@@ -534,7 +544,7 @@ const handlers = {
     await tables();
     try {
       await grow(Number.isInteger(threads) && threads > 1 ? threads - 1 : 0);
-      const result = json(provari.prove(...put(text(request))));
+      const result = json(provari.prove(...put(text({ ...request, variant }))));
       // A request refused before any search, as for more memory than the
       // browser gives, has no result.
       if (result.found === undefined) throw new Error(result.error);
@@ -545,7 +555,7 @@ const handlers = {
     }
   },
   // A position needs the tables only where a proof is open, which has them.
-  position: ({ fen }) => ({ result: ok(json(provari.show_position(...put(text({ fen }))))) }),
+  position: ({ fen }) => ({ result: ok(json(provari.show_position(...put(text({ variant, fen }))))) }),
   async open({ proof }) {
     await tables();
     return { result: ok(json(provari.open_proof(...put(new Uint8Array(proof))))) };

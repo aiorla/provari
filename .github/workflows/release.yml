@@ -1,6 +1,8 @@
-# For a version's tag (v0.1.0, say), builds provari with its network and model
-# built in for Linux, macOS and Windows, and attaches the archives to a draft
-# release, to be checked and published by hand.
+# For a version's tag (v0.1.0, say), builds provari for Linux, macOS and
+# Windows, and attaches the archives to a draft release, to be checked and
+# published by hand. The archives carry no network: data/fetch.sh, packaged
+# with data/networks.txt, fetches the games' networks and Atomic's model next
+# to the program, where it looks for them.
 name: release
 on:
   push:
@@ -9,7 +11,6 @@ permissions:
   contents: write
 env:
   GH_TOKEN: ${{ github.token }}
-  PROVARI_NETWORKS: ${{ vars.PROVARI_NETWORKS }}
 jobs:
   draft:
     runs-on: ubuntu-latest
@@ -38,8 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup update --no-self-update stable
-      - run: sh data/fetch.sh
-      - run: cargo build --release --locked --features bundled
+      - run: cargo build --release --locked
       - name: On Linux, glibc 2.34 or later, as the README says
         if: runner.os == 'Linux'
         run: |
@@ -56,19 +56,19 @@ jobs:
             echo "needs the C runtime's DLLs" >&2
             exit 1
           fi
-      - name: Package the binary with the license, the README, the guide and the format
+      - name: Package the binary with the license, the README, the guide, the format and the networks' fetcher
         run: |
           name=provari-$GITHUB_REF_NAME-${{ matrix.platform }}
           mkdir "$name"
-          cp LICENSE README.md USAGE.md FORMAT.md "$name"/
+          cp LICENSE README.md USAGE.md FORMAT.md data/fetch.sh data/networks.txt "$name"/
           if [ "$RUNNER_OS" = Windows ]; then
             cp target/release/provari.exe "$name"/
-            "$name"/provari.exe --version | grep "built in"
+            "$name"/provari.exe --version
             7z a "$name.zip" "$name"
             echo "archive=$name.zip" >> "$GITHUB_ENV"
           else
             cp target/release/provari "$name"/
-            "$name"/provari --version | grep "built in"
+            "$name"/provari --version
             tar -czf "$name.tar.gz" "$name"
             echo "archive=$name.tar.gz" >> "$GITHUB_ENV"
           fi

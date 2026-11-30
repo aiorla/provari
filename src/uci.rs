@@ -1,5 +1,6 @@
 //! `provari uci`: provari as an engine of the Universal Chess Interface, for
-//! chess GUIs and tools. It reads UCI's commands from standard input and
+//! chess GUIs and tools, in every game it proves wins in, as `UCI_Variant`
+//! names it: Atomic with its own search, the others with theirs. It reads UCI's commands from standard input and
 //! answers on standard output: `uci`, `isready`, `setoption`, `ucinewgame`,
 //! `position`, `go`, `stop`, `ponderhit` and `quit`. Each `go` runs one search
 //! as `provari prove` does, in a thread of its own so that `isready` and
@@ -26,13 +27,22 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use shakmaty::{Color, Move, Position as _, uci::UciMove, variant::Atomic};
+use shakmaty::{Color, Move, Position as _, uci::UciMove};
 
-use provari::{
-    STACK, board, dfpn::Dfpn, ending, format, lines, position, tablebase::Tablebase, walk,
-};
+use provari::{STACK, dfpn::Dfpn, tablebase::Tablebase, variant, walk};
 
-use super::{Inputs, Options, parse, physical_mb, text};
+use super::{Commanded, Inputs, Options, cli_chess, parse, physical_mb, text, warn, with_defaults};
+
+/// The games `UCI_Variant` names, Atomic's first, as Lichess names them.
+/// Chess with `UCI_Chess960` on is Chess960, as GUIs ask varifish for it.
+const VARIANTS: [&str; 6] = [
+    "atomic",
+    "chess",
+    "chess960",
+    "3check",
+    "crazyhouse",
+    "antichess",
+];
 
 /// Each search's memory in MB, its table and its proofs, unless `--memory` or
 /// `Hash` gives another.
@@ -67,9 +77,11 @@ const COMMANDS: [&str; 11] = [
 /// Where the engine's lines go: standard output, or a test's record.
 type Out = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// `provari uci [OPTIONS]`: the options choose the guide, and give `Hash`
-/// (`--memory`), `Threads` (`--threads`), `SyzygyPath` (`--tablebases`),
-/// `Attacker` (`--attacker`) and `Shorten` (`--shorten`) their defaults;
+/// `provari uci [OPTIONS]`: the options choose the guide, and give
+/// `UCI_Variant` (`--variant`, whose game alone `--network` guides), `Hash`
+/// (`--memory`), `Threads` (`--threads`), `SyzygyPath` (`--tablebases`,
+/// Atomic's tables), `Attacker` (`--attacker`) and `Shorten` (`--shorten`)
+/// their defaults;
 /// `--progress S` is how often a search prints its progress, every second by
 /// default, 0 for never. Each search's budget comes from its `go`.
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -80,16 +92,42 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if options.seconds.is_some() || options.nodes.is_some() || options.most.is_some() {
         return Err("provari uci takes each search's budget from go".into());
     }
-    if options.search != "dfpn" || options.proofs.is_some() || options.out.is_some() {
-        return Err("provari uci searches with df-pn and writes no files".into());
+    if options.proofs.is_some() || options.out.is_some() {
+        return Err("provari uci writes no files".into());
     }
-    let inputs = Inputs::open(&options, true)?;
+    let variant = match options.variant.as_str() {
+        "atomic" => "atomic",
+        "chess" => "chess",
+        "chess960" => "chess960",
+        "3check" => "3check",
+        "crazyhouse" => "crazyhouse",
+        "antichess" | cli_chess::ANTICHESS => "antichess",
+        other => {
+            return Err(format!(
+                "provari uci plays {}, not {other}",
+                VARIANTS.join(", ")
+            ));
+        }
+    };
+    // Atomic's inputs, which SyzygyPath changes, its own network and model
+    // where `--variant` names another game; the other games open their own
+    // at each go.
+    let inputs = if variant == "atomic" {
+        Inputs::open(&with_defaults(&options, "atomic", &mut warn))?
+    } else {
+        let mut atomic = options.clone();
+        (atomic.tablebases, atomic.network, atomic.model) = (None, None, None);
+        Inputs::open(&with_defaults(&atomic, "atomic", &mut warn))?
+    };
     let out: Out = Arc::new(|line: &str| {
         let mut stdout = std::io::stdout().lock();
         // A GUI that has gone reads nothing more, and its commands end.
         let _ = writeln!(stdout, "{line}").and_then(|()| stdout.flush());
     });
-    Engine::new(options, inputs, out).serve(std::io::stdin().lines().map_while(Result::ok));
+    let mut engine = Engine::new(options, inputs, out);
+    engine.variant = variant;
+    engine.networked = variant;
+    engine.serve(std::io::stdin().lines().map_while(Result::ok));
     Ok(())
 }
 
@@ -102,10 +140,18 @@ struct Engine {
     inputs: Arc<Inputs>,
     /// The tablebases' folders, as `SyzygyPath` gives them.
     syzygy: String,
-    /// The position to search, or why the last `position` set up none.
-    root: Result<Atomic, String>,
+    /// The game, as `UCI_Variant` names it.
+    variant: &'static str,
+    /// The game `--variant` named, whose `--network` the options hold.
+    networked: &'static str,
+    /// The words of the last `position`, which set up a position of the
+    /// game, or why they set up none.
+    root: Result<Vec<String>, String>,
     /// Whether searches send their line as `currline` (UCI_ShowCurrLine).
     currline: bool,
+    /// Whether moves are written as Chess960's UCI writes them, castling as
+    /// the king's move to its rook (UCI_Chess960).
+    chess960: bool,
     running: Option<Running>,
     out: Out,
 }
@@ -159,11 +205,29 @@ impl Engine {
             options,
             inputs: Arc::new(inputs),
             syzygy,
-            root: Ok(Atomic::default()),
+            variant: "atomic",
+            networked: "",
+            root: Ok(vec!["startpos".to_owned()]),
             currline: false,
+            chess960: false,
             running: None,
             out,
         }
+    }
+
+    /// The game searched: `UCI_Variant`'s, or Chess960 where it names chess
+    /// and `UCI_Chess960` is on.
+    fn game(&self) -> &'static str {
+        match self.variant {
+            "chess" if self.chess960 => "chess960",
+            variant => variant,
+        }
+    }
+
+    /// Whether `--network` is the game's: the network of the game
+    /// `--variant` named, and chess's for Chess960 too.
+    fn networks(&self, game: &str) -> bool {
+        self.networked == game || (self.networked == "chess" && game == "chess960")
     }
 
     /// Answers each command until `quit`, or until the commands end, as
@@ -189,7 +253,7 @@ impl Engine {
             "uci" => self.identify(),
             "isready" => (self.out)("readyok"),
             "setoption" => self.set_option(args),
-            "position" => self.root = set_up(args),
+            "position" => self.root = self.set_up(args),
             "go" => self.go(args),
             "stop" => self.stop(),
             "ponderhit" => {
@@ -242,7 +306,15 @@ impl Engine {
                 "option name UCI_ShowCurrLine type check default {}",
                 self.currline
             ),
-            "option name UCI_Variant type combo default atomic var atomic".to_owned(),
+            format!(
+                "option name UCI_Chess960 type check default {}",
+                self.chess960
+            ),
+            format!(
+                "option name UCI_Variant type combo default {} var {}",
+                self.variant,
+                VARIANTS.join(" var ")
+            ),
             "uciok".to_owned(),
         ] {
             (self.out)(&line);
@@ -290,10 +362,21 @@ impl Engine {
                 "false" => self.currline = false,
                 _ => self.say(&format!("UCI_ShowCurrLine is true or false, not {value}")),
             },
-            "uci_variant" if !value.eq_ignore_ascii_case("atomic") => {
-                self.say("provari proves Atomic wins only")
+            "uci_chess960" => match value.to_ascii_lowercase().as_str() {
+                "true" => self.chess960 = true,
+                "false" => self.chess960 = false,
+                _ => self.say(&format!("UCI_Chess960 is true or false, not {value}")),
+            },
+            "uci_variant" => {
+                let value = value.to_ascii_lowercase();
+                match VARIANTS.iter().find(|&&name| name == value) {
+                    Some(&variant) => self.variant = variant,
+                    None => self.say(&format!(
+                        "provari plays {}, not {value}",
+                        VARIANTS.join(", ")
+                    )),
+                }
             }
-            "uci_variant" => {}
             _ => self.say(&format!("provari has no option {name}")),
         }
     }
@@ -329,31 +412,114 @@ impl Engine {
         }
     }
 
-    /// Starts a search of the position set up, with `go`'s limits.
+    /// Sets up a position of the game: checks the words, which `go` reads
+    /// again.
+    fn set_up(&self, args: &[&str]) -> Result<Vec<String>, String> {
+        use variant::{AntichessLayer, Chess, Crazyhouse, ThreeCheck};
+        match self.game() {
+            "chess" => set_up::<<Chess as provari::chess::Rules>::Pos>(args, false).map(|_| ()),
+            "chess960" => set_up::<shakmaty::Chess>(args, true).map(|_| ()),
+            "3check" => {
+                set_up::<<ThreeCheck as provari::chess::Rules>::Pos>(args, false).map(|_| ())
+            }
+            "crazyhouse" => {
+                set_up::<<Crazyhouse as provari::chess::Rules>::Pos>(args, false).map(|_| ())
+            }
+            "antichess" => {
+                set_up::<<AntichessLayer as provari::chess::Rules>::Pos>(args, false).map(|_| ())
+            }
+            _ => set_up::<shakmaty::variant::Atomic>(args, false).map(|_| ()),
+        }?;
+        Ok(args.iter().map(|&word| word.to_owned()).collect())
+    }
+
+    /// Starts a search of the position set up, with `go`'s limits, in the
+    /// game `UCI_Variant` names: Atomic's own search, or the game's search
+    /// on the layer, guided by `--network` where `--variant` named the game.
     fn go(&mut self, args: &[&str]) {
+        use variant::{AntichessLayer, Chess, Chess960, Crazyhouse, Guided, ThreeCheck};
+        // A game's search takes `--network` where `--variant` named the
+        // game, else the game's own (`with_defaults`): chess's network guides
+        // Chess960 too.
+        let game = self.game();
+        let mut own = self.options.clone();
+        if !self.networks(game) {
+            (own.network, own.model) = (None, None);
+        }
+        let own = match game {
+            "atomic" | "antichess" => own,
+            game => with_defaults(&own, game, &mut warn),
+        };
+        let guided = own.network.is_some();
+        match game {
+            "chess" if guided => self.go_as::<Guided<Chess>>(args, own),
+            "chess" => self.go_as::<Chess>(args, own),
+            "chess960" if guided => self.go_as::<Guided<Chess960>>(args, own),
+            "chess960" => self.go_as::<Chess960>(args, own),
+            "3check" if guided => self.go_as::<Guided<ThreeCheck>>(args, own),
+            "3check" => self.go_as::<ThreeCheck>(args, own),
+            "crazyhouse" if guided => self.go_as::<Guided<Crazyhouse>>(args, own),
+            "crazyhouse" => self.go_as::<Crazyhouse>(args, own),
+            "antichess" => self.go_as::<AntichessLayer>(args, own),
+            _ => self.go_as::<variant::Atomic>(args, own),
+        }
+    }
+
+    fn go_as<G: Commanded>(&mut self, args: &[&str], options: Options)
+    where
+        G::Pos: Default,
+    {
         let started = Instant::now();
         self.finish();
         let limits = Limits::read(args);
-        let turn = self.root.as_ref().map_or(Color::White, |root| root.turn());
+        let root = self.root.clone().and_then(|words| {
+            set_up::<G::Pos>(
+                &words.iter().map(String::as_str).collect::<Vec<_>>(),
+                G::CHESS960,
+            )
+        });
+        let turn = root.as_ref().map_or(Color::White, |root| root.turn());
         let seconds = limits.seconds(turn).unwrap_or(NO_LIMIT);
-        let mut options = self.options.clone();
+        let mut options = options;
         options.seconds = Some(seconds);
         options.nodes = limits.nodes;
         options.most = limits.mate;
         options.progress = None;
         let every = self.options.progress.unwrap_or(1.0);
-        let job = Job {
-            root: self.root.clone(),
+        // The game's own inputs: Atomic's are the engine's, which SyzygyPath
+        // changes; another game's open for each go, without Atomic's tables
+        // and model.
+        let inputs = match G::shared(&self.inputs) {
+            Some(inputs) => Ok(inputs),
+            None => {
+                let mut own = options.clone();
+                own.tablebases = None;
+                own.model = None;
+                G::refuse(&own).and_then(|()| G::open(&own)).map(Arc::new)
+            }
+        };
+        let inputs = match inputs {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                self.say(&error);
+                (self.out)("bestmove 0000");
+                return;
+            }
+        };
+        let job = Job::<G> {
+            root,
             options,
             started,
             deadline: started + Duration::from_secs_f64(seconds),
             exact: limits.mate.is_some(),
             every: (every > 0.0).then(|| Duration::from_secs_f64(every)),
             currline: self.currline,
+            chess960: self.chess960 || G::CHESS960,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let hold = Arc::new(Hold::new(limits.infinite || limits.ponder));
-        let (inputs, out) = (self.inputs.clone(), self.out.clone());
+        let out = self.out.clone();
+        let chess960 = self.chess960 || G::CHESS960;
         let (stopped, held) = (stop.clone(), hold.clone());
         let thread = std::thread::Builder::new()
             .stack_size(STACK)
@@ -368,7 +534,8 @@ impl Engine {
                 // has ended.
                 drop(inputs);
                 held.wait();
-                out(&format!("bestmove {}", best.map_or("0000".to_owned(), uci)));
+                let best = best.map_or("0000".to_owned(), |m| uci(m, chess960));
+                out(&format!("bestmove {best}"));
             });
         match thread {
             Ok(thread) => self.running = Some(Running { thread, stop, hold }),
@@ -464,14 +631,14 @@ impl Limits {
 
 /// The position a `position` command sets up: `startpos` or `fen FEN`, then
 /// any `moves`, in UCI's notation.
-fn set_up(args: &[&str]) -> Result<Atomic, String> {
+fn set_up<P: provari::chess::Game + Default>(args: &[&str], chess960: bool) -> Result<P, String> {
     let at = args
         .iter()
         .position(|word| *word == "moves")
         .unwrap_or(args.len());
     let mut pos = match &args[..at] {
-        ["startpos", ..] => Atomic::default(),
-        ["fen", fen @ ..] => position(&fen.join(" "))?,
+        ["startpos", ..] => P::default(),
+        ["fen", fen @ ..] => provari::chess::parse_fen_as(&fen.join(" "), chess960)?,
         _ => return Err("position takes startpos or fen FEN".into()),
     };
     for word in args.get(at + 1..).unwrap_or_default() {
@@ -485,14 +652,39 @@ fn set_up(args: &[&str]) -> Result<Atomic, String> {
     Ok(pos)
 }
 
-fn uci(m: Move) -> String {
-    UciMove::from_standard(m).to_string()
+/// A move in UCI: castling as the king's move to its rook's square under
+/// UCI_Chess960 (`chess960`), and else as `chess::uci` writes it.
+fn uci(m: Move, chess960: bool) -> String {
+    if chess960 {
+        UciMove::from_chess960(m).to_string()
+    } else {
+        provari::chess::uci(m)
+    }
+}
+
+/// UCI moves from `root`, written again as `uci` writes them under
+/// UCI_Chess960, as far as they are legal.
+fn in_chess960<P: shakmaty::Position + Clone>(root: &P, moves: &[&str]) -> Vec<String> {
+    let mut pos = root.clone();
+    let mut written = Vec::new();
+    for word in moves {
+        let Some(m) = word
+            .parse::<UciMove>()
+            .ok()
+            .and_then(|m| m.to_move(&pos).ok())
+        else {
+            break;
+        };
+        written.push(uci(m, true));
+        pos.play_unchecked(m);
+    }
+    written
 }
 
 /// A `go`: the position, the options with its budget, when it started and
 /// must stop, and how it reports.
-struct Job {
-    root: Result<Atomic, String>,
+struct Job<G: Commanded> {
+    root: Result<G::Pos, String>,
     options: Options,
     started: Instant,
     deadline: Instant,
@@ -503,11 +695,13 @@ struct Job {
     every: Option<Duration>,
     /// Whether it sends its line as `currline`.
     currline: bool,
+    /// Whether it writes moves under UCI_Chess960.
+    chess960: bool,
 }
 
-impl Job {
+impl<G: Commanded> Job<G> {
     /// Searches and prints what it finds; returns the best move, if any.
-    fn run(&self, inputs: &Inputs, stop: &AtomicBool, out: &Out) -> Option<Move> {
+    fn run(&self, inputs: &G::Inputs, stop: &AtomicBool, out: &Out) -> Option<Move> {
         let say = |text: &str| out(&format!("info string {text}"));
         let root = match &self.root {
             Ok(root) => root,
@@ -516,7 +710,7 @@ impl Job {
                 return None;
             }
         };
-        if let Some((winner, reason)) = ending(root) {
+        if let Some((winner, reason)) = G::over(root) {
             // As Stockfish reports a game already over: lost, or drawn.
             let score = if winner.is_some() { "mate 0" } else { "cp 0" };
             out(&format!("info depth 0 score {score}"));
@@ -538,10 +732,10 @@ impl Job {
             return None;
         }
         let attacker = self.options.attacker.unwrap_or(root.turn());
-        let mut search = match inputs.try_search(root, attacker, &self.options) {
+        let mut search = match G::search(inputs, root, attacker, &self.options) {
             Ok(search) => search,
             Err(error) => {
-                say(&format!("the search's memory: {error}"));
+                say(&error);
                 return None;
             }
         };
@@ -553,22 +747,24 @@ impl Job {
         }
         let started = self.started;
         if let Some(every) = self.every {
-            let (progress_out, from, currline) = (out.clone(), root.clone(), self.currline);
+            let (progress_out, from) = (out.clone(), root.clone());
+            let (currline, chess960) = (self.currline, self.chess960);
             search.set_progress_sink(
                 every,
                 Box::new(move |record| {
-                    for line in progress(record, started, &from, attacker, currline) {
+                    for line in progress(record, started, &from, attacker, currline, chess960) {
                         progress_out(&line);
                     }
                 }),
             );
         }
-        let report = Report {
+        let report = Report::<G> {
             root,
             attacker,
-            tables: inputs.tablebase.as_ref(),
+            inputs,
             exact: self.exact,
             started,
+            chess960: self.chess960,
             out,
         };
         let found = search.solve(root);
@@ -600,13 +796,15 @@ impl Job {
 /// rate, how full the proofs are, in thousandths, and the root move searched
 /// most; then as an `info string`, the root's proof number and the line in
 /// SAN from `root`, as `provari prove`'s status line gives them; and with
-/// `currline`, the line in UCI's notation, as the first CPU's.
-fn progress(
+/// `currline`, the line in UCI's notation, as the first CPU's; under
+/// UCI_Chess960 (`chess960`), the moves as `uci` writes them there.
+fn progress<P: shakmaty::Position + Clone>(
     record: &Value,
     started: Instant,
-    root: &Atomic,
+    root: &P,
     attacker: Color,
     currline: bool,
+    chess960: bool,
 ) -> Vec<String> {
     let ms = (started.elapsed().as_millis() as u64).max(1);
     let nodes = record["nodes"].as_u64().unwrap_or_default();
@@ -617,6 +815,11 @@ fn progress(
         full.min(1000.0) as u64
     );
     if let Some(m) = record["most_searched"].as_str() {
+        let m = if chess960 {
+            in_chess960(root, &[m]).pop().unwrap_or(m.to_owned())
+        } else {
+            m.to_owned()
+        };
         info.push_str(&format!(" currmove {m}"));
     }
     let (numbers, plies) = text::progress(record, root, attacker);
@@ -631,18 +834,24 @@ fn progress(
         .map(|line| line.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     if currline && !moves.is_empty() {
+        let moves = if chess960 {
+            in_chess960(root, &moves)
+        } else {
+            moves.iter().map(|&m| m.to_owned()).collect()
+        };
         lines.push(format!("info currline 1 {}", moves.join(" ")));
     }
     lines
 }
 
 /// How a search's wins are reported.
-struct Report<'a> {
-    root: &'a Atomic,
+struct Report<'a, G: Commanded> {
+    root: &'a G::Pos,
     attacker: Color,
-    tables: Option<&'a Tablebase>,
+    inputs: &'a G::Inputs,
     exact: bool,
     started: Instant,
+    chess960: bool,
     out: &'a Out,
 }
 
@@ -654,26 +863,17 @@ struct Win {
     line: Vec<Move>,
 }
 
-impl Report<'_> {
+impl<G: Commanded> Report<'_, G> {
     /// The win of a search that has found one, as its proof is written: a
     /// longest line against its moves.
-    fn describe(&self, search: &Dfpn) -> Result<Win, String> {
-        let tables = if self.exact { None } else { self.tables };
-        let (header, indices, _) =
-            format::walk_search(self.root, self.attacker, tables, |pos, furthest| {
-                search.proof_move(pos, furthest)
-            })?;
-        let (_, _, moves) = format::strategy(&header, &indices, tables)?;
-        let (mut line, _) =
-            lines::Proof::new(self.attacker, moves).longest_line(self.root, tables)?;
+    fn describe(&self, search: &Dfpn<'_, G>) -> Result<Win, String> {
+        let (moves, tablebases, mut line) =
+            G::described(search, self.inputs, self.root, self.attacker, self.exact)?;
         if line.is_empty() {
-            // The tables decide the root itself: the search's move, or for
-            // the defender, who loses whatever it plays, any.
+            // The tables decide the root itself: a move that wins at once,
+            // or for the defender, who loses whatever it plays, any.
             line.extend(if self.root.turn() == self.attacker {
-                let pos = board::Position::from_atomic(self.root);
-                walk::winning_capture(self.root, self.attacker).or_else(|| {
-                    search.winning_move(self.root, &(pos.hash(), pos.halfmoves()), false)
-                })
+                walk::winning(self.root, self.attacker)
             } else {
                 self.root.legal_moves().first().copied()
             });
@@ -682,14 +882,14 @@ impl Report<'_> {
             return Err("the proof gives no move at its root".into());
         }
         Ok(Win {
-            moves: header.moves,
-            tablebases: header.tablebases > 0,
+            moves,
+            tablebases,
             line,
         })
     }
 
     /// Reports the first win a search found.
-    fn win(&self, search: &Dfpn) -> Option<Win> {
+    fn win(&self, search: &Dfpn<'_, G>) -> Option<Win> {
         match self.describe(search) {
             Ok(win) => {
                 self.print(&win, search);
@@ -705,7 +905,7 @@ impl Report<'_> {
     /// A win's line: its score from the side to move's view, as a mate in
     /// moves, or with lines ending at tablebase verdicts, which give no exact
     /// length, as a tablebase win.
-    fn print(&self, win: &Win, search: &Dfpn) {
+    fn print(&self, win: &Win, search: &Dfpn<'_, G>) {
         let plies = win.line.len();
         let sign = if self.root.turn() == self.attacker {
             1
@@ -718,7 +918,7 @@ impl Report<'_> {
             format!("mate {}", sign * i64::from(win.moves))
         };
         let ms = (self.started.elapsed().as_millis() as u64).max(1);
-        let pv: Vec<String> = win.line.iter().map(|&m| uci(m)).collect();
+        let pv: Vec<String> = win.line.iter().map(|&m| uci(m, self.chess960)).collect();
         (self.out)(&format!(
             "info depth {plies} score {score} nodes {} nps {} time {ms} pv {}",
             search.nodes,
@@ -737,7 +937,7 @@ impl Report<'_> {
 
     /// A search's last line, when it ends without a win or after shortening
     /// one.
-    fn end(&self, search: &Dfpn) {
+    fn end(&self, search: &Dfpn<'_, G>) {
         let ms = (self.started.elapsed().as_millis() as u64).max(1);
         (self.out)(&format!(
             "info time {ms} nodes {} nps {}",
@@ -747,7 +947,7 @@ impl Report<'_> {
     }
 
     /// Why a search ended without a win.
-    fn no_win(&self, search: &Dfpn, most: Option<u32>) -> String {
+    fn no_win(&self, search: &Dfpn<'_, G>, most: Option<u32>) -> String {
         let side = if self.attacker.is_white() {
             "White"
         } else {
@@ -780,7 +980,7 @@ mod tests {
     use serde_json::json;
     use shakmaty::{Color, Move, Position as _, san::SanPlus, uci::UciMove, variant::Atomic};
 
-    use super::{Engine, Limits, Out, Report, Win};
+    use super::{Engine, Limits, Out, Report, Win, uci};
     use crate::{Inputs, parse};
 
     /// A position whose first win, in 8 moves after 1,243 nodes with the
@@ -840,11 +1040,46 @@ mod tests {
             "option name Attacker type combo default Mover var Mover var White var Black",
             "option name Shorten type check default false",
             "option name UCI_ShowCurrLine type check default false",
-            "option name UCI_Variant type combo default atomic var atomic",
+            "option name UCI_Chess960 type check default false",
+            "option name UCI_Variant type combo default atomic var atomic var chess var chess960 var 3check var crazyhouse var antichess",
         ] {
             assert!(lines.iter().any(|line| line == option), "{option}");
         }
         assert_eq!(lines[lines.len() - 2..], ["uciok", "readyok"]);
+    }
+
+    /// Chess960 is UCI_Variant chess960, or chess with UCI_Chess960 on;
+    /// standard chess reads no castling of Chess960's. Castling is the
+    /// king's move to its rook outside the corners, and everywhere under
+    /// UCI_Chess960.
+    #[test]
+    fn plays_chess960() {
+        use shakmaty::Square;
+        let castle = |king, rook| Move::Castle { king, rook };
+        assert_eq!(uci(castle(Square::E1, Square::H1), false), "e1g1");
+        assert_eq!(uci(castle(Square::E8, Square::A8), false), "e8c8");
+        assert_eq!(uci(castle(Square::E1, Square::H1), true), "e1h1");
+        assert_eq!(uci(castle(Square::B1, Square::A1), false), "b1a1");
+        assert_eq!(uci(castle(Square::F1, Square::G1), false), "f1g1");
+        for (variant, chess960, castles) in [
+            ("chess960", "false", true),
+            ("chess960", "true", true),
+            ("chess", "true", true),
+            ("chess", "false", false),
+        ] {
+            let lines = session(&[
+                &format!("setoption name UCI_Variant value {variant}"),
+                &format!("setoption name UCI_Chess960 value {chess960}"),
+                "position fen 2rkr3/2p1p3/8/8/8/8/8/RK6 w A - 0 1",
+                "go nodes 1000",
+                "isready",
+            ]);
+            assert_eq!(
+                lines.iter().any(|line| line == "bestmove b1a1"),
+                castles,
+                "{variant} {chess960}: {lines:?}"
+            );
+        }
     }
 
     /// A win's score counts moves from the side to move's view, negative for
@@ -870,6 +1105,45 @@ mod tests {
         );
     }
 
+    /// UCI_Variant plays every game: standard chess's mate, Three-check's
+    /// third check, a Crazyhouse drop, and Antichess's win by losing all.
+    #[test]
+    fn plays_every_game() {
+        let lines = session(&[
+            "setoption name UCI_Variant value chess",
+            "position fen 6k1/5ppp/8/8/8/8/8/R3R1K1 w - - 0 1",
+            "go nodes 1000",
+            "setoption name UCI_Variant value 3check",
+            "position fen 4k3/8/8/8/8/8/8/R3K3 w - - 2+3 0 1",
+            "go nodes 1000",
+            "setoption name UCI_Variant value crazyhouse",
+            "position fen 6k1/5ppp/8/8/8/8/8/6K1[R] w - - 0 1",
+            "go nodes 1000",
+            "setoption name UCI_Variant value antichess",
+            "position fen 8/8/8/8/8/8/1p6/R7 w - - 0 1",
+            "go nodes 1000",
+        ]);
+        let best: Vec<&str> = lines
+            .iter()
+            .filter(|line| line.starts_with("bestmove") || line.contains("score"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            best,
+            [
+                "info depth 1 score mate 1 nodes 1 pv a1a8",
+                "bestmove a1a8",
+                "info depth 3 score mate 2 nodes 11 pv a1a8 e8d7 a8a7",
+                "bestmove a1a8",
+                "info depth 1 score mate 1 nodes 1 pv R@a8",
+                "bestmove R@a8",
+                "info depth 2 score mate 1 nodes 2 pv a1c1 b2c1q",
+                "bestmove a1c1",
+            ],
+            "{lines:?}"
+        );
+    }
+
     /// A win whose lines may end at tablebase verdicts scores as Stockfish
     /// scores tablebase wins, from the side to move's view, and an `info
     /// string` gives the moves within which every line wins or reaches one.
@@ -889,12 +1163,14 @@ mod tests {
                     m
                 })
                 .collect();
-            let report = Report {
+            let inputs = inputs();
+            let report = Report::<provari::variant::Atomic> {
                 root: &root,
                 attacker: Color::White,
-                tables: None,
+                inputs: &inputs,
                 exact: false,
                 started: Instant::now(),
+                chess960: false,
                 out: &out,
             };
             let search = Dfpn::new(&root, None, Guide::Hand, Instant::now(), split(1, 0));
@@ -965,7 +1241,7 @@ mod tests {
                 "bestmove 0000",
                 "info string e1e3 is not a legal move here",
                 "bestmove 0000",
-                "info string bad FEN: invalid turn part in fen",
+                "info string bad FEN \"4k3/8/8/8/8/8/8/4K3 x - - 0 1\": invalid turn part in fen",
                 "bestmove 0000",
             ]
         );
@@ -986,7 +1262,7 @@ mod tests {
         let prove = |args: &[&str]| {
             let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
             let (_, options) = parse(&args).unwrap();
-            crate::run(SHORTENS, None, &options, &inputs(), None)
+            crate::run::<provari::variant::Atomic>(SHORTENS, None, &options, &inputs(), None)
         };
         let proved = prove(&["--nodes", "3000", "--memory", "16"]);
         assert_eq!(
@@ -1077,7 +1353,7 @@ mod tests {
             "setoption name Attacker value red",
             "setoption name Shorten value maybe",
             "setoption name UCI_ShowCurrLine value perhaps",
-            "setoption name UCI_Variant value chess",
+            "setoption name UCI_Variant value horde",
             "setoption name UCI_Variant value atomic",
             "setoption name Clear Hash",
             "setoption name SyzygyPath value <empty>",
@@ -1090,7 +1366,7 @@ mod tests {
                 "info string the attacker is Mover, White or Black, not red",
                 "info string Shorten is true or false, not maybe",
                 "info string UCI_ShowCurrLine is true or false, not perhaps",
-                "info string provari proves Atomic wins only",
+                "info string provari plays atomic, chess, chess960, 3check, crazyhouse, antichess, not horde",
                 "info string provari has no option Clear Hash",
             ]
         );

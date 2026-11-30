@@ -26,7 +26,7 @@
 //! its best few start dearer.
 //!
 //! Each expanded position is evaluated once, by a hand-crafted evaluation,
-//! Atomic-Stockfish's network, or a provability model, and its prospects for
+//! varifish's network, or a provability model, and its prospects for
 //! the attacker, as a step from behind to ahead, scale its new children's
 //! starting numbers (EF-PN, Winands and Schadd): lines that look winnable
 //! start cheaper to prove and harder to refute.
@@ -35,20 +35,23 @@
 //! attacker exploding the king at once, the defender mated, and a defence
 //! after which every move lets the king be exploded (`recomputed`).
 
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, TryReserveError};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Condvar, Mutex, PoisonError};
 
 use crate::clock::Instant;
 
-use shakmaty::{Color, uci::UciMove, variant::Atomic};
+use shakmaty::{Color, variant::Atomic};
 
-use super::{Board, Child, Dfpn, GROUP, LAST, Numbers, Store, Value, Variant, lock, mated};
+use super::guide::perturb_model_step;
+use super::network::Frames;
+use super::{Child, Dfpn, LAST, Numbers, Store, Value, before, lock, mated, proof_through};
 use crate::board::{Effect, Move, Position};
+use crate::chess::position::Listed;
+use crate::chess::{Aid, Entry, Rules, Take};
 use crate::model::{FEATURES, Model};
 use crate::moves::{self, Mover};
-use crate::nnue::{Accumulator, Network, RefreshCache, Transformed};
+use crate::nnue::{Accumulator, KEPT, Network, Transformed};
 use crate::proofs::Proof;
 use crate::search::{Key, Status, status};
 use crate::table::Known;
@@ -82,21 +85,15 @@ const EVASIONS: u32 = 8;
 const UNLIKELY: u32 = 2;
 /// How many positions a replay of a sibling's proof may visit.
 const SIMULATION: u32 = 16;
-/// EF-PN's parameters: how much a parent's evaluation weighs on its new
-/// children's starting numbers, and the evaluation that decides a position:
-/// five pawns for the network, 500 for the hand-crafted evaluation.
-const EF_A: u32 = 10;
-const EF_B: u32 = 5;
-/// How steeply a model's chance scales the starting numbers: by 10^MAGNITUDE
-/// for each unit of its logit, down for proof numbers and up for disproof
-/// numbers.
-const MAGNITUDE: f32 = 0.25;
+/// The evaluation that decides a position: five pawns for the network, 500
+/// for the hand-crafted evaluation.
 const DECISIVE: i32 = 5 * 208;
 const HAND_DECISIVE: i32 = 500;
 
 /// What guides the search's starting numbers.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub enum Guide<'a> {
+    #[default]
     None,
     /// The hand-crafted evaluation, cheap.
     Hand,
@@ -127,80 +124,36 @@ impl<'a> Guide<'a> {
 }
 
 /// What each thread of an Atomic search keeps: the guide and the tables it
-/// reads, the network's layers along its line, its history and its
-/// scratch.
+/// reads, the network's layers along its line and its scratch.
 pub struct State<'a> {
     tablebase: Option<&'a Tablebase>,
     guide: Guide<'a>,
-    /// The network's first layer at each depth of the line, each computed
-    /// from its parent's.
-    frames: Vec<Accumulator>,
-    /// The first layer at each king square, for the network's refreshes.
-    refresh_cache: Option<RefreshCache>,
+    /// The network's first layers along the line, and the expanded
+    /// position's as the dense layers and the model read it.
+    frames: Frames<KEPT>,
     /// A plain move's first layer while the moves are graded.
     scratch_frame: Box<Accumulator>,
     scratch_transformed: Box<Transformed>,
-    /// The expanded position's first layer as the dense layers and the model
-    /// read it.
-    transformed: Box<Transformed>,
-    /// How often each attacker move, by piece and destination, proved a
-    /// position, and how often each defence refuted one.
-    attack_history: Vec<u32>,
-    defense_history: Vec<u32>,
-    /// The legal moves being scored, the expanded position's or its passed
-    /// position's, with their effects and whether the filter may hold their
-    /// children.
-    scratch: Vec<(Move, Effect, bool)>,
     /// The line of a replay (`simulate`), kept between replays.
     line: Vec<u64>,
 }
 
-impl Board for Position {
-    fn hash(&self) -> u64 {
-        Position::hash(self)
-    }
+/// Atomic's guide and tablebases, what its search is given beyond its rules,
+/// with what each thread keeps of its own techniques.
+pub enum Aids {}
 
-    fn halfmoves(&self) -> u32 {
-        Position::halfmoves(self)
-    }
-
-    fn turn(&self) -> Color {
-        Position::turn(self)
-    }
-
-    fn play(&self, m: Move) -> Position {
-        Position::play(self, m)
-    }
-
-    fn pieces(&self) -> u32 {
-        self.occupied().count() as u32
-    }
-
-    fn uci(&self, m: Move) -> String {
-        UciMove::from_standard(self.to_shakmaty(m)).to_string()
-    }
-}
-
-impl Variant for variant::Atomic {
-    const EPSILON: u32 = 8;
-
-    type Root = Atomic;
-    type Board = Position;
+impl Aid<variant::Atomic> for Aids {
     type Shared<'a> = (Option<&'a Tablebase>, Guide<'a>);
     type State<'a> = State<'a>;
+    type Memo = ();
 
     fn state((tablebase, guide): Self::Shared<'_>) -> State<'_> {
         State {
             tablebase,
             guide,
-            frames: Vec::new(),
-            refresh_cache: None,
+            frames: Frames::default(),
             scratch_frame: Box::default(),
             scratch_transformed: Box::default(),
-            transformed: Box::default(),
-            attack_history: vec![0; 7 * 64],
-            defense_history: vec![0; 7 * 64],
-            scratch: Vec::new(),
             line: Vec::new(),
         }
     }
@@ -209,27 +162,74 @@ impl Variant for variant::Atomic {
         (state.tablebase, state.guide)
     }
 
-    fn clear(state: &mut Self::State<'_>) {
-        state.attack_history.fill(0);
-        state.defense_history.fill(0);
+    /// The attacker's plain moves wait together, except where a pawn move
+    /// could reach the tablebases.
+    fn groups(search: &Dfpn<'_, variant::Atomic>, pos: &Position) -> bool {
+        search
+            .var
+            .aid
+            .tablebase
+            .is_none_or(|tables| pos.occupied().count() > tables.max_pieces() + 1)
     }
 
-    fn board(root: &Atomic) -> Position {
-        Position::from_atomic(root)
+    /// With one move left a plain move neither captures nor checks, so it
+    /// cannot win, unless a pawn's reaches a tablebase win.
+    fn last_keeps(search: &Dfpn<'_, variant::Atomic>, pos: &Position, m: Move) -> bool {
+        !search.exact
+            && search
+                .var
+                .aid
+                .tablebase
+                .is_some_and(|tables| pos.occupied().count() <= tables.max_pieces())
+            && pos.role_at(m.from()) == Some(shakmaty::Role::Pawn)
     }
+
+    #[inline(always)]
+    fn step(
+        search: &mut Dfpn<'_, variant::Atomic>,
+        pos: &Position,
+        attacking: bool,
+        children: &[Child],
+        held: u32,
+    ) -> Option<f32> {
+        search.step(pos, attacking, children, held)
+    }
+
+    #[inline(always)]
+    fn grade(search: &mut Dfpn<'_, variant::Atomic>, pos: &Position, plain: &mut [Child]) {
+        search.grade(pos, plain);
+    }
+}
+
+/// Atomic as a game of the layer the variants share, on provari's own board
+/// with Atomic's moves (`board::Atom`), with its own scoring of moves and
+/// its own techniques in place of the common ones, until those take them in.
+impl Rules for variant::Atomic {
+    type Pos = Atomic;
+    type Board = Position;
+    type Aid = Aids;
+    const NAME: &'static str = "atomic";
+    const EPSILON: u32 = 8;
+    const DROPS_SHORT: bool = true;
+    const HISTORY: bool = true;
+    const GROUP: Option<u32> = Some(QUIET);
+    const SHORTCUT: bool = true;
 
     fn status(root: &Atomic, attacker: Color) -> Status {
         status(root, attacker)
     }
 
-    fn children(
+    #[inline(always)]
+    fn child(
         search: &mut Dfpn<'_, Self>,
         pos: &Position,
+        mover: &Mover,
+        &(Listed { effect, m }, _, _, seen): &Entry<Self>,
         attacking: bool,
-        remaining: u32,
-        children: &mut Vec<Child>,
-    ) -> Option<f32> {
-        search.children(pos, attacking, remaining, children)
+        left: u32,
+        _rated: bool,
+    ) -> Child {
+        search.evaluate(pos, mover, m, &effect, seen, attacking, left, EVASIONS)
     }
 
     fn scored(
@@ -243,26 +243,6 @@ impl Variant for variant::Atomic {
         if !attacking && fresh && !children.is_empty() && !pos.in_check() {
             search.replay_threat(pos, remaining, children);
         }
-    }
-
-    /// A mate is settled before the search reaches it, except at the root;
-    /// anything else is a stalemate, a draw.
-    fn no_moves(search: &mut Dfpn<'_, Self>, pos: &Position) -> Value {
-        if pos.in_check() {
-            search.mated(pos).unwrap_or(Value::DRAWN)
-        } else {
-            Value::DRAWN
-        }
-    }
-
-    fn open_group(
-        search: &mut Dfpn<'_, Self>,
-        pos: &Position,
-        remaining: u32,
-        children: &mut Vec<Child>,
-        step: Option<f32>,
-    ) {
-        search.open_group(pos, remaining, children, step);
     }
 
     /// A defence just proven may prove its siblings too: its proof is
@@ -283,9 +263,9 @@ impl Variant for variant::Atomic {
             sibling.simulated = true;
             let position = pos.play(sibling.m);
             let mut left = SIMULATION;
-            let mut line = std::mem::take(&mut search.var.line);
+            let mut line = std::mem::take(&mut search.var.aid.line);
             let reached = search.simulate(&position, next, remaining, &mut left, &mut line);
-            search.var.line = line;
+            search.var.aid.line = line;
             if reached.is_some_and(|(length, _)| length <= remaining) {
                 debug_assert!(
                     search.full
@@ -295,12 +275,6 @@ impl Variant for variant::Atomic {
                 sibling.value = Value::WON;
             }
         }
-    }
-
-    fn refuted(search: &mut Dfpn<'_, Self>, pos: &Position, m: Move) {
-        let index = history_index(pos, m);
-        let history = &mut search.var.defense_history;
-        history[index] = history[index].saturating_add(1);
     }
 
     fn record_proof(
@@ -371,7 +345,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
     /// that holds at the counter, or with `furthest` the one that holds at
     /// the highest counter (`kept_proof`).
     pub fn winning_move(&self, pos: &Atomic, key: &Key, furthest: bool) -> Option<shakmaty::Move> {
-        let pos = Position::from_atomic(pos);
+        let pos = Position::of(pos);
         let m = match self.short_proof(&pos).and_then(|proof| proof.m) {
             Some(m) => m,
             None => match self.kept_proof(key.0, key.1, furthest) {
@@ -403,7 +377,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         let ahead = Ahead::default();
         let moves = WalkMoves {
             attacker: self.attacker,
-            tables: self.var.tablebase.filter(|_| !self.exact),
+            tables: self.var.aid.tablebase.filter(|_| !self.exact),
             store: &self.store,
             filtering: self.filtering,
         };
@@ -422,7 +396,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
                     ahead.stop();
                     return self.winning_move(pos, key, true);
                 }
-                let pos = Position::from_atomic(pos);
+                let pos = Position::of(pos);
                 let m = match ahead.take(key) {
                     Some(m) => m,
                     None => {
@@ -450,126 +424,10 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         }
     }
 
-    /// Scores a position's moves into `children`, with `remaining` attacker
-    /// moves left, and returns the step its evaluation scaled their starting
-    /// numbers by.
-    pub(super) fn children(
-        &mut self,
-        pos: &Position,
-        attacking: bool,
-        remaining: u32,
-        children: &mut Vec<Child>,
-    ) -> Option<f32> {
-        let candidates = pos.pseudo_legal();
-        let mover = Mover::new(pos);
-        // The attacker's plain moves wait together, except where a pawn move
-        // could reach the tablebases.
-        let group = attacking
-            && self
-                .var
-                .tablebase
-                .is_none_or(|tables| pos.occupied().count() > tables.max_pieces() + 1);
-        let mut plain = 0;
-        let left = remaining.saturating_sub(u32::from(attacking));
-        if attacking && left == 0 && !self.record {
-            self.last_children(pos, &mover, children);
-            return None;
-        }
-        // First every legal move's effect and its child's bit in the filter,
-        // starting the table reads of the children it may hold: the reads do
-        // not wait on one another, so their latencies overlap.
-        let mut legal = std::mem::take(&mut self.var.scratch);
-        legal.clear();
-        let filtering = self.filtering;
-        for &m in candidates.as_slice() {
-            if group && mover.plain(m) {
-                plain += u32::from(mover.legal(m));
-                continue;
-            }
-            if mover.legal(m) {
-                let effect = mover.full_effect(m);
-                self.prefetch_child(effect.hash, left, filtering);
-                legal.push((m, effect, !filtering));
-            }
-        }
-        // Then the filter's bits, their loads under way, and the table reads
-        // of the children it may hold.
-        if filtering {
-            self.read_filter(&mut legal, left);
-        }
-        children.clear();
-        self.mark_repetitions(pos.halfmoves());
-        for &(m, effect, seen) in &legal {
-            children.push(self.evaluate(pos, &mover, m, &effect, seen, attacking, left, EVASIONS));
-        }
-        self.var.scratch = legal;
-        if plain > 0 {
-            let key = self.key(pos.hash(), remaining) ^ GROUP;
-            let counter = pos.halfmoves();
-            let known = self
-                .lookup(key, counter, |_| false)
-                .filter(|value| value.numbers.disproof != 0);
-            children.push(Child {
-                m: Move::default(),
-                hash: key,
-                counter,
-                value: known.unwrap_or(Value::open(Numbers {
-                    proof: QUIET,
-                    disproof: plain,
-                })),
-                exploded: false,
-                winning: false,
-                score: 0,
-                simulated: false,
-                fresh: known.is_none(),
-                group: true,
-            });
-        }
-        let step = self.step(pos, attacking, children, plain);
-        scale(children, attacking, step);
-        step
-    }
-
-    /// `children` for an attacker position with one move left, where only a
-    /// move that wins at once counts: a plain move neither captures nor
-    /// checks, so it cannot and is left out, unless a pawn move may reach a
-    /// tablebase win; every other child is decided where it is scored, so
-    /// nothing needs the position's evaluation. Apart from `children`, so
-    /// that searches without a limit run the same code.
-    #[inline(never)]
-    fn last_children(&mut self, pos: &Position, mover: &Mover, children: &mut Vec<Child>) {
-        let mut legal = std::mem::take(&mut self.var.scratch);
-        legal.clear();
-        let filtering = self.filtering;
-        let tables = !self.exact
-            && self
-                .var
-                .tablebase
-                .is_some_and(|tables| pos.occupied().count() <= tables.max_pieces());
-        for &m in pos.pseudo_legal().as_slice() {
-            let kept =
-                !mover.plain(m) || tables && pos.role_at(m.from()) == Some(shakmaty::Role::Pawn);
-            if !kept || !mover.legal(m) {
-                continue;
-            }
-            let effect = mover.full_effect(m);
-            self.prefetch_child(effect.hash, 0, filtering);
-            legal.push((m, effect, !filtering));
-        }
-        if filtering {
-            self.read_filter(&mut legal, 0);
-        }
-        children.clear();
-        self.mark_repetitions(pos.halfmoves());
-        for &(m, effect, seen) in &legal {
-            children.push(self.evaluate(pos, mover, m, &effect, seen, true, 0, EVASIONS));
-        }
-        self.var.scratch = legal;
-    }
-
     /// The expanded position's evaluation for the attacker, squashed to a
     /// step from 0, the defender clearly ahead, to 2, the attacker clearly
     /// ahead, when an evaluation guides the search.
+    #[inline(always)]
     fn step(
         &mut self,
         pos: &Position,
@@ -579,6 +437,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
     ) -> Option<f32> {
         let value = self
             .var
+            .aid
             .guide
             .network()
             .map(|network| self.network_value(network, pos));
@@ -587,7 +446,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
             self.recorded = Some(self.features(pos, attacking, children, plain, value));
             self.record = false;
         }
-        let step = match self.var.guide {
+        let step = match self.var.aid.guide {
             Guide::None => None,
             Guide::Hand => {
                 let value = crate::eval::evaluate(pos);
@@ -596,11 +455,11 @@ impl<'a> Dfpn<'a, variant::Atomic> {
             Guide::Network(_) => value.map(|value| self.band(pos, value, DECISIVE)),
             Guide::Model(model, network) => {
                 let features = self.features(pos, attacking, children, plain, value);
-                // The position's first layer, which `network_value` just
+                // The position's first layer, which `Frames::value` just
                 // transformed.
                 let layer = network
                     .filter(|_| model.reads_layer())
-                    .map(|_| &*self.var.transformed);
+                    .map(|_| &*self.var.aid.frames.transformed);
                 let logit = |chance: f32| {
                     let chance = chance.clamp(1e-6, 1.0 - 1e-6);
                     (chance / (1.0 - chance)).ln()
@@ -625,7 +484,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         }
         let mixed = (pos.hash() ^ self.seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let unit = (mixed >> 40) as f32 / (1 << 23) as f32 - 1.0;
-        if matches!(self.var.guide, Guide::Model(..)) {
+        if matches!(self.var.aid.guide, Guide::Model(..)) {
             perturb_model_step(step, unit)
         } else {
             step * (1.0 + 0.01 * unit)
@@ -633,31 +492,10 @@ impl<'a> Dfpn<'a, variant::Atomic> {
     }
 
     /// The network's evaluation for the side to move, with its first layer
-    /// transformed into `transformed`, where the model reads it. The line's
-    /// first layers follow the search down: this depth's from its parent's,
-    /// which the parent computed when it expanded.
+    /// transformed where the model reads it (`Frames::value`).
     fn network_value(&mut self, network: &Network, pos: &Position) -> i32 {
         let level = self.path.len();
-        if self.var.frames.len() <= level {
-            self.var.frames.resize_with(level + 1, Accumulator::default);
-        }
-        let (parents, frames) = self.var.frames.split_at_mut(level);
-        let frame = &mut frames[0];
-        match parents.last() {
-            Some(parent) => {
-                let cache = self
-                    .var
-                    .refresh_cache
-                    .get_or_insert_with(|| RefreshCache::new(network));
-                network.update(parent, pos, frame, cache);
-            }
-            None => network.refresh(pos, frame),
-        }
-        network.transform(frame, pos, &mut self.var.transformed);
-        let value = network.output_from(&self.var.transformed, frame, pos);
-        debug_assert_eq!(value, network.evaluate(pos));
-        debug_assert!(self.var.transformed.values == network.evaluate_layer(pos));
-        value
+        self.var.aid.frames.value(network, level, pos)
     }
 
     /// A position's features for the provability model, from the attacker's
@@ -751,56 +589,21 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         }
     }
 
-    /// Scores the plain moves a group held, as `children` would have.
-    fn open_group(
-        &mut self,
-        pos: &Position,
-        remaining: u32,
-        children: &mut Vec<Child>,
-        step: Option<f32>,
-    ) {
-        let first = children.len();
-        let mover = Mover::new(pos);
-        let left = remaining.saturating_sub(1);
-        // The moves first, their filter words' loads started, as in `children`.
-        let mut plain = std::mem::take(&mut self.var.scratch);
-        plain.clear();
-        let filtering = self.filtering;
-        for &m in pos.pseudo_legal().as_slice() {
-            if mover.plain(m) && mover.legal(m) {
-                let effect = mover.full_effect(m);
-                self.prefetch_child(effect.hash, left, filtering);
-                plain.push((m, effect, !filtering));
-            }
-        }
-        if filtering {
-            self.read_filter(&mut plain, left);
-        }
-        self.mark_repetitions(pos.halfmoves());
-        for &(m, effect, seen) in &plain {
-            children.push(self.evaluate(pos, &mover, m, &effect, seen, true, left, EVASIONS));
-        }
-        self.var.scratch = plain;
-        scale(&mut children[first..], true, step);
-        self.grade(pos, &mut children[first..]);
-    }
-
     /// Raises the starting numbers of the plain moves the network likes less
     /// than its best `GRADED`, by its evaluation after each.
     fn grade(&mut self, pos: &Position, plain: &mut [Child]) {
-        if !self.var.guide.grades() {
+        if !self.var.aid.guide.grades() {
             return;
         }
-        let Some(network) = self.var.guide.network() else {
+        let Some(network) = self.var.aid.guide.network() else {
             return;
         };
-        // The expanded position's first layer, which `network_value` computed
+        // The expanded position's first layer, which `Frames::value` computed
         // when this visit expanded it.
         let level = self.path.len();
-        if self.var.frames.len() <= level || plain.len() <= GRADED {
+        if self.var.aid.frames.line.len() <= level || plain.len() <= GRADED {
             return;
         }
-        let pieces = pos.occupied().count() as u32;
         // The best GRADED values and their moves, earlier moves first among
         // equal values.
         let mut best: [Option<(i32, usize)>; GRADED] = [None; GRADED];
@@ -812,21 +615,20 @@ impl<'a> Dfpn<'a, variant::Atomic> {
             // from the expanded position's without building the position.
             let (m, them) = (child.m, !pos.turn());
             network.update_quiet(
-                &self.var.frames[level],
+                &self.var.aid.frames.line[level],
                 m.from(),
                 m.to(),
-                &mut self.var.scratch_frame,
+                &mut self.var.aid.scratch_frame,
             );
             network.transform_for(
-                &self.var.scratch_frame,
+                &self.var.aid.scratch_frame,
                 them,
-                &mut self.var.scratch_transformed,
+                &mut self.var.aid.scratch_transformed,
             );
             // The defender moves next: the attacker's view is the negation.
             let value = -network.output_for(
-                &self.var.scratch_transformed,
-                &self.var.scratch_frame,
-                pieces,
+                &self.var.aid.scratch_transformed,
+                &self.var.aid.scratch_frame,
                 them,
             );
             debug_assert_eq!(value, -network.evaluate(&pos.play(m)));
@@ -866,12 +668,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         let counter = effect.counter;
         let hash = effect.hash;
         let key = self.key(hash, remaining);
-        let history = if attacking {
-            &self.var.attack_history
-        } else {
-            &self.var.defense_history
-        };
-        let score = history[history_index(pos, m)];
+        let score = self.history(pos, m, attacking);
         let child = |value: Value, exploded: bool| Child {
             m,
             hash,
@@ -920,7 +717,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         // The tables decide a child reached by a capture or pawn move, with
         // any moves left.
         if counter == 0
-            && self.var.tablebase.is_some()
+            && self.var.aid.tablebase.is_some()
             && let Some(value) = self.tablebase_value(pos, m, effect, key, seen)
         {
             return child(value, false);
@@ -1027,7 +824,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         key: u64,
         seen: bool,
     ) -> Option<Value> {
-        let tables = self.var.tablebase?;
+        let tables = self.var.aid.tablebase?;
         if effect.occupied.count() > tables.max_pieces() {
             return None;
         }
@@ -1096,11 +893,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         line.pop();
         let (length, limit) = reached?;
         let mates = mated(length, limit);
-        let limit = if after.halfmoves() == 0 {
-            LAST
-        } else {
-            limit.saturating_sub(1).min(LAST)
-        };
+        let limit = before(after.halfmoves(), limit);
         let proof = Proof {
             m: Some(m),
             length: length + 1,
@@ -1176,11 +969,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
                 break;
             };
             length = length.max(reply_length);
-            limit = limit.min(if next.halfmoves() == 0 {
-                LAST
-            } else {
-                reply_limit.saturating_sub(1).min(LAST)
-            });
+            limit = limit.min(before(next.halfmoves(), reply_limit));
         }
         line.pop();
         // No defence at all is a mate if in check, else a stalemate.
@@ -1273,7 +1062,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         if self.short_drops() == 0 {
             return None;
         }
-        let tables = self.var.tablebase.filter(|_| !self.exact);
+        let tables = self.var.aid.tablebase.filter(|_| !self.exact);
         let (length, m) = crate::format::short(pos, self.attacker, tables)?;
         Some(Proof {
             m,
@@ -1312,7 +1101,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
     /// Keeps an attacker position's proof, mated whether its move mates,
     /// unless it explodes the king at once: those make up most short proofs,
     /// and replays make many of them.
-    fn keep_proof(&mut self, pos: &Position, proof: Proof, mated: bool) {
+    fn keep_win(&mut self, pos: &Position, proof: Proof, mated: bool) {
         if proof.length <= 1 && self.exploding(pos) == Some(proof) {
             return;
         }
@@ -1377,23 +1166,17 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         if self.proof_at(passed.hash(), counter).is_none() {
             let mover = Mover::new(&passed);
             let mut win = None;
-            // The moves first, their table reads started, as `children` does.
+            // The moves first, their table reads started, as `score` does.
             let mut moves = std::mem::take(&mut self.var.scratch);
-            moves.clear();
-            let filtering = self.filtering;
-            for &m in passed.pseudo_legal().as_slice() {
-                if mover.plain(m) || !mover.legal(m) {
-                    continue;
+            self.list(&passed, &mover, left, &mut moves, |m| {
+                if mover.plain(m) {
+                    Take::Skip
+                } else {
+                    Take::List
                 }
-                let effect = mover.full_effect(m);
-                self.prefetch_child(effect.hash, left, filtering);
-                moves.push((m, effect, !filtering));
-            }
-            if filtering {
-                self.read_filter(&mut moves, left);
-            }
+            });
             self.mark_repetitions(passed.halfmoves());
-            for &(m, effect, seen) in &moves {
+            for &(Listed { effect, m }, _, _, seen) in &moves {
                 // Only whether the move wins at once counts here, so a check
                 // needs one surviving evasion, not their number.
                 let child = self.evaluate(&passed, &mover, m, &effect, seen, true, left, 1);
@@ -1411,11 +1194,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
                     continue;
                 };
                 let mates = !child.exploded && mated(length, limit);
-                let limit = if child.counter == 0 {
-                    LAST
-                } else {
-                    limit.saturating_sub(1).min(LAST)
-                };
+                let limit = before(child.counter, limit);
                 let proof = Proof {
                     m: Some(m),
                     length: length + 1,
@@ -1428,7 +1207,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
             let Some((proof, mates)) = win else {
                 return;
             };
-            self.keep_proof(&passed, proof, mates);
+            self.keep_win(&passed, proof, mates);
         }
         for child in children.iter_mut() {
             if child.value.numbers.proof == 0 || child.value.numbers.disproof == 0 {
@@ -1436,9 +1215,9 @@ impl<'a> Dfpn<'a, variant::Atomic> {
             }
             let position = pos.play(child.m);
             let mut budget = SIMULATION;
-            let mut line = std::mem::take(&mut self.var.line);
+            let mut line = std::mem::take(&mut self.var.aid.line);
             let reached = self.simulate(&position, &passed, remaining, &mut budget, &mut line);
-            self.var.line = line;
+            self.var.aid.line = line;
             if reached.is_some_and(|(length, _)| length <= remaining) {
                 child.value = Value::WON;
                 child.simulated = true;
@@ -1460,19 +1239,6 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         })
     }
 
-    /// Reads the filter's bit of every listed child, their words' loads under
-    /// way, and starts the table reads of the children it may hold.
-    fn read_filter(&self, moves: &mut [(Move, Effect, bool)], remaining: u32) {
-        for (_, effect, seen) in moves.iter_mut() {
-            let key = self.key(effect.hash, remaining);
-            *seen = self.seen(effect.hash, key);
-            if *seen {
-                self.table().prefetch(key);
-                self.proofs().prefetch(effect.hash);
-            }
-        }
-    }
-
     /// The attacker's capture that explodes the defender's king at once before
     /// the 50-move limit: the proof of a position whose proof is not kept.
     fn explosion(&self, pos: &Position) -> Option<Move> {
@@ -1485,11 +1251,9 @@ impl<'a> Dfpn<'a, variant::Atomic> {
     /// Records a proven position: attacking, through the shortest winning
     /// move; defending, through every defence.
     fn record_proof(&mut self, pos: &Position, hash: u64, children: &[Child], attacking: bool) {
-        // A child's proof seen from here: its length, the highest counter
-        // here it holds at, which a capture or pawn move frees, and whether it
-        // is the defender mated.
+        // A child's proof: its length, the highest counter it holds at, and
+        // whether it is the defender mated.
         let reach = |child: &Child| -> Option<(u32, u32, bool)> {
-            let counter = child.counter;
             let (length, limit) = if child.exploded {
                 (0, u32::MAX)
             } else if child.winning {
@@ -1499,63 +1263,22 @@ impl<'a> Dfpn<'a, variant::Atomic> {
                     return None;
                 }
                 let proof = self
-                    .proof_at(child.hash, counter)
+                    .proof_at(child.hash, child.counter)
                     .or_else(|| self.recomputed(&pos.play(child.m)))?;
                 (proof.length, proof.limit)
             };
-            let mates = !child.exploded && mated(length, limit);
-            let limit = if counter == 0 {
-                LAST
-            } else {
-                limit.saturating_sub(1).min(LAST)
-            };
-            Some((length, limit, mates))
+            Some((length, limit, !child.exploded && mated(length, limit)))
         };
-        let proof = if attacking {
-            children
-                .iter()
-                .filter(|child| !child.group)
-                .filter_map(|child| reach(child).map(|reached| (child.m, reached)))
-                .min_by_key(|&(_, (length, limit, _))| (length, Reverse(limit)))
-                .map(|(m, (length, limit, mates))| {
-                    let proof = Proof {
-                        m: Some(m),
-                        length: length + 1,
-                        limit,
-                    };
-                    (proof, mates)
-                })
-        } else {
-            children
-                .iter()
-                .map(reach)
-                .try_fold(
-                    Proof {
-                        m: None,
-                        length: 0,
-                        limit: LAST,
-                    },
-                    |proof, reached| {
-                        let (length, limit, _) = reached?;
-                        Some(Proof {
-                            m: None,
-                            length: proof.length.max(length),
-                            limit: proof.limit.min(limit),
-                        })
-                    },
-                )
-                .map(|proof| (proof, false))
-        };
+        let proof = proof_through(children, attacking, reach);
         if attacking && let Some((Proof { m: Some(m), .. }, _)) = proof {
-            let index = history_index(pos, m);
-            self.var.attack_history[index] = self.var.attack_history[index].saturating_add(1);
+            self.credit(pos, m, true);
         }
         if let Some((proof, mates)) = proof {
             debug_assert_eq!(hash, pos.hash());
             // An attacker's shortest win longer than one move leaves no mate
             // in one there: one would have been shorter.
             if attacking && proof.length <= 1 {
-                self.keep_proof(pos, proof, mates);
+                self.keep_win(pos, proof, mates);
             } else if attacking
                 || !(pos.halfmoves() < LAST && children.iter().all(|child| child.winning))
             {
@@ -1575,7 +1298,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         if !self.checking || proof.length > crate::proofs::SHORT {
             return;
         }
-        let tables = self.var.tablebase.filter(|_| !self.exact);
+        let tables = self.var.aid.tablebase.filter(|_| !self.exact);
         let counter = pos.halfmoves();
         for counter in [counter, proof.limit.min(LAST).max(counter)] {
             let found = crate::format::short(&pos.at_counter(counter), self.attacker, tables);
@@ -1774,104 +1497,6 @@ impl Drop for Working<'_> {
         self.ahead.worked.notify_all();
         self.ahead.waiting.notify_all();
     }
-}
-
-/// `x.round()`. WebAssembly has no instruction for it and calls a library
-/// function, slowly; there, `round_by_truncation`.
-#[cfg(target_arch = "wasm32")]
-fn round(x: f32) -> f32 {
-    round_by_truncation(x)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn round(x: f32) -> f32 {
-    x.round()
-}
-
-/// `x.round()` from instructions WebAssembly has: the difference from the
-/// truncation is exact, and so is a step of one from it.
-#[cfg(any(target_arch = "wasm32", test))]
-pub(super) fn round_by_truncation(x: f32) -> f32 {
-    let whole = x.trunc();
-    if (x - whole).abs() >= 0.5 {
-        whole + 1f32.copysign(x)
-    } else {
-        whole
-    }
-}
-
-/// 10 to the `x`. Natively, `10f32.powf(x)` becomes the system's exp10f;
-/// WebAssembly has none and calls a slow powf: there, 2 to the x log2(10) in
-/// double precision, rounded once.
-#[cfg(target_arch = "wasm32")]
-fn exp10(x: f32) -> f32 {
-    (f64::from(x) * std::f64::consts::LOG2_10).exp2() as f32
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn exp10(x: f32) -> f32 {
-    10f32.powf(x)
-}
-
-/// Scales the new children's starting numbers by their parent's evaluation,
-/// as EF-PN does (Winands and Schadd): `attacking` when the parent is the
-/// attacker's, `step` from 0 (the defender clearly ahead) to 2. Between those,
-/// a model's step scales both numbers, uncapped and alike: proof numbers
-/// grow by 10^(-MAGNITUDE logit) and disproof numbers by 10^(MAGNITUDE
-/// logit) from EF-PN's at an average position.
-pub(super) fn scale(children: &mut [Child], attacking: bool, step: Option<f32>) {
-    let Some(step) = step else {
-        return;
-    };
-    let (a, b) = (EF_A as f32, EF_B as f32);
-    let times = |number: u32, factor: f32| (round(number as f32 * factor) as u32).min(1 << 24);
-    let logit = (step > 0.0 && step < 2.0).then(|| (step / (2.0 - step)).ln());
-    let effort = logit.map(|logit| exp10(-MAGNITUDE * logit));
-    let refute = logit.map(|logit| exp10(MAGNITUDE * logit));
-    for child in children.iter_mut().filter(|child| child.fresh) {
-        let numbers = &mut child.value.numbers;
-        if attacking {
-            numbers.proof = match effort {
-                Some(effort) => times(numbers.proof, ((1.0 + b) * effort).max(1.0)),
-                None => times(numbers.proof, 1.0 + b * (2.0 - step)),
-            };
-            numbers.disproof = match refute {
-                Some(refute) => times(numbers.disproof, ((1.0 + a) * refute).max(1.0)),
-                None => times(numbers.disproof, 1.0 + a * step),
-            };
-        } else {
-            // A defence's new children start at proof number 1.
-            numbers.proof = match effort {
-                Some(effort) => times(numbers.proof, ((1.0 + a) * effort).max(1.0)),
-                None => times(numbers.proof, 1.0) + round(a * (2.0 - step)) as u32,
-            };
-            numbers.disproof = match refute {
-                Some(refute) => times(numbers.disproof, ((1.0 + b) * refute).max(1.0)),
-                None => times(numbers.disproof, 1.0 + b * step),
-            };
-        }
-    }
-}
-
-/// A model's step, between 0 and 2, with its odds, step / (2 - step), moved
-/// by `unit` percent: computed in f64 and kept off the endpoints, which
-/// `scale` treats apart.
-pub(super) fn perturb_model_step(step: f32, unit: f32) -> f32 {
-    debug_assert!((0.0..=2.0).contains(&step));
-    debug_assert!((-1.0..=1.0).contains(&unit));
-    if step == 0.0 || step == 2.0 {
-        return step;
-    }
-    let multiplier = 1.0 + 0.01 * f64::from(unit);
-    let value = f64::from(step);
-    let perturbed = (2.0 * value * multiplier / (2.0 - value + value * multiplier)) as f32;
-    perturbed.clamp(f32::from_bits(1), f32::from_bits(2.0f32.to_bits() - 1))
-}
-
-/// A move's place in the history tables: its piece and destination.
-fn history_index(pos: &Position, m: Move) -> usize {
-    let role = pos.role_at(m.from()).map_or(0, |role| role as usize);
-    role * 64 + m.to() as usize
 }
 
 /// A check the defender has no move against, before the 50-move limit.

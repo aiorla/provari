@@ -5,7 +5,7 @@
 //! A table gives, for the side to move, the plies to the end with best play:
 //! how soon it wins, how long it holds out, or that the game is drawn, all as
 //! the game goes without the 50-move rule. The search turns that into a value
-//! for White (`dfpn::antichess`), and the proof writer (`format`) plays the
+//! for the attacker (`aid`), and the proof writer (`format`) plays the
 //! quickest wins they give, so that a proof still holds every line to its end.
 //!
 //! A table's files are mapped into memory (`file`). A packed table is read a
@@ -24,9 +24,12 @@
 //! behind its pawn. Positions that are or may become such are left to the
 //! search (`may_get_stuck`).
 
+use std::collections::HashMap;
 use std::path::Path;
 
-use shakmaty::{Board, Position, variant::Antichess};
+use shakmaty::{Board, Move, Position, variant::Antichess};
+
+use crate::antichess::rules::{self, LAST_COUNTER, Status};
 
 pub use reader::unpack;
 
@@ -161,6 +164,45 @@ mod reader {
     pub fn unpack(_: &Path, _: &Path) -> Result<Unpacked, String> {
         Err("built without the antichess-tablebases feature".into())
     }
+}
+
+/// White's quickest win by the tables, in a position they hold (or Black's,
+/// as the layer's writer asks it for either side: the tables answer for the
+/// side to move): of the moves
+/// after which Black loses within `budget` White moves, before the 50-move
+/// rule could draw, the one after which Black loses soonest, the first in
+/// square order of those. Where the search settled a position from the
+/// tables, its quickest win is one of them, and the tables' depth falls along
+/// every line of it, so that each position after it is one they settle too.
+pub(crate) fn quickest(
+    tables: Tablebases,
+    answers: &mut HashMap<u64, Option<Entry>>,
+    pos: &Antichess,
+    budget: u32,
+    ordered: &[Move],
+) -> Option<Move> {
+    if pos.board().occupied().count() > MOST_PIECES {
+        return None;
+    }
+    let mut best: Option<(u32, Move)> = None;
+    for &m in ordered {
+        let mut after = pos.clone();
+        after.play_unchecked(m);
+        if rules::status_counted(&after, rules::count_moves(&after)) != Status::Open {
+            continue;
+        }
+        let entry = *answers
+            .entry(rules::key(&after))
+            .or_insert_with(|| tables.probe(&after));
+        if let Some(Entry::Loss(plies)) = entry
+            && plies / 2 < budget
+            && after.halfmoves() + plies <= LAST_COUNTER + 1
+            && best.is_none_or(|(soonest, _)| plies < soonest)
+        {
+            best = Some((plies, m));
+        }
+    }
+    best.map(|(_, m)| m)
 }
 
 #[cfg(test)]

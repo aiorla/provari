@@ -1,5 +1,6 @@
-//! An Atomic position built the way engines build theirs, after
-//! Atomic-Stockfish: bitboards with a mailbox, 16-bit moves, and legality
+//! The 16-bit move every game's board lists, and Atomic on provari's own
+//! board (`chess::position`), as a game with moves of its own (`Atom`):
+//! built the way engines build theirs, after Atomic-Stockfish, with legality
 //! worked out from occupancy, without playing the move. Positions come from
 //! shakmaty, their hashes equal shakmaty's, and the tests check the rules
 //! against shakmaty's.
@@ -7,16 +8,23 @@
 //! Castling is standard: the kings start on the e-file and the rooks in the
 //! corners.
 
-use std::mem::MaybeUninit;
-
 use shakmaty::{
-    Bitboard, CastlingSide, Color, Piece, Position as _, Role, Setup, Square, attacks,
+    Bitboard, CastlingSide, Color, EnPassantMode, Piece, Position as _, Role, Setup, Square,
+    attacks,
     variant::Atomic,
     zobrist::{Zobrist64, ZobristValue},
 };
 
+use crate::chess::position::{
+    self, CORNERS, Kind, STANDARD_ROOKS, castling_hash, color_rights, file_hash, piece_hash, side,
+};
+use crate::chess::{Ending, Take};
+use crate::moves::Mover;
+
 /// A move in 16 bits: from, to, and kind. Castling goes from the king to the
-/// rook, as shakmaty's does.
+/// rook, as shakmaty's does. A drop, in the variants that have them, goes
+/// from its square to itself, its kind the piece dropped: `dropped` tells one
+/// before the other kinds are read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Move(u16);
 
@@ -45,13 +53,28 @@ impl Move {
         Move::new(from, to, EN_PASSANT)
     }
 
+    /// Castling, as the king's square and then its rook's.
+    pub fn castle(king: Square, rook: Square) -> Move {
+        Move::new(king, rook, CASTLE)
+    }
+
     /// A promotion to `role`, a knight up to a king.
     pub fn promote(from: Square, to: Square, role: Role) -> Move {
         Move::promoting(from, to, role)
     }
 
-    /// The move's bits, 15 at most and never 0: no move goes from a square to
-    /// itself.
+    /// A piece dropped on a square from the hand: a pawn up to a queen.
+    pub fn drop(role: Role, to: Square) -> Move {
+        Move::new(to, to, role as u16)
+    }
+
+    /// The piece a drop drops, and none for any other move.
+    pub fn dropped(self) -> Option<Role> {
+        (self.0 & 63 == (self.0 >> 6) & 63).then(|| Role::ALL[self.kind() as usize - 1])
+    }
+
+    /// The move's bits, 15 at most and never 0: only a drop goes from a
+    /// square to itself, and its kind is not 0.
     pub fn bits(self) -> u16 {
         self.0
     }
@@ -88,7 +111,7 @@ impl Move {
 }
 
 /// What a move changes, worked out without playing it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct Effect {
     /// The child's hash, but for the en passant file.
     pub hash: u64,
@@ -102,45 +125,8 @@ pub struct Effect {
     pub capture: bool,
 }
 
-/// Moves of one position, on the stack. Only the moves pushed are written,
-/// so the list is not zeroed each time.
-pub struct Moves {
-    moves: [MaybeUninit<Move>; 256],
-    len: usize,
-}
-
-impl Moves {
-    fn new() -> Moves {
-        Moves {
-            moves: [const { MaybeUninit::uninit() }; 256],
-            len: 0,
-        }
-    }
-
-    fn push(&mut self, m: Move) {
-        self.moves[self.len].write(m);
-        self.len += 1;
-    }
-
-    pub fn as_slice(&self) -> &[Move] {
-        // SAFETY: the first `len` moves were written by `push`, and a
-        // `MaybeUninit<Move>` has a `Move`'s layout.
-        unsafe { std::slice::from_raw_parts(self.moves.as_ptr().cast(), self.len) }
-    }
-}
-
-/// Castling rights as bits: the white king side, the white queen side, then
-/// the black ones; each belongs to a corner.
-const RIGHTS: [(Color, CastlingSide, Square); 4] = [
-    (Color::White, CastlingSide::KingSide, Square::H1),
-    (Color::White, CastlingSide::QueenSide, Square::A1),
-    (Color::Black, CastlingSide::KingSide, Square::H8),
-    (Color::Black, CastlingSide::QueenSide, Square::A8),
-];
-
-fn color_rights(color: Color) -> u8 {
-    if color.is_white() { 0b0011 } else { 0b1100 }
-}
+/// The moves of one Atomic position, more than any has.
+pub type Moves = position::Moves<256>;
 
 fn corner_right(square: Square) -> u8 {
     match square {
@@ -152,74 +138,125 @@ fn corner_right(square: Square) -> u8 {
     }
 }
 
-fn castling_hash(rights: u8) -> u64 {
-    let mut hash = 0;
-    for (bit, (color, side, _)) in RIGHTS.iter().enumerate() {
-        if rights & (1 << bit) != 0 {
-            hash ^= Zobrist64::zobrist_for_castling_right(*color, *side).0;
+/// Atomic by Lichess's rules: a capture blows up the piece that takes, the
+/// piece taken and every piece but pawns beside them, a king blown up loses
+/// the game, a king takes nothing, and kings that touch check neither. Its
+/// positions hold nothing beyond chess's, and its moves are its own
+/// (`Kind::OWN_MOVES`): listed in shakmaty's order, with shakmaty's keys.
+#[derive(Clone)]
+pub enum Atom {}
+
+/// An Atomic position: provari's own board, compiled for Atomic.
+pub type Position = position::Position<Atom>;
+
+/// A position's size, which every move played copies.
+const _: () = assert!(size_of::<Position>() == 168);
+
+impl Kind for Atom {
+    type Shakmaty = Atomic;
+    /// The en passant file's part of the key, which is in the key already
+    /// (`hash` adds nothing for it): kept so that a child's key starts from
+    /// the position's without working that part out, at every position the
+    /// search expands.
+    type More = u64;
+    type Pins = ();
+    type Effect = Effect;
+    type Mover<'a> = Mover<'a>;
+    const OWN_MOVES: bool = true;
+
+    fn more(pos: &Atomic) -> u64 {
+        pos.ep_square(EnPassantMode::Legal).map_or(0, file_hash)
+    }
+
+    fn hash(_: &u64) -> u64 {
+        0
+    }
+
+    fn cannot_win(pos: &Position, color: Color) -> bool {
+        crate::moves::cannot_win(pos, color)
+    }
+
+    /// `take` is asked of each move before its legality, so that a move
+    /// left out costs neither that nor its effect.
+    #[inline(always)]
+    fn children(
+        pos: &Position,
+        mover: &Mover<'_>,
+        mut take: impl FnMut(Move) -> Take,
+        mut each: impl FnMut(Move, Effect, u64, bool),
+    ) -> u32 {
+        let mut counted = 0;
+        for &m in pos.pseudo_legal().as_slice() {
+            match take(m) {
+                Take::List => {
+                    if mover.legal(m) {
+                        let effect = mover.full_effect(m);
+                        each(m, effect, effect.hash, effect.counter == 0);
+                    }
+                }
+                Take::Count => counted += u32::from(mover.legal(m)),
+                Take::Skip => {}
+            }
+        }
+        counted
+    }
+
+    #[inline(always)]
+    fn plain(mover: &Mover<'_>, m: Move) -> bool {
+        mover.plain(m)
+    }
+
+    /// None once a king is blown up: the game is over.
+    fn count(pos: &Position) -> usize {
+        if Color::ALL
+            .into_iter()
+            .any(|color| pos.king(color).is_none())
+        {
+            return 0;
+        }
+        let mover = Mover::new(pos);
+        pos.pseudo_legal()
+            .as_slice()
+            .iter()
+            .filter(|&&m| mover.legal(m))
+            .count()
+    }
+
+    fn legal(pos: &Position, m: Move) -> bool {
+        pos.legal(m)
+    }
+
+    /// Out of line, written into the place the caller keeps it in: a
+    /// position is 160 bytes, and one made here and handed back is copied
+    /// once more.
+    #[inline(never)]
+    fn played(pos: &Position, m: Move) -> Position {
+        let mut next = *pos;
+        next.make(pos, m);
+        next
+    }
+
+    fn in_check(pos: &Position) -> bool {
+        pos.in_check()
+    }
+
+    fn ending(pos: &Position, moves: usize) -> Ending {
+        let turn = pos.turn();
+        if pos.king(turn).is_none() {
+            Ending::Won(!turn)
+        } else if pos.king(!turn).is_none() {
+            Ending::Won(turn)
+        } else if moves > 0 {
+            Ending::Open
+        } else if pos.in_check() {
+            Ending::Won(!turn)
+        } else {
+            Ending::Drawn
         }
     }
-    hash
-}
-
-fn piece_hash(square: Square, piece: Piece) -> u64 {
-    Zobrist64::zobrist_for_piece(square, piece).0
-}
-
-fn side(color: Color) -> usize {
-    color.is_white() as usize
-}
-
-#[derive(Clone)]
-pub struct Position {
-    /// The piece on each square: 0 for none, else the role plus 8 for white.
-    squares: [u8; 64],
-    roles: [Bitboard; 7],
-    colors: [Bitboard; 2],
-    occupied: Bitboard,
-    turn: Color,
-    castling: u8,
-    /// The square a pawn passed over moving two squares, if one just did.
-    ep: Option<Square>,
-    halfmoves: u32,
-    hash: u64,
-    /// The en passant part of the hash: the file, when taking there is legal.
-    ep_hash: u64,
 }
 
 impl Position {
-    pub fn from_atomic(pos: &Atomic) -> Position {
-        let mut squares = [0; 64];
-        let mut roles = [Bitboard::EMPTY; 7];
-        let mut colors = [Bitboard::EMPTY; 2];
-        for (square, piece) in pos.board().iter() {
-            squares[square as usize] = code(piece);
-            roles[piece.role as usize].add(square);
-            colors[side(piece.color)].add(square);
-        }
-        let mut castling = 0;
-        for (bit, (color, castling_side, _)) in RIGHTS.iter().enumerate() {
-            if pos.castles().has(*color, *castling_side) {
-                castling |= 1 << bit;
-            }
-        }
-        let mut position = Position {
-            squares,
-            roles,
-            colors,
-            occupied: pos.board().occupied(),
-            turn: pos.turn(),
-            castling,
-            ep: pos.maybe_ep_square(),
-            halfmoves: pos.halfmoves(),
-            hash: 0,
-            ep_hash: 0,
-        };
-        position.ep_hash = position.legal_ep_hash();
-        position.hash = position.full_hash();
-        position
-    }
-
     pub fn to_atomic(&self) -> Atomic {
         let mut setup = Setup::empty();
         for square in self.occupied {
@@ -228,58 +265,16 @@ impl Position {
             }
         }
         setup.turn = self.turn;
-        setup.castling_rights = RIGHTS
-            .iter()
-            .enumerate()
-            .filter(|(bit, _)| self.castling & (1 << bit) != 0)
-            .map(|(_, (_, _, rook))| Bitboard::from(*rook))
-            .fold(Bitboard::EMPTY, |rights, rook| rights | rook);
+        setup.castling_rights = position::rights_setup(self.castling, STANDARD_ROOKS);
         setup.ep_square = self.ep;
         setup.halfmoves = self.halfmoves;
         // Read as the root was, which may hold more material than a game can.
         crate::from_setup(setup).expect("a position the rules reached")
     }
 
-    /// The piece on each square, as a code: 0 for none, else the role plus
-    /// 8 for white.
-    pub fn squares(&self) -> &[u8; 64] {
-        &self.squares
-    }
-
-    pub fn turn(&self) -> Color {
-        self.turn
-    }
-
-    pub fn halfmoves(&self) -> u32 {
-        self.halfmoves
-    }
-
+    /// The position's key, shakmaty's.
     pub fn hash(&self) -> u64 {
-        self.hash
-    }
-
-    pub fn occupied(&self) -> Bitboard {
-        self.occupied
-    }
-
-    pub fn by_color(&self, color: Color) -> Bitboard {
-        self.colors[side(color)]
-    }
-
-    pub fn by_role(&self, role: Role) -> Bitboard {
-        self.roles[role as usize]
-    }
-
-    pub fn by_piece(&self, piece: Piece) -> Bitboard {
-        self.roles[piece.role as usize] & self.colors[side(piece.color)]
-    }
-
-    pub fn piece_at(&self, square: Square) -> Option<Piece> {
-        decode(self.squares[square as usize])
-    }
-
-    pub fn role_at(&self, square: Square) -> Option<Role> {
-        self.piece_at(square).map(|piece| piece.role)
+        self.key
     }
 
     pub fn king(&self, color: Color) -> Option<Square> {
@@ -509,7 +504,7 @@ impl Position {
         let us = self.turn;
         let index =
             if us.is_white() { 0 } else { 2 } + (castling_side == CastlingSide::QueenSide) as usize;
-        let (_, _, rook) = RIGHTS[index];
+        let rook = CORNERS[index];
         if self.castling & (1 << index) == 0 {
             return;
         }
@@ -547,10 +542,10 @@ impl Position {
     /// The position with the other side to move, as if the side to move had
     /// passed: what a threat would win.
     pub fn null(&self) -> Position {
-        let mut passed = self.clone();
-        passed.hash = self.child_base();
+        let mut passed = *self;
+        passed.key = self.child_base();
         passed.ep = None;
-        passed.ep_hash = 0;
+        passed.more = 0;
         passed.turn = !self.turn;
         passed.halfmoves = self.halfmoves + 1;
         passed
@@ -559,7 +554,7 @@ impl Position {
     /// The position at another 50-move counter, for tests.
     #[cfg(test)]
     pub fn at_counter(&self, counter: u32) -> Position {
-        let mut at = self.clone();
+        let mut at = *self;
         at.halfmoves = counter;
         at
     }
@@ -567,10 +562,10 @@ impl Position {
     /// The hash every child's hash starts from: this one for the other side
     /// to move, without en passant.
     pub fn child_base(&self) -> u64 {
-        self.hash ^ Zobrist64::zobrist_for_white_turn().0 ^ self.ep_hash
+        self.key ^ Zobrist64::zobrist_for_white_turn().0 ^ self.ep_hash()
     }
 
-    /// What a legal move changes, as `apply` would change it, from
+    /// What a legal move changes, as `make` would change it, from
     /// `child_base`.
     pub fn effect(&self, m: Move, base: u64) -> Effect {
         let us = self.turn;
@@ -655,67 +650,67 @@ impl Position {
         }
     }
 
-    /// The en passant part of this position's hash.
+    /// The en passant part of this position's hash: the file, as taking
+    /// there is legal where the position holds the square.
     pub fn ep_hash(&self) -> u64 {
-        self.ep_hash
+        self.more
     }
 
-    /// The position after a legal move, with its hash.
-    pub fn play(&self, m: Move) -> Position {
-        let mut next = self.clone();
-        next.apply(m);
-        next
-    }
-
-    fn apply(&mut self, m: Move) {
-        let us = self.turn;
+    /// Makes of a copy of `before` the position after its legal move, with
+    /// its hash. What the move changes is read from `before` and not from
+    /// the copy: bytes read back out of a copy just written wait for its
+    /// wide stores.
+    fn make(&mut self, before: &Position, m: Move) {
+        let us = before.turn;
         let (from, to) = (m.from(), m.to());
-        let mut hash = self.hash ^ Zobrist64::zobrist_for_white_turn().0 ^ self.ep_hash;
-        let rights = self.castling;
-        let moved = self.piece_at(from).expect("a piece to move");
+        let mut hash = before.child_base();
+        let rights = before.castling;
+        let mut castling = rights;
+        let moved = before.piece_at(from).expect("a piece to move");
         let captured = if m.is_en_passant() {
             Some((!us).pawn())
         } else if m.is_castle() {
             None
         } else {
-            self.piece_at(to)
+            before.piece_at(to)
         };
-        self.ep = None;
+        // The square a pawn passes over moving two squares.
+        let mut passed = None;
         self.halfmoves = if captured.is_some() || moved.role == Role::Pawn {
             0
         } else {
-            self.halfmoves + 1
+            before.halfmoves + 1
         };
         if m.is_castle() {
             let castling_side = CastlingSide::from_queen_side(to < from);
             let king_to = castling_side.king_to(us);
             let rook_to = castling_side.rook_to(us);
-            hash ^= self.remove(from) ^ self.remove(to);
-            hash ^= self.put(rook_to, us.rook()) ^ self.put(king_to, us.king());
-            self.castling &= !color_rights(us);
+            hash ^= self.lift(from, us.king()) ^ self.lift(to, us.rook());
+            hash ^= self.set(rook_to, us.rook()) ^ self.set(king_to, us.king());
+            castling &= !color_rights(us);
         } else {
             if moved.role == Role::King {
-                self.castling &= !color_rights(us);
+                castling &= !color_rights(us);
             } else if moved.role == Role::Rook {
-                self.castling &= !corner_right(from);
+                castling &= !corner_right(from);
             }
             if captured.is_some_and(|piece| piece.role == Role::Rook) {
-                self.castling &= !corner_right(to);
+                castling &= !corner_right(to);
             }
-            hash ^= self.remove(from);
+            hash ^= self.lift(from, moved);
             match captured {
                 None => {
                     let placed = m.promotion().map_or(moved, |role| role.of(us));
-                    hash ^= self.put(to, placed);
+                    hash ^= self.set(to, placed);
                     if moved.role == Role::Pawn && (to as i32 - from as i32).abs() == 16 {
-                        self.ep = Some(Square::new((from as u32 + to as u32) / 2));
+                        passed = Some(Square::new((from as u32 + to as u32) / 2));
                     }
                 }
-                Some(_) => {
+                Some(captured) => {
                     if m.is_en_passant() {
-                        hash ^= self.remove(Square::from_coords(to.file(), from.rank()));
+                        hash ^= self.lift(Square::from_coords(to.file(), from.rank()), captured);
                     } else {
-                        hash ^= self.remove(to);
+                        hash ^= self.lift(to, captured);
                     }
                     // The blast; like shakmaty, a king in it costs the side
                     // to move its castling rights.
@@ -723,72 +718,41 @@ impl Position {
                         & self.occupied
                         & !self.roles[Role::Pawn as usize];
                     if (blast & self.by_piece((!us).king())).any() {
-                        self.castling &= !color_rights(!us);
+                        castling &= !color_rights(!us);
                     }
                     for square in blast {
-                        hash ^= self.remove(square);
-                        self.castling &= !corner_right(square);
+                        // The move changed none of the blast's squares.
+                        if let Some(piece) = before.piece_at(square) {
+                            hash ^= self.lift(square, piece);
+                        }
+                        castling &= !corner_right(square);
                     }
                 }
             }
         }
-        if self.castling != rights {
-            hash ^= castling_hash(rights) ^ castling_hash(self.castling);
+        if castling != rights {
+            hash ^= castling_hash(rights) ^ castling_hash(castling);
         }
+        self.castling = castling;
         self.turn = !us;
-        self.ep_hash = self.legal_ep_hash();
-        self.hash = hash ^ self.ep_hash;
+        // The square counts, in the position and in its hash, only if
+        // taking there is legal.
+        self.ep = passed.filter(|&passed| self.takes_in_passing(passed));
+        self.more = self.ep.map_or(0, file_hash);
+        self.key = hash ^ self.more;
     }
 
-    fn remove(&mut self, square: Square) -> u64 {
-        match self.piece_at(square) {
-            Some(piece) => {
-                self.squares[square as usize] = 0;
-                self.roles[piece.role as usize].discard(square);
-                self.colors[side(piece.color)].discard(square);
-                self.occupied.discard(square);
-                piece_hash(square, piece)
-            }
-            None => 0,
-        }
-    }
-
-    fn put(&mut self, square: Square, piece: Piece) -> u64 {
-        self.squares[square as usize] = code(piece);
-        self.roles[piece.role as usize].add(square);
-        self.colors[side(piece.color)].add(square);
-        self.occupied.add(square);
+    /// Takes off a square the piece that stands on it, and returns its part
+    /// of the hash.
+    fn lift(&mut self, square: Square, piece: Piece) -> u64 {
+        self.take(square, piece);
         piece_hash(square, piece)
     }
 
-    /// The en passant file's part of the hash, which counts only when taking
-    /// en passant is legal.
-    fn legal_ep_hash(&self) -> u64 {
-        let Some(to) = self.ep else {
-            return 0;
-        };
-        let us = self.turn;
-        let legal = (self.by_piece(us.pawn()) & attacks::pawn_attacks(!us, to))
-            .into_iter()
-            .any(|from| self.legal(Move::new(from, to, EN_PASSANT)));
-        if legal {
-            Zobrist64::zobrist_for_en_passant_file(to.file()).0
-        } else {
-            0
-        }
-    }
-
-    fn full_hash(&self) -> u64 {
-        let mut hash = castling_hash(self.castling) ^ self.ep_hash;
-        for square in self.occupied {
-            if let Some(piece) = self.piece_at(square) {
-                hash ^= piece_hash(square, piece);
-            }
-        }
-        if self.turn.is_white() {
-            hash ^= Zobrist64::zobrist_for_white_turn().0;
-        }
-        hash
+    /// Puts a piece on an empty square, and returns its part of the hash.
+    fn set(&mut self, square: Square, piece: Piece) -> u64 {
+        self.put(square, piece);
+        piece_hash(square, piece)
     }
 
     /// Whether either side may still castle.
@@ -811,45 +775,6 @@ impl Position {
             Move::new(from, to, NORMAL)
         }
     }
-
-    /// The move as shakmaty writes it.
-    pub fn to_shakmaty(&self, m: Move) -> shakmaty::Move {
-        let (from, to) = (m.from(), m.to());
-        if m.is_castle() {
-            return shakmaty::Move::Castle {
-                king: from,
-                rook: to,
-            };
-        }
-        if m.is_en_passant() {
-            return shakmaty::Move::EnPassant { from, to };
-        }
-        shakmaty::Move::Normal {
-            role: self.role_at(from).expect("a piece to move"),
-            from,
-            capture: self.role_at(to),
-            to,
-            promotion: m.promotion(),
-        }
-    }
-}
-
-fn code(piece: Piece) -> u8 {
-    piece.role as u8 | if piece.color.is_white() { 8 } else { 0 }
-}
-
-fn decode(code: u8) -> Option<Piece> {
-    let role = match code & 7 {
-        1 => Role::Pawn,
-        2 => Role::Knight,
-        3 => Role::Bishop,
-        4 => Role::Rook,
-        5 => Role::Queen,
-        6 => Role::King,
-        _ => return None,
-    };
-    let color = Color::from_white(code & 8 != 0);
-    Some(Piece { color, role })
 }
 
 fn push_all(moves: &mut Moves, from: Square, targets: Bitboard) {
@@ -874,7 +799,7 @@ fn pawn_moves_to(targets: Bitboard, offset: i32, moves: &mut Moves) {
 /// A position read from FEN.
 #[cfg(test)]
 pub fn from_fen(fen: &str) -> Result<Position, String> {
-    Ok(Position::from_atomic(&crate::position(fen)?))
+    Ok(Position::of(&crate::position(fen)?))
 }
 
 #[cfg(test)]

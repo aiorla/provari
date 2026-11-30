@@ -2,11 +2,11 @@
 //! a proof's walk, its refinement and the checker. The command line (`main.rs`) and the browser
 //! build (`web`, for WebAssembly) are made from it.
 
-#[cfg(feature = "antichess")]
 pub mod antichess;
 pub mod board;
-pub mod check;
+pub mod chess;
 pub mod clock;
+pub mod defaults;
 pub mod dfpn;
 pub mod eval;
 pub mod format;

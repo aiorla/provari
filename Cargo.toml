@@ -1,9 +1,9 @@
 [package]
 name = "provari"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 publish = false
-description = "Prove forced Atomic wins and output them as checkable proofs"
+description = "Prove forced wins in Atomic chess and other variants as checkable proofs"
 license = "GPL-3.0-or-later"
 
 [dependencies]
@@ -16,17 +16,15 @@ memmap2 = { version = "0.9", optional = true }
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"], optional = true }
 
 [features]
-# Antichess under Lichess's rules, as the variant of a search
-# (`dfpn::antichess`): off by default, so that provari's own program and its
-# browser build stay Atomic's alone.
+# Antichess's own commands (`--variant antichess`, `serve`, `unpack-tables`)
+# and Fairy-Stockfish's network beside varifish's (`antichess`): off by
+# default. Antichess's search on the layer, guided by varifish's network,
+# needs no feature: provari's own program and its browser build prove it as
+# they prove the other games.
 antichess = []
 # tolius's 2-4 piece depth-to-win tables for Antichess, read by our own
 # reader (`antichess::tablebases`).
 antichess-tablebases = ["antichess", "dep:memmap2", "dep:miniz_oxide"]
-# Carries the network and the provability model in the program, from
-# data/network.nnue and data/model.json (which data/fetch.sh fetches), as
-# release binaries do.
-bundled = []
 
 # Antichess's tests of the program and of tolius's tables, which need them.
 [[test]]

@@ -1,0 +1,619 @@
+//! The proof format of every game provari proves wins in (`FORMAT.md`,
+//! version 2), as the prover writes it from the search's proofs. `check`
+//! reads it, with none of this code, and its notes say what a proof must
+//! hold to be valid.
+//!
+//! A file is a header line of JSON, then the attacker's moves in one zstd
+//! frame. The header holds the format's version under `provari`, the
+//! proof's `variant`, its `root` as a FEN, the `attacker` (`white` or
+//! `black`) where it is not the side to move, the most pieces of a tablebase verdict that ends a line under
+//! `tablebases` (Atomic's alone), the proof's length in attacker moves under
+//! `moves`, and how many moves are written under `positions`. Each move is
+//! its index among the position's legal moves in the format's order
+//! (`attacking`: the checks first, each group by square number), as a
+//! little-endian base-128 number in its shortest form.
+//!
+//! The moves come in the order of a walk from the root, which follows the
+//! attacker's move in each of its positions and then every reply, in square
+//! order, depth first. An attacker position writes no move where the walk
+//! needs none: one proven before at a 50-move counter at least as high,
+//! within the moves left; one the tables win; one where a move wins at once;
+//! one where a check wins in two, the first such in order, every defence
+//! losing to the tables or to a move that wins at once; and one with a
+//! single legal move. Nor does one that is the win itself, where the
+//! defender's reply lost the game. A game without the 50-move rule has no
+//! counter to tell its positions by.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
+
+use serde_json::json;
+use shakmaty::{Color, Move, MoveList};
+
+use crate::chess::{Ending, Game, LAST_COUNTER, Rules, counter, ending, fen, key, packed};
+use crate::dfpn::Dfpn;
+
+/// The format's version.
+const VERSION: u64 = 2;
+/// The zstd level proofs are written at: smaller than the fast levels, and
+/// still quick.
+const LEVEL: i32 = 19;
+/// The file extension of a proof in this format.
+pub const EXTENSION: &str = "pvr";
+
+/// A proof's header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub variant: &'static str,
+    /// The root, at the 50-move counter it was proven at.
+    pub root: String,
+    pub attacker: Color,
+    /// The most pieces of a position whose tablebase verdict ends a line, 0
+    /// for none.
+    pub tablebases: usize,
+    /// The proof's length: the most attacker moves any line takes.
+    pub moves: u32,
+    /// The moves written.
+    pub positions: u64,
+}
+
+/// A proof in this format.
+pub struct Written {
+    pub header: Header,
+    /// The attacker positions its walk proves, those without a written move
+    /// included, each counted once for each time the walk works it out.
+    pub walked: u64,
+    /// The file's bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// The tablebase verdict for the side to move of a position the format lets
+/// the tables decide (Atomic's, at a counter of 0 and without castling
+/// rights): true for a win, false for a loss, none for anything else.
+pub type Tables<'a, P> = &'a dyn Fn(&P) -> Option<bool>;
+
+/// A move's number in square order: the square it leaves, the square it
+/// reaches, and the piece it promotes to (0 for none, then knight, bishop,
+/// rook, queen, king). Castling leaves the king's square for its rook's. A
+/// drop leaves no square, which counts as 64, so drops come last, by their
+/// square and then their piece (pawn 0, then knight, bishop, rook, queen).
+fn number(m: Move) -> u32 {
+    let (from, piece) = match m {
+        Move::Put { role, .. } => (64, role as u32 - 1),
+        _ => (
+            m.from().map_or(64, |square| square as u32),
+            m.promotion().map_or(0, |role| role as u32 - 1),
+        ),
+    };
+    (from * 64 + m.to() as u32) * 8 + piece
+}
+
+/// Legal moves in square order, a defender position's order.
+pub fn ordered(legal: &MoveList) -> Vec<Move> {
+    let mut moves: Vec<Move> = legal.iter().copied().collect();
+    moves.sort_unstable_by_key(|&m| number(m));
+    moves
+}
+
+/// An attacker position's legal moves in the format's order: the moves
+/// after which the opponent is in check first, then the others, each group
+/// in square order.
+pub fn attacking<P: Game>(pos: &P, legal: &MoveList) -> Vec<Move> {
+    let mut moves: Vec<(Move, bool)> = legal
+        .iter()
+        .map(|&m| (m, play(pos, m).is_check()))
+        .collect();
+    moves.sort_unstable_by_key(|&(m, check)| (!check, number(m)));
+    moves.into_iter().map(|(m, _)| m).collect()
+}
+
+fn play<P: Game>(pos: &P, m: Move) -> P {
+    let mut after = pos.clone();
+    after.play_unchecked(m);
+    after
+}
+
+/// Whether the position after a move of `attacker`'s is the attacker's win.
+fn won<P: Game>(after: &P, attacker: Color) -> bool {
+    // Only a check mates, and what a variant says of a position does not
+    // wait for the count, so the replies of other positions are not listed.
+    let moves = if after.is_check() {
+        after.legal_moves().len()
+    } else {
+        1
+    };
+    ending(after, moves) == Ending::Won(attacker)
+}
+
+/// Whether the game is open in a position whose legal moves number `moves`,
+/// within the 50-move limit.
+fn open<P: Game>(pos: &P, moves: usize) -> bool {
+    ending(pos, moves) == Ending::Open && counter(pos) <= LAST_COUNTER
+}
+
+/// The walk that writes a proof: `source` gives the attacker's move in a
+/// position that needs one written, from its key, the attacker moves left
+/// there and its legal moves in order.
+struct Walk<'t, P, F> {
+    attacker: Color,
+    tables: Option<Tables<'t, P>>,
+    /// The most pieces of a verdict that ended a line.
+    pieces: usize,
+    source: F,
+    indices: Vec<u32>,
+    /// Each attacker position proven, by key: the counters and lengths it
+    /// was proven at, none at a counter as high with a length as short as
+    /// another's.
+    proven: HashMap<u64, Vec<(u32, u32)>>,
+    /// The positions of the line being walked.
+    line: HashSet<u64>,
+    walked: u64,
+    /// Where a proof is read back, each attacker position's moves.
+    record: Option<Moves<P>>,
+}
+
+/// Each attacker position a proof's walk proves, by key, with the 50-move
+/// counters it was proven at, each with its length and move: none where the
+/// tables win it.
+pub type Moves<P> = HashMap<u64, (P, Vec<(u32, u32, Option<Move>)>)>;
+
+impl<P, F> Walk<'_, P, F>
+where
+    P: Game,
+    F: FnMut(&P, u64, u32, &[Move]) -> Option<Move>,
+{
+    /// The tables' verdict for the side to move where the format lets them
+    /// decide, with the pieces the verdict has.
+    fn verdict(&self, pos: &P) -> Option<(bool, usize)> {
+        let tables = self.tables?;
+        if pos.halfmoves() != 0 || pos.castles().any() {
+            return None;
+        }
+        tables(pos).map(|win| (win, pos.board().occupied().count()))
+    }
+
+    /// An attacker position's length, within `budget` attacker moves.
+    fn attacks(&mut self, pos: &P, budget: u32) -> Result<u32, String> {
+        let legal = pos.legal_moves();
+        match ending(pos, legal.len()) {
+            // The reply lost the game, as an Antichess move can.
+            Ending::Won(winner) if winner == self.attacker => return Ok(0),
+            Ending::Open => {}
+            _ => return Err(format!("{}: the game ends before the win", fen(pos))),
+        }
+        let counter = counter(pos);
+        if counter > LAST_COUNTER {
+            return Err(format!("{}: past the 50-move limit", fen(pos)));
+        }
+        if budget == 0 {
+            return Err(format!("{}: its line has no move left", fen(pos)));
+        }
+        let key = key(pos);
+        if let Some(length) = self.known(key, counter, budget) {
+            return Ok(length);
+        }
+        if !self.line.insert(key) {
+            return Err(format!("{}: a line repeats it", fen(pos)));
+        }
+        let (length, played) = match self.settled(pos, &legal, budget) {
+            Ok(settled) => settled,
+            Err(moves) => {
+                let m = if let [only] = moves[..] {
+                    only
+                } else {
+                    let m = (self.source)(pos, key, budget, &moves)
+                        .ok_or_else(|| format!("{}: no proof holds at its counter", fen(pos)))?;
+                    let index = moves
+                        .iter()
+                        .position(|&legal| legal == m)
+                        .ok_or_else(|| format!("{}: the proof's move is not legal", fen(pos)))?;
+                    self.indices.push(index as u32);
+                    m
+                };
+                (1 + self.defends(&play(pos, m), budget - 1)?, Some(m))
+            }
+        };
+        self.line.remove(&key);
+        self.walked += 1;
+        self.note(pos, key, counter, length, played);
+        let known = self.proven.entry(key).or_default();
+        known.retain(|&(at, shortest)| at > counter || shortest < length);
+        known.push((counter, length));
+        Ok(length)
+    }
+
+    /// Notes an attacker position's move where the proof is read back.
+    fn note(&mut self, pos: &P, key: u64, counter: u32, length: u32, played: Option<Move>) {
+        if let Some(record) = &mut self.record {
+            let (_, moves) = record
+                .entry(key)
+                .or_insert_with(|| (pos.clone(), Vec::new()));
+            moves.push((counter, length, played));
+        }
+    }
+
+    /// The length and move of an attacker position that needs no move
+    /// written: won by the tables, with a move that wins at once, or with a
+    /// check that wins in two within `budget`; else its legal moves in the
+    /// format's order.
+    fn settled(
+        &mut self,
+        pos: &P,
+        legal: &MoveList,
+        budget: u32,
+    ) -> Result<(u32, Option<Move>), Vec<Move>> {
+        if let Some((true, pieces)) = self.verdict(pos) {
+            self.pieces = self.pieces.max(pieces);
+            return Ok((0, None));
+        }
+        let mut moves = Vec::with_capacity(legal.len());
+        for &m in legal {
+            let after = play(pos, m);
+            let check = after.is_check();
+            let moves_after = if check { after.legal_moves().len() } else { 1 };
+            if ending(&after, moves_after) == Ending::Won(self.attacker) {
+                return Ok((1, Some(m)));
+            }
+            moves.push((m, after, check));
+        }
+        moves.sort_unstable_by_key(|&(m, _, check)| (!check, number(m)));
+        for (m, after, check) in &moves {
+            if !check {
+                break;
+            }
+            if let Some((length, pieces)) = self.wins_in_two(after)
+                && length <= budget
+            {
+                self.pieces = self.pieces.max(pieces);
+                if self.record.is_some() {
+                    self.note_two(after);
+                }
+                return Ok((length, Some(*m)));
+            }
+        }
+        Err(moves.into_iter().map(|(m, ..)| m).collect())
+    }
+
+    /// Whether a check, reaching `pos`, leaves the defender lost at once
+    /// whatever it does: lost by the tables, or every defence reaching a
+    /// tablebase win or a position where a move wins at once; and the
+    /// check's length then, with the most pieces of the verdicts it takes.
+    fn wins_in_two(&self, pos: &P) -> Option<(u32, usize)> {
+        let replies = pos.legal_moves();
+        if !open(pos, replies.len()) {
+            return None;
+        }
+        if let Some((false, pieces)) = self.verdict(pos) {
+            return Some((1, pieces));
+        }
+        let (mut longest, mut most) = (0, 0);
+        for &reply in &replies {
+            let next = play(pos, reply);
+            let answers = next.legal_moves();
+            if !open(&next, answers.len()) {
+                return None;
+            }
+            if let Some((true, pieces)) = self.verdict(&next) {
+                most = most.max(pieces);
+                continue;
+            }
+            // Captures first: most wins at once are, and they are quick to
+            // tell, where a mate takes the replies.
+            let (captures, quiet): (Vec<Move>, Vec<Move>) =
+                answers.iter().partition(|m| m.is_capture());
+            if !captures
+                .into_iter()
+                .chain(quiet)
+                .any(|answer| won(&play(&next, answer), self.attacker))
+            {
+                return None;
+            }
+            longest = 1;
+        }
+        Some((1 + longest, most))
+    }
+
+    /// Notes the moves inside a check that wins in two, reaching `pos`, where
+    /// the proof is read back: each defence's tablebase win, or its first
+    /// move in order that wins at once.
+    fn note_two(&mut self, pos: &P) {
+        if self.verdict(pos).is_some() {
+            return;
+        }
+        for &reply in &pos.legal_moves() {
+            let next = play(pos, reply);
+            let key = key(&next);
+            let counter = counter(&next);
+            if self.verdict(&next).is_some() {
+                self.note(&next, key, counter, 0, None);
+                continue;
+            }
+            let answers = attacking(&next, &next.legal_moves());
+            if let Some(&answer) = answers
+                .iter()
+                .find(|&&answer| won(&play(&next, answer), self.attacker))
+            {
+                self.note(&next, key, counter, 1, Some(answer));
+            }
+        }
+    }
+
+    /// The least length a position was proven with at a counter at least
+    /// `counter`, if within `budget`.
+    fn known(&self, key: u64, counter: u32, budget: u32) -> Option<u32> {
+        self.proven
+            .get(&key)?
+            .iter()
+            .filter(|&&(at, length)| at >= counter && length <= budget)
+            .map(|&(_, length)| length)
+            .min()
+    }
+
+    /// A defender position's length: the longest of the attacker positions
+    /// after its replies, each within `budget` attacker moves, or 0 where the
+    /// attacker has won.
+    fn defends(&mut self, pos: &P, budget: u32) -> Result<u32, String> {
+        let replies = pos.legal_moves();
+        match ending(pos, replies.len()) {
+            Ending::Won(winner) if winner == self.attacker => return Ok(0),
+            Ending::Open => {}
+            _ => return Err(format!("{}: the game ends without the win", fen(pos))),
+        }
+        if counter(pos) > LAST_COUNTER {
+            return Err(format!("{}: past the 50-move limit", fen(pos)));
+        }
+        if let Some((false, pieces)) = self.verdict(pos) {
+            self.pieces = self.pieces.max(pieces);
+            return Ok(0);
+        }
+        let key = key(pos);
+        if !self.line.insert(key) {
+            return Err(format!("{}: a line repeats it", fen(pos)));
+        }
+        let mut longest = 0;
+        for reply in ordered(&replies) {
+            longest = longest.max(self.attacks(&play(pos, reply), budget)?);
+        }
+        self.line.remove(&key);
+        Ok(longest)
+    }
+}
+
+/// Writes a proof that `attacker` wins from `root` within `most` attacker
+/// moves, with the move `source` gives in each attacker position that needs
+/// one written, and lines ended by the tables' verdicts where given.
+pub fn write<P: Game>(
+    variant: &'static str,
+    root: &P,
+    attacker: Color,
+    most: u32,
+    tables: Option<Tables<'_, P>>,
+    source: impl FnMut(&P, u64, u32, &[Move]) -> Option<Move>,
+) -> Result<Written, String> {
+    let mut walk = Walk {
+        attacker,
+        tables,
+        pieces: 0,
+        source,
+        indices: Vec::new(),
+        proven: HashMap::new(),
+        line: HashSet::new(),
+        walked: 0,
+        record: None,
+    };
+    // The root's length, within the bound it is written within.
+    let moves = if root.turn() == attacker {
+        walk.attacks(root, most)?
+    } else {
+        walk.defends(root, most)?
+    };
+    let header = Header {
+        variant,
+        root: fen(root),
+        attacker,
+        tablebases: walk.pieces,
+        moves,
+        positions: walk.indices.len() as u64,
+    };
+    let bytes = encode(&header, &walk.indices)?;
+    Ok(Written {
+        header,
+        walked: walk.walked,
+        bytes,
+    })
+}
+
+/// The games a proof may be of, as its header names them.
+const VARIANTS: [&str; 6] = [
+    "chess",
+    "chess960",
+    "3check",
+    "crazyhouse",
+    "antichess",
+    "atomic",
+];
+
+/// A proof's header and moves from its file's bytes, for the prover's tools,
+/// which read only what `check` has shown valid; a file that is not in this
+/// format is an error.
+pub fn decode(bytes: &[u8]) -> Result<(Header, Vec<u32>), String> {
+    let end = bytes
+        .iter()
+        .take(4096)
+        .position(|&byte| byte == b'\n')
+        .ok_or("not a proof: no header line")?;
+    let head: serde_json::Value =
+        serde_json::from_slice(&bytes[..end]).map_err(|error| format!("not a proof: {error}"))?;
+    if head["provari"] != json!(VERSION) {
+        return Err(format!("not a proof of version {VERSION}: {head}"));
+    }
+    let text = |key: &str| head[key].as_str().ok_or(format!("a bad {key}"));
+    let number = |key: &str| head[key].as_u64().ok_or(format!("a bad {key}"));
+    let variant = text("variant")?;
+    let header = Header {
+        variant: VARIANTS
+            .into_iter()
+            .find(|&known| known == variant)
+            .ok_or_else(|| format!("not a game provari proves: {variant}"))?,
+        root: text("root")?.to_owned(),
+        attacker: match head.get("attacker") {
+            None => to_move(text("root")?)?,
+            Some(side) if side == "white" => Color::White,
+            Some(side) if side == "black" => Color::Black,
+            Some(other) => return Err(format!("a bad attacker: {other}")),
+        },
+        tablebases: number("tablebases")? as usize,
+        moves: u32::try_from(number("moves")?).map_err(|_| "a bad moves")?,
+        positions: number("positions")?,
+    };
+    let body = zstd::stream::decode_all(&bytes[end + 1..])
+        .map_err(|error| format!("a damaged proof: {error}"))?;
+    let mut indices = Vec::with_capacity(header.positions as usize);
+    let (mut value, mut shift) = (0u32, 0);
+    for byte in body {
+        value |= u32::from(byte & 127) << shift;
+        if byte < 128 {
+            indices.push(value);
+            (value, shift) = (0, 0);
+        } else {
+            shift += 7;
+            if shift > 28 {
+                return Err("a damaged proof: a move too large".into());
+            }
+        }
+    }
+    if shift > 0 || indices.len() as u64 != header.positions {
+        return Err("a damaged proof: its moves do not match its header".into());
+    }
+    Ok((header, indices))
+}
+
+/// Reads a proof of a game played on `P` back with the prover's own code:
+/// its root, and each attacker position its walk proves, with its moves
+/// (`Moves`), the tables' verdicts deciding where the proof lets them. A
+/// proof that does not walk as written is an error.
+pub fn read<P: Game>(
+    header: &Header,
+    indices: &[u32],
+    tables: Option<Tables<'_, P>>,
+) -> Result<(P, Moves<P>), String> {
+    let root: P = crate::chess::parse_fen_as(&header.root, header.variant == "chess960")?;
+    // The tables decide only what the header lets them.
+    let limited = |pos: &P| {
+        let tables = tables?;
+        (pos.board().occupied().count() <= header.tablebases)
+            .then(|| tables(pos))
+            .flatten()
+    };
+    let mut next = 0;
+    let mut walk = Walk {
+        attacker: header.attacker,
+        tables: Some(&limited),
+        pieces: 0,
+        source: |_: &P, _: u64, _: u32, moves: &[Move]| {
+            let index = *indices.get(next)? as usize;
+            next += 1;
+            moves.get(index).copied()
+        },
+        indices: Vec::new(),
+        proven: HashMap::new(),
+        line: HashSet::new(),
+        walked: 0,
+        record: Some(HashMap::new()),
+    };
+    let moves = if root.turn() == header.attacker {
+        walk.attacks(&root, header.moves)?
+    } else {
+        walk.defends(&root, header.moves)?
+    };
+    if moves != header.moves || walk.indices != indices {
+        return Err("the proof does not walk as it is written".into());
+    }
+    Ok((root, walk.record.unwrap_or_default()))
+}
+
+/// The proof that the search's attacker wins from `root` within `most`
+/// moves, as the search left it: the move of the game's aid where it knows
+/// a win (`Aid::plays`, the tables' quickest for Antichess), otherwise each
+/// position's shortest proof at its counter.
+pub fn from_search<R: Rules>(
+    search: &Dfpn<'_, R>,
+    root: &R::Pos,
+    most: u32,
+) -> Result<Written, String> {
+    let mut memo = Default::default();
+    write(
+        R::NAME,
+        root,
+        search.attacker(),
+        most,
+        None,
+        |pos, key, budget, ordered| {
+            if let Some(m) = search.plays(&mut memo, pos, budget, ordered) {
+                return Some(m);
+            }
+            let m = search.proof(key, counter(pos))?.m?;
+            ordered.iter().copied().find(|&legal| packed(legal) == m)
+        },
+    )
+}
+
+/// The side to move of a FEN.
+fn to_move(root: &str) -> Result<Color, String> {
+    match root.split(' ').nth(1) {
+        Some("w") => Ok(Color::White),
+        Some("b") => Ok(Color::Black),
+        _ => Err(format!("a bad root: {root}")),
+    }
+}
+
+/// A proof's file: its header line, then its moves in a zstd frame.
+pub fn encode(header: &Header, indices: &[u32]) -> Result<Vec<u8>, String> {
+    let mut body = Vec::with_capacity(indices.len());
+    for &index in indices {
+        let mut value = index;
+        while value >= 128 {
+            body.push((value & 127) as u8 | 128);
+            value >>= 7;
+        }
+        body.push(value as u8);
+    }
+    // With zstd's checksum, so that a damaged file shows as damaged.
+    let body = zstd::bulk::Compressor::new(LEVEL)
+        .and_then(|mut compressor| {
+            compressor.include_checksum(true)?;
+            compressor.compress(&body)
+        })
+        .map_err(|error| format!("cannot compress: {error}"))?;
+    // The attacker is named only where it is not the side to move.
+    let named = if to_move(&header.root)? == header.attacker {
+        String::new()
+    } else {
+        format!(r#""attacker":{},"#, json!(header.attacker.to_string()))
+    };
+    let mut bytes = format!(
+        r#"{{"provari":{VERSION},"variant":{},"root":{},{named}"tablebases":{},"moves":{},"positions":{}}}"#,
+        json!(header.variant),
+        json!(header.root),
+        header.tablebases,
+        header.moves,
+        header.positions
+    )
+    .into_bytes();
+    bytes.push(b'\n');
+    bytes.extend(body);
+    Ok(bytes)
+}
+
+/// Writes a proof's file through a temporary one, so that a proof there is
+/// always whole.
+pub fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let failed = |error: std::io::Error| format!("cannot write {}: {error}", path.display());
+    let partial = path.with_extension("partial");
+    let mut out = File::create(&partial).map_err(failed)?;
+    out.write_all(bytes).map_err(failed)?;
+    out.sync_all().map_err(failed)?;
+    fs::rename(&partial, path).map_err(failed)
+}

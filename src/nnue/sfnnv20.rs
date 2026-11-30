@@ -20,6 +20,14 @@
 //! also carries the factor that brings the network's values to run3b's
 //! units, which the search's thresholds and the model count in.
 //!
+//! The first layer's values a side are a parameter of the reader, `H`:
+//! `Network`, of 512, reads a pruned file, and a network of 1024 one of
+//! varifish's own, whole, whose values it gives as varifish does. The game
+//! is the other (`Inputs`): chess's networks are Atomic's design under
+//! chess's rules, and Three-check's and Crazyhouse's add to it what their
+//! positions hold beyond the board, the checks left and the pieces held,
+//! as vectors added to each side's values and as layer stacks of their own.
+//!
 //! A position's first layer is kept in two parts, which the transform adds:
 //! the piece-square sums, which a move of the side's own king or a change of
 //! its block starts again from a cache, and the threats' and pairs' sums,
@@ -35,12 +43,16 @@
 //! Stockfish's AUTHORS file), under the GNU General Public License, version
 //! 3 or later.
 
+use std::fs;
+use std::marker::PhantomData;
 use std::mem::MaybeUninit;
+use std::path::Path;
 
 use shakmaty::{Bitboard, Color, Role, Square, attacks};
 
-use super::legacy::{Reader, Transformed, changed_squares};
-use crate::board::Position;
+use super::layer::Transformed;
+use crate::board::Atom;
+use crate::chess::position::{Crazy, Kind, Position, Standard, ThreeChecks};
 
 /// The version varifish's files start with.
 pub(super) const VERSION: u32 = 0x6A44_8AFA;
@@ -48,10 +60,16 @@ pub(super) const VERSION: u32 = 0x6A44_8AFA;
 pub(super) const PRUNED: u32 = 0x5052_5632;
 /// The first layer's values a side in varifish's networks.
 const FILE_HALF: usize = 1024;
-/// The first layer's values a side that provari keeps: 256 outputs' pairs.
+/// The same, as the width of a network of varifish's own, read whole.
+pub const WHOLE: usize = FILE_HALF;
+/// The first layer's values a side that provari keeps of a pruned network:
+/// 256 outputs' pairs.
 const HALF: usize = 512;
+/// The same, as the width of a network pruned for provari.
+pub const KEPT: usize = HALF;
 /// The dense layers' inputs, both sides' 512 places, as `Transformed` holds
-/// them; the outputs kept fill the first HALF / 2 of each side's.
+/// them; a network's outputs fill the first of each side's, all of them when
+/// it is whole.
 const INPUTS: usize = 1024;
 /// The threat inputs, then the pawn pairs', whose rows follow theirs.
 const THREATS: usize = 59_808;
@@ -59,7 +77,8 @@ const PAIRS: usize = 96 * 95 / 2;
 /// The piece-square inputs of a block: 32 king buckets of 11 planes.
 const BLOCK: usize = 32 * 11 * 64;
 const BLOCKS: usize = 3;
-/// The layer stacks a position chooses among.
+/// The layer stacks a position of chess chooses among, and the most of any
+/// game.
 const STACKS: usize = 192;
 const FC0: usize = 32;
 const FC1: usize = 32;
@@ -80,11 +99,11 @@ const WEIGHT_SCALE_BITS: u32 = 6;
 ))]
 const CHUNKS: usize = INPUTS / 4;
 
-/// `change_rows` with a processor's vectors: `$registers` registers of
-/// `$lanes` values at a time, every row applied to them before they are
-/// stored, so that the values are read and written once however many rows
-/// change. `$widen` reads `$lanes` weights as values. Every row must lie
-/// inside `$weights`.
+/// `change_rows` with a processor's vectors, for rows of `$half` weights:
+/// `$registers` registers of `$lanes` values at a time, every row applied to
+/// them before they are stored, so that the values are read and written once
+/// however many rows change. `$widen` reads `$lanes` weights as values. Every
+/// row must lie inside `$weights`.
 #[cfg(any(
     target_arch = "aarch64",
     target_arch = "x86_64",
@@ -92,26 +111,26 @@ const CHUNKS: usize = INPUTS / 4;
 ))]
 macro_rules! change_rows_in_tiles {
     (
-        $lanes:expr, $registers:expr, $load:ident, $store:ident, $add:ident, $sub:ident,
-        $widen:ident, $weights:expr, $from:expr, $to:expr, $removed:expr, $added:expr
+        $half:expr, $lanes:expr, $registers:expr, $load:ident, $store:ident, $add:ident,
+        $sub:ident, $widen:ident, $weights:expr, $from:expr, $to:expr, $removed:expr, $added:expr
     ) => {{
         const LANES: usize = $lanes;
         const REGISTERS: usize = $registers;
-        const { assert!(HALF.is_multiple_of(LANES * REGISTERS)) };
+        const { assert!($half.is_multiple_of(LANES * REGISTERS)) };
         let (weights, from, to) = ($weights.as_ptr(), $from.as_ptr(), $to.as_mut_ptr());
-        for tile in (0..HALF).step_by(LANES * REGISTERS) {
+        for tile in (0..$half).step_by(LANES * REGISTERS) {
             let mut sums = [$load(from.add(tile).cast()); REGISTERS];
             for (register, sum) in sums.iter_mut().enumerate().skip(1) {
                 *sum = $load(from.add(tile + register * LANES).cast());
             }
             for &row in $removed {
-                let row = weights.add(row as usize * HALF + tile);
+                let row = weights.add(row as usize * $half + tile);
                 for (register, sum) in sums.iter_mut().enumerate() {
                     *sum = $sub(*sum, $widen(row.add(register * LANES)));
                 }
             }
             for &row in $added {
-                let row = weights.add(row as usize * HALF + tile);
+                let row = weights.add(row as usize * $half + tile);
                 for (register, sum) in sums.iter_mut().enumerate() {
                     *sum = $add(*sum, $widen(row.add(register * LANES)));
                 }
@@ -123,16 +142,139 @@ macro_rules! change_rows_in_tiles {
     }};
 }
 
-/// What sets the inputs of Atomic's networks apart from chess's: "Atom".
-const ATOMIC_HASH: u32 = 0x4174_6F6D;
+/// A game whose networks varifish trains in this design, with what sets
+/// them apart from chess's: a network reads the positions of its own game.
+pub trait Inputs: Kind {
+    /// The word the hashes of its files carry, so that no game's network
+    /// reads as another's: none in chess's.
+    const WORD: u32;
+    /// The game, as an error names its networks.
+    const NAME: &'static str;
+    /// The vectors a file of the game carries after its first layer's rows,
+    /// which a position adds to each side's values by what it holds beyond
+    /// its board (`vectors`): none in chess's. A game with vectors chooses
+    /// among layer stacks of its own (`stack`).
+    const VECTORS: usize = 0;
+    /// The layer stacks a position chooses among.
+    const STACKS: usize = STACKS;
+
+    /// The layer stack of a position with `us` to move, among the game's
+    /// own: by the pieces on its board, by which sides have a queen there,
+    /// the side to move's first, and by what it holds beyond the board.
+    fn stack(_pieces: usize, _queens: [bool; 2], _more: &Self::More, _us: Color) -> usize {
+        unreachable!("chess's layer stacks are chosen by the board alone")
+    }
+
+    /// Gives `add` each vector that a position holding `more` adds to
+    /// `side`'s values.
+    fn vectors(_more: &Self::More, _side: Color, _add: impl FnMut(usize)) {}
+}
+
+impl Inputs for Standard {
+    const WORD: u32 = 0;
+    const NAME: &'static str = "chess";
+}
+
+/// Chess960 reads chess's networks.
+impl Inputs for crate::chess::position::Chess960 {
+    const WORD: u32 = 0;
+    const NAME: &'static str = "chess";
+}
+
+/// "Atom".
+impl Inputs for Atom {
+    const WORD: u32 = 0x4174_6F6D;
+    const NAME: &'static str = "Atomic";
+}
+
+/// "3Chk". A vector for each of the nine pairs of checks the two sides have
+/// left to give, and 144 layer stacks: by the pieces, eight to a band, by the
+/// queens, and by the checks left.
+impl Inputs for ThreeChecks {
+    const WORD: u32 = 0x3343_686B;
+    const NAME: &'static str = "Three-check";
+    const VECTORS: usize = 9;
+    const STACKS: usize = 4 * 4 * 9;
+
+    fn stack(pieces: usize, queens: [bool; 2], more: &[u8; 2], us: Color) -> usize {
+        (band(pieces) * 4 + both(queens)) * 9 + checks_left(more, us)
+    }
+
+    fn vectors(more: &[u8; 2], side: Color, mut add: impl FnMut(usize)) {
+        add(checks_left(more, side));
+    }
+}
+
+/// One of nine by the checks `side` has left to give, three, two or one,
+/// and the other side's. A position where a side has none left has ended.
+fn checks_left(more: &[u8; 2], side: Color) -> usize {
+    let left = |color: Color| usize::from(more[color as usize]).clamp(1, 3) - 1;
+    left(side) * 3 + left(!side)
+}
+
+/// The band of a board's count of pieces, eight to a band.
+fn band(pieces: usize) -> usize {
+    (pieces.max(1) - 1) / 8
+}
+
+/// One of four by which sides have a queen, the side to move's first.
+fn both(queens: [bool; 2]) -> usize {
+    2 * usize::from(queens[0]) + usize::from(queens[1])
+}
+
+/// "ZhNN". A vector for each piece a side holds, 22 for the side's own hand
+/// and 22 for the other's: the first eight pawns, four knights, four bishops,
+/// four rooks and two queens. And 144 layer stacks: by the pieces on the
+/// board, by the queens, on the board or held, and by how many pieces each
+/// side holds, none, one or two, or more.
+impl Inputs for Crazy {
+    const WORD: u32 = 0x5A68_4E4E;
+    const NAME: &'static str = "Crazyhouse";
+    const VECTORS: usize = 2 * HELD;
+    const STACKS: usize = 4 * 4 * 9;
+
+    fn stack(pieces: usize, queens: [bool; 2], more: &Self::More, us: Color) -> usize {
+        let held = |color: Color| Crazy::hand(more, color).expect("Crazyhouse has hands");
+        let (ours, theirs) = (held(us), held(!us));
+        let queens = [queens[0] || ours[QUEEN] > 0, queens[1] || theirs[QUEEN] > 0];
+        let many = |held: [u8; 7]| match held[PAWN..=QUEEN].iter().map(|&n| u32::from(n)).sum() {
+            0u32 => 0,
+            1..=2 => 1,
+            _ => 2,
+        };
+        (band(pieces).min(3) * 4 + both(queens)) * 9 + many(ours) * 3 + many(theirs)
+    }
+
+    fn vectors(more: &Self::More, side: Color, mut add: impl FnMut(usize)) {
+        for (hand, color) in [side, !side].into_iter().enumerate() {
+            let held = Crazy::hand(more, color).expect("Crazyhouse has hands");
+            for (role, (first, most)) in (PAWN..=QUEEN).zip(HELD_VECTORS) {
+                for piece in 0..usize::from(held[role]).min(most) {
+                    add(hand * HELD + first + piece);
+                }
+            }
+        }
+    }
+}
+
+/// The vectors of a hand in Crazyhouse's networks, and for each role from
+/// the pawn to the queen its first and how many pieces held have one.
+const HELD: usize = 22;
+const HELD_VECTORS: [(usize, usize); 5] = [(0, 8), (8, 4), (12, 4), (16, 4), (20, 2)];
+
 const TABLE_HASH: u32 = 0x5A7A_B1E5;
 /// The hash of the inputs: FullThreats', PP_3Wide's and K32H3's, for a
-/// first layer of `half` values a side.
-const fn transformer_hash(half: usize) -> u32 {
+/// first layer of `half` values a side, with a game's `word`.
+const fn transformer_hash(half: usize, word: u32) -> u32 {
     let mut hash = 0x2C41_EAEAu32;
     hash = hash.rotate_left(1) ^ 0x5C80_FA69;
     hash = hash.rotate_left(1) ^ 0xAB00_5CEF;
-    hash ^ ATOMIC_HASH ^ (2 * half as u32)
+    hash ^ word ^ (2 * half as u32)
+}
+
+/// The hash of a game's vectors, of `half` values each.
+const fn vectors_hash<K: Inputs>(half: usize) -> u32 {
+    K::WORD ^ (K::VECTORS * half) as u32
 }
 
 /// The hash the layer stacks' architecture writes into the file, for a
@@ -318,7 +460,7 @@ static PAIRED: [u64; 64] = {
 };
 
 /// The squares set in a bitboard, from the lowest.
-fn squares(mut bits: u64) -> impl Iterator<Item = usize> {
+pub(crate) fn squares(mut bits: u64) -> impl Iterator<Item = usize> {
     std::iter::from_fn(move || {
         (bits != 0).then(|| {
             let square = bits.trailing_zeros() as usize;
@@ -341,8 +483,17 @@ fn threat(side: usize, orient: usize, attacker: u8, from: usize, to: usize, atta
 
 /// The rows of the pairs that the pawns `updated` make among the pawns
 /// `white` and `black`, each pair once, for a side whose orientation is
-/// `orient`.
-fn pairs(side: usize, orient: usize, updated: u64, white: u64, black: u64, rows: &mut List) {
+/// `orient`, the pairs' rows from `base` on: after chess's threats, or a
+/// game's own (Antichess's).
+pub(crate) fn pairs(
+    side: usize,
+    orient: usize,
+    updated: u64,
+    white: u64,
+    black: u64,
+    base: usize,
+    rows: &mut List,
+) {
     // A pawn's number: its square from a2, the other side's pawns after
     // the side's own.
     let id = |square: usize, is_white: bool| {
@@ -358,17 +509,17 @@ fn pairs(side: usize, orient: usize, updated: u64, white: u64, black: u64, rows:
         for partner in squares(PAIRED[pawn] & (unchanged | left)) {
             let second = id(partner, white >> partner & 1 != 0);
             let (low, high) = (first.min(second), first.max(second));
-            let row = THREATS + (high.wrapping_mul(high.wrapping_sub(1)) / 2).wrapping_add(low);
+            let row = base + (high.wrapping_mul(high.wrapping_sub(1)) / 2).wrapping_add(low);
             // Pawns on the first or last rank, which no position holds,
             // would fall outside.
-            rows.push_if(row as u32, row < THREATS + PAIRS);
+            rows.push_if(row as u32, row < base + PAIRS);
         }
     }
 }
 
 /// Rows of weights to take away or to add: up to LISTED, unwritten beyond
 /// its length.
-struct List {
+pub(crate) struct List {
     rows: [MaybeUninit<u32>; LISTED],
     len: usize,
 }
@@ -377,7 +528,7 @@ impl List {
     /// An empty list. Only its length is written: built as a value, the
     /// whole list would be filled with zeros.
     #[inline(always)]
-    fn new() -> List {
+    pub(crate) fn new() -> List {
         let mut list = MaybeUninit::<List>::uninit();
         // SAFETY: the length is written, and the rows need no value.
         unsafe {
@@ -387,12 +538,12 @@ impl List {
     }
 
     /// Adds a row if `keep`, without a branch on it.
-    fn push_if(&mut self, row: u32, keep: bool) {
+    pub(crate) fn push_if(&mut self, row: u32, keep: bool) {
         self.rows[self.len].write(row);
         self.len += usize::from(keep);
     }
 
-    fn as_slice(&self) -> &[u32] {
+    pub(crate) fn as_slice(&self) -> &[u32] {
         // SAFETY: the first `len` rows are written, and a written
         // MaybeUninit<u32> is a u32.
         unsafe { std::slice::from_raw_parts(self.rows.as_ptr().cast(), self.len) }
@@ -410,7 +561,7 @@ struct Board {
 }
 
 impl Board {
-    fn of(pos: &Position) -> Board {
+    fn of<K: Kind>(pos: &Position<K>) -> Board {
         let mut roles = [0; 7];
         for role in Role::ALL {
             roles[role as usize] = pos.by_role(role).0;
@@ -484,6 +635,10 @@ impl Board {
     }
 
     /// The pieces attacking any of `targets`, pieces or not, but the kings.
+    /// Within `follow`, its one caller in a search: with a network of each
+    /// game the compiler made it a call, which cost Atomic's guided searches
+    /// 0.07% more instructions.
+    #[inline(always)]
     fn attackers(&self, targets: u64) -> u64 {
         let occupied = Bitboard(self.occupied());
         let (white_pawns, black_pawns) = self.pawns();
@@ -527,18 +682,102 @@ impl Board {
     }
 }
 
-pub struct Network {
-    biases: Box<[i16; HALF]>,
-    /// The threats' rows, then the pawn pairs', HALF weights each.
+/// A network file's bytes, read in order.
+pub(crate) struct Reader<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Reader<'a> {
+        Reader { bytes }
+    }
+
+    /// Passes over `count` bytes.
+    fn skip(&mut self, count: usize) -> Result<(), String> {
+        self.bytes = self
+            .bytes
+            .get(count..)
+            .ok_or("the network file ends early")?;
+        Ok(())
+    }
+
+    /// Whether every byte was read.
+    fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        let (head, rest) = self
+            .bytes
+            .split_first_chunk::<N>()
+            .ok_or("the network file ends early")?;
+        self.bytes = rest;
+        Ok(*head)
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        self.take().map(u32::from_le_bytes)
+    }
+
+    fn i32(&mut self) -> Result<i32, String> {
+        self.take().map(i32::from_le_bytes)
+    }
+
+    fn i8(&mut self) -> Result<i8, String> {
+        self.take().map(i8::from_le_bytes)
+    }
+
+    /// `count` values of `N` bytes each, read at once.
+    pub(crate) fn many<const N: usize, T>(
+        &mut self,
+        count: usize,
+        read: fn([u8; N]) -> T,
+    ) -> Result<Vec<T>, String> {
+        let (head, rest) = self
+            .bytes
+            .split_at_checked(count * N)
+            .ok_or("the network file ends early")?;
+        self.bytes = rest;
+        let (values, _) = head.as_chunks::<N>();
+        Ok(values.iter().map(|&bytes| read(bytes)).collect())
+    }
+}
+
+/// The squares whose codes differ between two boards, a bit each. A code is
+/// below 16, so a byte of two codes' difference plus 127 has its high bit set
+/// if they differ and carries nothing into the next byte: no branch depends
+/// on which squares changed.
+fn changed_squares(before: &[u8; 64], after: &[u8; 64]) -> u64 {
+    let (before, _) = before.as_chunks::<8>();
+    let (after, _) = after.as_chunks::<8>();
+    let mut changed = 0;
+    for (rank, (old, new)) in before.iter().zip(after).enumerate() {
+        let differ = u64::from_le_bytes(*old) ^ u64::from_le_bytes(*new);
+        let high = differ.wrapping_add(0x7f7f_7f7f_7f7f_7f7f) & 0x8080_8080_8080_8080;
+        // The eight high bits, gathered into the top byte.
+        let bits = (high >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+        changed |= bits << (8 * rank);
+    }
+    changed
+}
+
+/// A network of the game `K`, with H values a side in its first layer:
+/// Atomic's, pruned, where neither is named.
+pub struct Network<K: Inputs = Atom, const H: usize = HALF> {
+    game: PhantomData<fn(&Position<K>)>,
+    biases: Box<[i16; H]>,
+    /// The threats' rows, then the pawn pairs', H weights each.
     threats: Vec<i8>,
     /// The piece-square rows, block after block.
     piece_squares: Vec<i8>,
     stacks: Vec<Stack>,
-    /// Which of the stored stacks each of the 192 uses.
+    /// Which of the stored stacks each of the game's uses.
     stored: [u16; STACKS],
     /// The factor, a numerator and a denominator, that brings the values to
     /// run3b's units.
     scale: (i64, i64),
+    /// The game's vectors (`Inputs::VECTORS`), H values each.
+    vectors: Vec<i16>,
 }
 
 struct Stack {
@@ -553,50 +792,79 @@ struct Stack {
     w2: [i8; LAST],
 }
 
-impl Network {
-    /// A network from a pruned file's bytes (`prune`'s), which start with
-    /// `PRUNED`.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Network, String> {
+impl<K: Inputs, const H: usize> Network<K, H> {
+    pub fn load(path: &Path) -> Result<Network<K, H>, String> {
+        let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        Network::from_bytes(&bytes)
+    }
+
+    /// The evaluation for the side to move, in run3b's units (208 to a
+    /// pawn), computed from scratch.
+    pub fn evaluate(&self, pos: &Position<K>) -> i32 {
+        let mut accumulator = Accumulator::default();
+        self.refresh(pos, &mut accumulator);
+        self.output(&accumulator, pos)
+    }
+
+    /// The first layer for the side to move, computed from scratch.
+    pub fn evaluate_layer(&self, pos: &Position<K>) -> [u8; INPUTS] {
+        let mut accumulator = Accumulator::default();
+        self.refresh(pos, &mut accumulator);
+        let mut transformed = Transformed::default();
+        self.transform_at(&accumulator, pos, &mut transformed);
+        transformed.values
+    }
+
+    /// The evaluation for the side to move from a position's first layer.
+    pub fn output(&self, accumulator: &Accumulator<H>, pos: &Position<K>) -> i32 {
+        let mut transformed = Transformed::default();
+        self.transform_at(accumulator, pos, &mut transformed);
+        self.output_at(&transformed, accumulator, pos)
+    }
+
+    /// A network from a file's bytes: one of varifish's own for the game
+    /// when H is its 1024 values a side, which starts with `VERSION`, else
+    /// one pruned to H (`prune`'s), which starts with `PRUNED`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Network<K, H>, String> {
+        const { assert!(H.is_multiple_of(128) && H <= FILE_HALF) };
         let mut file = Reader::new(bytes);
-        let header = read_header(&mut file, PRUNED, HALF)?;
+        let version = if H == FILE_HALF { VERSION } else { PRUNED };
+        let header = read_header::<K>(&mut file, version, H)?;
         let biases = file
-            .many(HALF, i16::from_le_bytes)?
+            .many(H, i16::from_le_bytes)?
             .into_boxed_slice()
             .try_into()
-            .expect("HALF biases");
-        let threats = file.many((THREATS + PAIRS) * HALF, i8::from_le_bytes)?;
-        let piece_squares = file.many(BLOCKS * BLOCK * HALF, i8::from_le_bytes)?;
+            .expect("H biases");
+        let threats = file.many((THREATS + PAIRS) * H, i8::from_le_bytes)?;
+        let piece_squares = file.many(BLOCKS * BLOCK * H, i8::from_le_bytes)?;
+        if K::VECTORS != 0 && file.u32()? != vectors_hash::<K>(H) {
+            return Err("unexpected vectors after the first layer".into());
+        }
+        let vectors = file.many(K::VECTORS * H, i16::from_le_bytes)?;
         let mut stacks = Vec::with_capacity(header.count);
         for _ in 0..header.count {
-            let layers = read_stack(&mut file, HALF)?;
-            // The file has each output's weights in a row, the side to
-            // move's HALF / 2 then the other's; the dense layer reads them
-            // at the first HALF / 2 places of each side's 512, by chunk of
-            // four inputs: for each, the four weights of every output in
-            // turn.
-            let mut w0 = vec![0; FC0 * INPUTS];
-            for (index, &weight) in layers.w0.iter().enumerate() {
-                let (output, input) = (index / HALF, index % HALF);
-                let input = input / (HALF / 2) * (INPUTS / 2) + input % (HALF / 2);
-                w0[(input / 4 * FC0 + output) * 4 + input % 4] = weight;
-            }
-            stacks.push(Stack { w0, ..layers });
+            stacks.push(placed(read_stack(&mut file, H)?, H));
         }
         if !file.is_empty() {
             return Err("the network file has trailing bytes".into());
         }
         Ok(Network {
+            game: PhantomData,
             biases,
             threats,
             piece_squares,
             stacks,
             stored: header.stored,
             scale: header.scale,
+            vectors,
         })
     }
 
-    /// Computes a position's first layer from scratch.
-    pub fn refresh(&self, pos: &Position, accumulator: &mut Accumulator) {
+    /// Computes a position's first layer from scratch. A function of its
+    /// own, as a search calls it once, at its root: compiled into the loop
+    /// that grades the moves, it cost that loop a register.
+    #[inline(never)]
+    pub fn refresh(&self, pos: &Position<K>, accumulator: &mut Accumulator<H>) {
         accumulator.board = Board::of(pos);
         self.restart(accumulator, None);
     }
@@ -609,10 +877,10 @@ impl Network {
     /// pairs again.
     pub fn update(
         &self,
-        parent: &Accumulator,
-        pos: &Position,
-        accumulator: &mut Accumulator,
-        cache: &mut RefreshCache,
+        parent: &Accumulator<H>,
+        pos: &Position<K>,
+        accumulator: &mut Accumulator<H>,
+        cache: &mut RefreshCache<H>,
     ) {
         accumulator.board = Board::of(pos);
         let changed = changed_squares(&parent.board.squares, &accumulator.board.squares);
@@ -628,10 +896,10 @@ impl Network {
     /// a king. The same values as `update`, without building the position.
     pub fn update_quiet(
         &self,
-        parent: &Accumulator,
+        parent: &Accumulator<H>,
         from: Square,
         to: Square,
-        accumulator: &mut Accumulator,
+        accumulator: &mut Accumulator<H>,
     ) {
         let (from, to) = (from as usize, to as usize);
         let code = parent.board.squares[from];
@@ -653,10 +921,10 @@ impl Network {
     /// differs on the squares `changed`.
     fn follow(
         &self,
-        parent: &Accumulator,
-        accumulator: &mut Accumulator,
+        parent: &Accumulator<H>,
+        accumulator: &mut Accumulator<H>,
         changed: u64,
-        mut cache: Option<&mut RefreshCache>,
+        mut cache: Option<&mut RefreshCache<H>>,
     ) {
         let (before, after) = (&parent.board, &accumulator.board);
         let kings = [after.king(0), after.king(1)];
@@ -702,9 +970,17 @@ impl Network {
                 if follows[side] {
                     let orient = orients[side];
                     let (white, black) = pawns_before;
-                    pairs(side, orient, gone, white, black, &mut removed[side]);
+                    pairs(
+                        side,
+                        orient,
+                        gone,
+                        white,
+                        black,
+                        THREATS,
+                        &mut removed[side],
+                    );
                     let (white, black) = pawns_after;
-                    pairs(side, orient, come, white, black, &mut added[side]);
+                    pairs(side, orient, come, white, black, THREATS, &mut added[side]);
                 }
             }
         }
@@ -746,7 +1022,7 @@ impl Network {
     /// A first layer whose board is set, without a parent: every row of
     /// attacked squares, the threats and pairs summed, and the piece-square
     /// sums from the cache, if there is one.
-    fn restart(&self, accumulator: &mut Accumulator, mut cache: Option<&mut RefreshCache>) {
+    fn restart(&self, accumulator: &mut Accumulator<H>, mut cache: Option<&mut RefreshCache<H>>) {
         for square in 0..64 {
             accumulator.rows[square] = accumulator.board.row(square);
         }
@@ -758,7 +1034,7 @@ impl Network {
 
     /// A side's threats' and pairs' sums from scratch, from the rows of
     /// attacked squares.
-    fn sum_threats(&self, side: usize, accumulator: &mut Accumulator) {
+    fn sum_threats(&self, side: usize, accumulator: &mut Accumulator<H>) {
         let board = &accumulator.board;
         let orient = orientation(side, board.king(side));
         let mut rows = List::new();
@@ -770,10 +1046,18 @@ impl Network {
             }
         }
         let (white, black) = board.pawns();
-        pairs(side, orient, white | black, white, black, &mut rows);
+        pairs(
+            side,
+            orient,
+            white | black,
+            white,
+            black,
+            THREATS,
+            &mut rows,
+        );
         change_rows(
             &self.threats,
-            &[0; HALF],
+            &[0; H],
             &mut accumulator.threats[side],
             &[],
             rows.as_slice(),
@@ -786,13 +1070,13 @@ impl Network {
     fn restart_piece_squares(
         &self,
         side: usize,
-        accumulator: &mut Accumulator,
-        cache: Option<&mut RefreshCache>,
+        accumulator: &mut Accumulator<H>,
+        cache: Option<&mut RefreshCache<H>>,
     ) {
         let board = &accumulator.board;
         let (king, block) = (board.king(side), board.block(side));
         let mut entry = cache.map(|cache| &mut cache.entries[(block * 2 + side) * 64 + king]);
-        let (from, before): (&[i16; HALF], &[u8; 64]) = match &entry {
+        let (from, before): (&[i16; H], &[u8; 64]) = match &entry {
             Some(entry) => (&entry.values, &entry.squares),
             None => (&self.biases, &[0; 64]),
         };
@@ -816,15 +1100,83 @@ impl Network {
         }
     }
 
+    /// `output_for` for a position of the game, which chooses its layer
+    /// stack by more than its board in a game with stacks of its own.
+    #[inline(always)]
+    pub fn output_at(
+        &self,
+        transformed: &Transformed,
+        accumulator: &Accumulator<H>,
+        pos: &Position<K>,
+    ) -> i32 {
+        let us = pos.turn();
+        if K::VECTORS == 0 {
+            return self.output_for(transformed, accumulator, us);
+        }
+        let board = &accumulator.board;
+        let queen = |side: Color| board.roles[QUEEN] & board.of_side(side as usize) != 0;
+        let pieces = board.occupied().count_ones() as usize;
+        let stack = K::stack(pieces, [queen(us), queen(!us)], &pos.more, us);
+        self.output_of(stack, transformed)
+    }
+
+    /// `transform_for` for a position of the game, which adds its vectors
+    /// in a game that has them.
+    #[inline(always)]
+    pub fn transform_at(
+        &self,
+        accumulator: &Accumulator<H>,
+        pos: &Position<K>,
+        out: &mut Transformed,
+    ) {
+        if K::VECTORS == 0 {
+            return self.transform_for(accumulator, pos.turn(), out);
+        }
+        self.transform_with(accumulator, pos, out);
+    }
+
+    /// `transform_for` in a game with vectors: each side's are added to the
+    /// sums of its threats and pairs first, wrapping as the sums do.
+    fn transform_with(
+        &self,
+        accumulator: &Accumulator<H>,
+        pos: &Position<K>,
+        out: &mut Transformed,
+    ) {
+        let us = pos.turn();
+        for (half, side) in [us, !us].into_iter().enumerate() {
+            let mut sums = accumulator.threats[side as usize];
+            K::vectors(&pos.more, side, |vector| {
+                let row = &self.vectors[vector * H..(vector + 1) * H];
+                for (sum, &value) in sums.iter_mut().zip(row) {
+                    *sum = sum.wrapping_add(value);
+                }
+            });
+            let place: &mut [u8; INPUTS / 2] = (&mut out.values
+                [half * (INPUTS / 2)..(half + 1) * (INPUTS / 2)])
+                .try_into()
+                .expect("a side's places");
+            products(&accumulator.piece_squares[side as usize], &sums, place);
+            place[H / 2..].fill(0);
+        }
+        out.list();
+    }
+
     /// `output_from` for a position with `us` to move, whose pieces the
-    /// first layer holds.
+    /// first layer holds, in a game whose layer stacks are chess's.
     pub fn output_for(
         &self,
         transformed: &Transformed,
-        accumulator: &Accumulator,
+        accumulator: &Accumulator<H>,
         us: Color,
     ) -> i32 {
-        let stack = &self.stacks[usize::from(self.stored[accumulator.board.stack(us as usize)])];
+        self.output_of(accumulator.board.stack(us as usize), transformed)
+    }
+
+    /// The evaluation by the layer stack `stack` of the game's.
+    #[inline(always)]
+    fn output_of(&self, stack: usize, transformed: &Transformed) -> i32 {
+        let stack = &self.stacks[usize::from(self.stored[stack])];
         let mut sums = stack.b0;
         first_layer(&stack.w0, transformed, &mut sums);
         let total = later_layers(stack, &sums);
@@ -837,19 +1189,21 @@ impl Network {
 
     /// The first layer as the dense layers read it, into `out`, with `us`
     /// to move: for the side to move, then the other side, the products of
-    /// the first HALF / 2 values and the last, each clipped to 0-255, over
-    /// 512, at the first HALF / 2 places of the side's 512, the rest zero;
-    /// and which chunks of four outputs are not all zero.
-    pub fn transform_for(&self, accumulator: &Accumulator, us: Color, out: &mut Transformed) {
+    /// the first H / 2 values and the last, each clipped to 0-255, over
+    /// 512, at the first H / 2 places of the side's 512, the rest zero; and
+    /// which chunks of four outputs are not all zero.
+    pub fn transform_for(&self, accumulator: &Accumulator<H>, us: Color, out: &mut Transformed) {
         for (half, side) in [us as usize, !us as usize].into_iter().enumerate() {
-            let place = &mut out.values[half * (INPUTS / 2)..(half + 1) * (INPUTS / 2)];
-            let (output, rest) = place.split_at_mut(HALF / 2);
+            let place: &mut [u8; INPUTS / 2] = (&mut out.values
+                [half * (INPUTS / 2)..(half + 1) * (INPUTS / 2)])
+                .try_into()
+                .expect("a side's places");
             products(
                 &accumulator.piece_squares[side],
                 &accumulator.threats[side],
-                output.try_into().expect("a side's outputs"),
+                place,
             );
-            rest.fill(0);
+            place[H / 2..].fill(0);
         }
         out.list();
     }
@@ -869,16 +1223,23 @@ struct Header {
 /// Reads a file's header up to its first layer's biases: varifish's, with
 /// `version` `VERSION` and `half` FILE_HALF, or a pruned one, `PRUNED` and
 /// HALF, which carries its factor to run3b's units after the description.
-fn read_header(file: &mut Reader, version: u32, half: usize) -> Result<Header, String> {
+fn read_header<K: Inputs>(file: &mut Reader, version: u32, half: usize) -> Result<Header, String> {
     let found = file.u32()?;
     let hash = file.u32()?;
     let length = file.u32()? as usize;
-    if found != version || hash != transformer_hash(half) ^ stack_hash(half) ^ TABLE_HASH {
-        return Err(if found == VERSION {
+    // A game with vectors carries its word in their hash, and chess's
+    // inputs' own.
+    let own = K::VECTORS != 0;
+    let transformer = transformer_hash(half, if own { 0 } else { K::WORD });
+    let vectors = if own { vectors_hash::<K>(half) } else { 0 };
+    if found != version || hash != transformer ^ vectors ^ stack_hash(half) ^ TABLE_HASH {
+        return Err(if version == VERSION {
+            format!("not an SFNNv20 {} network of varifish's", K::NAME)
+        } else if found == VERSION {
             "a network of varifish's: provari reads it pruned for provari, as its releases carry it"
                 .into()
         } else {
-            "not an SFNNv20 Atomic network pruned for provari".into()
+            format!("not an SFNNv20 {} network pruned for provari", K::NAME)
         });
     }
     file.skip(length)?;
@@ -891,13 +1252,31 @@ fn read_header(file: &mut Reader, version: u32, half: usize) -> Result<Header, S
     } else {
         (1, 1)
     };
-    // The table of layer stacks: how many the file stores, and for each of
-    // the 192 the stored one it uses, which uses itself.
-    if file.u32()? != TABLE_HASH || file.u32()? as usize != STACKS {
+    const { assert!(K::STACKS <= STACKS) };
+    let (count, stored, fallbacks) = read_table(file, K::STACKS)?;
+    if file.u32()? != transformer {
+        return Err("an unexpected feature transformer".into());
+    }
+    Ok(Header {
+        count,
+        stored,
+        scale,
+        fallbacks,
+    })
+}
+
+/// Reads a file's table of layer stacks, `stacks` of them: how many the
+/// file stores, for each the stored one it uses, and for each the one it
+/// falls back on, which uses itself, as the file has it.
+fn read_table(
+    file: &mut Reader,
+    stacks: usize,
+) -> Result<(usize, [u16; STACKS], Vec<u16>), String> {
+    if file.u32()? != TABLE_HASH || file.u32()? as usize != stacks {
         return Err("an unexpected table of layer stacks".into());
     }
     let count = file.u32()? as usize;
-    let fallbacks = file.many(STACKS, u16::from_le_bytes)?;
+    let fallbacks = file.many(stacks, u16::from_le_bytes)?;
     let mut stored = [0; STACKS];
     let mut found = 0;
     for (stack, &fallback) in fallbacks.iter().enumerate() {
@@ -916,15 +1295,87 @@ fn read_header(file: &mut Reader, version: u32, half: usize) -> Result<Header, S
         }
         stored[stack] = stored[fallback];
     }
-    if file.u32()? != transformer_hash(half) {
-        return Err("an unexpected feature transformer".into());
+    Ok((count, stored, fallbacks))
+}
+
+/// A layer stack read from a file of `half` values a side, as the dense
+/// layer reads it. The file has each output's weights in a row, the side
+/// to move's `half` / 2 then the other's; the dense layer reads them at the
+/// first `half` / 2 places of each side's 512, by chunk of four inputs: for
+/// each, the four weights of every output in turn.
+fn placed(layers: Stack, half: usize) -> Stack {
+    let mut w0 = vec![0; FC0 * INPUTS];
+    for (index, &weight) in layers.w0.iter().enumerate() {
+        let (output, input) = (index / half, index % half);
+        let input = input / (half / 2) * (INPUTS / 2) + input % (half / 2);
+        w0[(input / 4 * FC0 + output) * 4 + input % 4] = weight;
     }
-    Ok(Header {
-        count,
-        stored,
-        scale,
-        fallbacks,
-    })
+    Stack { w0, ..layers }
+}
+
+/// The dense layers of a file of varifish's whose first layer another
+/// reader reads, as Antichess's, whose inputs are its own: its layer stacks
+/// and which of them each of the game's uses.
+pub(crate) struct Dense {
+    stacks: Vec<Stack>,
+    stored: [u16; STACKS],
+}
+
+impl Dense {
+    /// Reads a whole file of a game named `name`, whose first layer has the
+    /// hash `first` and is read by `read`, between the table of its `stacks`
+    /// layer stacks and the stacks themselves.
+    pub(crate) fn read<T>(
+        bytes: &[u8],
+        name: &str,
+        first: u32,
+        stacks: usize,
+        read: impl FnOnce(&mut Reader) -> Result<T, String>,
+    ) -> Result<(T, Dense), String> {
+        let mut file = Reader::new(bytes);
+        if file.u32()? != VERSION || file.u32()? != first ^ stack_hash(FILE_HALF) ^ TABLE_HASH {
+            return Err(format!("not an SFNNv20 {name} network of varifish's"));
+        }
+        let length = file.u32()? as usize;
+        file.skip(length)?;
+        let (count, stored, _) = read_table(&mut file, stacks)?;
+        if file.u32()? != first {
+            return Err("an unexpected feature transformer".into());
+        }
+        let layer = read(&mut file)?;
+        let mut stacks = Vec::with_capacity(count);
+        for _ in 0..count {
+            stacks.push(placed(read_stack(&mut file, FILE_HALF)?, FILE_HALF));
+        }
+        if !file.is_empty() {
+            return Err("the network file has trailing bytes".into());
+        }
+        Ok((layer, Dense { stacks, stored }))
+    }
+
+    /// The evaluation by the layer stack `stack` of the game's, in
+    /// varifish's units.
+    pub(crate) fn output(&self, stack: usize, transformed: &Transformed) -> i32 {
+        let stack = &self.stacks[usize::from(self.stored[stack])];
+        let mut sums = stack.b0;
+        first_layer(&stack.w0, transformed, &mut sums);
+        let total = later_layers(stack, &sums);
+        ((i64::from(total) * (600 * 16) / (128 * 64 * 2)) as i32) / 16
+    }
+}
+
+/// The first layer as the dense layers read it, into `out`, from each
+/// side's values, the side to move's first, of a network read whole.
+pub(crate) fn transform_whole(sides: [&[i16; FILE_HALF]; 2], out: &mut Transformed) {
+    const NONE: [i16; FILE_HALF] = [0; FILE_HALF];
+    for (half, values) in sides.into_iter().enumerate() {
+        let place: &mut [u8; INPUTS / 2] = (&mut out.values
+            [half * (INPUTS / 2)..(half + 1) * (INPUTS / 2)])
+            .try_into()
+            .expect("a side's places");
+        products(values, &NONE, place);
+    }
+    out.list();
 }
 
 /// Reads a layer stack of a first layer of `half` values a side, its first
@@ -958,7 +1409,7 @@ fn read_stack(file: &mut Reader, half: usize) -> Result<Stack, String> {
     })
 }
 
-/// A pruned network for provari from one of varifish's: the outputs `keep`
+/// A pruned network for provari from one of varifish's for Atomic: the outputs `keep`
 /// lists, 256 of its 512, in that order, with `scale`, a numerator and a
 /// denominator, to bring its values to run3b's units, and `description`.
 /// Each output kept takes its two values of each row, its bias and its
@@ -980,7 +1431,7 @@ pub fn prune(
         return Err("the factor's denominator must be positive".into());
     }
     let mut file = Reader::new(bytes);
-    let header = read_header(&mut file, VERSION, FILE_HALF)?;
+    let header = read_header::<Atom>(&mut file, VERSION, FILE_HALF)?;
     // The values kept of a row of FILE_HALF: each output's first, then each
     // one's second.
     let lanes: Vec<usize> = keep
@@ -999,7 +1450,7 @@ pub fn prune(
         &mut out,
         &[
             PRUNED,
-            transformer_hash(HALF) ^ stack_hash(HALF) ^ TABLE_HASH,
+            transformer_hash(HALF, Atom::WORD) ^ stack_hash(HALF) ^ TABLE_HASH,
             description.len() as u32,
         ],
     );
@@ -1010,7 +1461,7 @@ pub fn prune(
     for fallback in &header.fallbacks {
         out.extend_from_slice(&fallback.to_le_bytes());
     }
-    u32s(&mut out, &[transformer_hash(HALF)]);
+    u32s(&mut out, &[transformer_hash(HALF, Atom::WORD)]);
     let biases = file.many(FILE_HALF, i16::from_le_bytes)?;
     for &lane in &lanes {
         out.extend_from_slice(&biases[lane].to_le_bytes());
@@ -1054,19 +1505,19 @@ fn piece_square(side: usize, king: usize, square: usize, code: u8) -> u32 {
 /// its king, with the squares they were computed from, as Stockfish's
 /// refresh cache keeps them: a side whose own king moved starts from its new
 /// square's entry and changes only the squares that differ. One a search.
-pub struct RefreshCache {
-    entries: Vec<CacheEntry>,
+pub struct RefreshCache<const H: usize = HALF> {
+    entries: Vec<CacheEntry<H>>,
 }
 
 #[derive(Clone)]
-struct CacheEntry {
-    values: [i16; HALF],
+struct CacheEntry<const H: usize> {
+    values: [i16; H],
     squares: [u8; 64],
 }
 
-impl RefreshCache {
+impl<const H: usize> RefreshCache<H> {
     /// Every entry starts as the empty board's: the biases alone.
-    pub fn new(network: &Network) -> RefreshCache {
+    pub fn new<K: Inputs>(network: &Network<K, H>) -> RefreshCache<H> {
         let empty = CacheEntry {
             values: *network.biases,
             squares: [0; 64],
@@ -1080,21 +1531,21 @@ impl RefreshCache {
 /// A position's first layer, for each side's perspective, in its two parts,
 /// with the pieces it was computed from and the squares each threatens.
 #[derive(Clone)]
-pub struct Accumulator {
+pub struct Accumulator<const H: usize = HALF> {
     /// The biases and the pieces' rows.
-    piece_squares: [[i16; HALF]; 2],
+    piece_squares: [[i16; H]; 2],
     /// The threats' and the pawn pairs' rows.
-    threats: [[i16; HALF]; 2],
+    threats: [[i16; H]; 2],
     board: Board,
     /// For each square, the squares its piece threatens.
     rows: [u64; 64],
 }
 
-impl Default for Accumulator {
-    fn default() -> Accumulator {
+impl<const H: usize> Default for Accumulator<H> {
+    fn default() -> Accumulator<H> {
         Accumulator {
-            piece_squares: [[0; HALF]; 2],
-            threats: [[0; HALF]; 2],
+            piece_squares: [[0; H]; 2],
+            threats: [[0; H]; 2],
             board: Board {
                 squares: [0; 64],
                 roles: [0; 7],
@@ -1106,12 +1557,12 @@ impl Default for Accumulator {
 }
 
 /// A side's values, `to`: those of `from` less the rows `removed` plus the
-/// rows `added`, of HALF weights each. Sums wrap, so the values are those
-/// of applying the rows one after the other, in any order.
-fn change_rows(
+/// rows `added`, of H weights each. Sums wrap, so the values are those of
+/// applying the rows one after the other, in any order.
+pub(crate) fn change_rows<const H: usize>(
     weights: &[i8],
-    from: &[i16; HALF],
-    to: &mut [i16; HALF],
+    from: &[i16; H],
+    to: &mut [i16; H],
     removed: &[u32],
     added: &[u32],
 ) {
@@ -1119,7 +1570,7 @@ fn change_rows(
         removed
             .iter()
             .chain(added)
-            .all(|&row| (row as usize + 1) * HALF <= weights.len())
+            .all(|&row| (row as usize + 1) * H <= weights.len())
     );
     #[cfg(target_arch = "aarch64")]
     // SAFETY: every aarch64 processor has NEON, and every row lies inside
@@ -1128,8 +1579,8 @@ fn change_rows(
         use std::arch::aarch64::{vaddq_s16, vld1_s8, vld1q_s16, vmovl_s8, vst1q_s16, vsubq_s16};
         let widened = |row: *const i8| vmovl_s8(vld1_s8(row));
         change_rows_in_tiles!(
-            8, 16, vld1q_s16, vst1q_s16, vaddq_s16, vsubq_s16, widened, weights, from, to, removed,
-            added
+            H, 8, 16, vld1q_s16, vst1q_s16, vaddq_s16, vsubq_s16, widened, weights, from, to,
+            removed, added
         );
     }
     #[cfg(target_feature = "simd128")]
@@ -1139,6 +1590,7 @@ fn change_rows(
             i16x8_add, i16x8_load_extend_i8x8, i16x8_sub, v128_load, v128_store,
         };
         change_rows_in_tiles!(
+            H,
             8,
             8,
             v128_load,
@@ -1169,32 +1621,37 @@ fn change_rows(
     any(target_arch = "aarch64", target_feature = "simd128"),
     allow(dead_code)
 )]
-fn change_rows_portable(
+fn change_rows_portable<const H: usize>(
     weights: &[i8],
-    from: &[i16; HALF],
-    to: &mut [i16; HALF],
+    from: &[i16; H],
+    to: &mut [i16; H],
     removed: &[u32],
     added: &[u32],
 ) {
     *to = *from;
     for &row in removed {
-        let row = &weights[row as usize * HALF..(row as usize + 1) * HALF];
+        let row = &weights[row as usize * H..(row as usize + 1) * H];
         for (value, &weight) in to.iter_mut().zip(row) {
             *value = value.wrapping_sub(i16::from(weight));
         }
     }
     for &row in added {
-        let row = &weights[row as usize * HALF..(row as usize + 1) * HALF];
+        let row = &weights[row as usize * H..(row as usize + 1) * H];
         for (value, &weight) in to.iter_mut().zip(row) {
             *value = value.wrapping_add(i16::from(weight));
         }
     }
 }
 
-/// A side's outputs: the two parts of its first layer added, and each of
-/// the first HALF / 2 sums times the one HALF / 2 on, both clipped to 0-255,
-/// over 512.
-fn products(piece_squares: &[i16; HALF], threats: &[i16; HALF], output: &mut [u8; HALF / 2]) {
+/// A side's outputs, into the first H / 2 of its places: the two parts of its
+/// first layer added, and each of the first H / 2 sums times the one H / 2
+/// on, both clipped to 0-255, over 512.
+fn products<const H: usize>(
+    piece_squares: &[i16; H],
+    threats: &[i16; H],
+    output: &mut [u8; INPUTS / 2],
+) {
+    const { assert!(H.is_multiple_of(64) && H <= INPUTS) };
     #[cfg(target_arch = "aarch64")]
     products_neon(piece_squares, threats, output);
     #[cfg(target_feature = "simd128")]
@@ -1213,13 +1670,17 @@ fn products(piece_squares: &[i16; HALF], threats: &[i16; HALF], output: &mut [u8
 /// saturating to an unsigned byte, and the two bytes' product, of 16 bits,
 /// shifted down.
 #[cfg(target_arch = "aarch64")]
-fn products_neon(piece_squares: &[i16; HALF], threats: &[i16; HALF], output: &mut [u8; HALF / 2]) {
+fn products_neon<const H: usize>(
+    piece_squares: &[i16; H],
+    threats: &[i16; H],
+    output: &mut [u8; INPUTS / 2],
+) {
     use std::arch::aarch64::{
         vaddq_s16, vld1q_s16, vmull_u8, vqmovun_s16, vshr_n_u8, vshrn_n_u16, vst1_u8,
     };
     // SAFETY: every aarch64 processor has NEON. The loads read eight values
-    // inside each part, at an output's index and 512 on, and the store
-    // writes eight bytes inside `output`.
+    // inside each part, at an output's index and H / 2 on, and the store
+    // writes eight bytes inside `output`, whose places are no fewer.
     unsafe {
         let (piece_squares, threats) = (piece_squares.as_ptr(), threats.as_ptr());
         let value = |at: usize| {
@@ -1228,9 +1689,9 @@ fn products_neon(piece_squares: &[i16; HALF], threats: &[i16; HALF], output: &mu
                 vld1q_s16(threats.add(at)),
             ))
         };
-        for at in (0..HALF / 2).step_by(8) {
+        for at in (0..H / 2).step_by(8) {
             // Over 512: over 256 into a byte, then halved.
-            let product = vmull_u8(value(at), value(at + HALF / 2));
+            let product = vmull_u8(value(at), value(at + H / 2));
             let halved = vshr_n_u8::<1>(vshrn_n_u16::<8>(product));
             vst1_u8(output.as_mut_ptr().add(at), halved);
         }
@@ -1241,23 +1702,24 @@ fn products_neon(piece_squares: &[i16; HALF], threats: &[i16; HALF], output: &mu
     any(target_arch = "aarch64", target_feature = "simd128"),
     allow(dead_code)
 )]
-fn products_portable(
-    piece_squares: &[i16; HALF],
-    threats: &[i16; HALF],
-    output: &mut [u8; HALF / 2],
+fn products_portable<const H: usize>(
+    piece_squares: &[i16; H],
+    threats: &[i16; H],
+    output: &mut [u8; INPUTS / 2],
 ) {
     let value = |index: usize| {
         piece_squares[index]
             .wrapping_add(threats[index])
             .clamp(0, 255) as u32
     };
-    for (index, output) in output.iter_mut().enumerate() {
-        *output = (value(index) * value(index + HALF / 2) / 512) as u8;
+    for (index, output) in output[..H / 2].iter_mut().enumerate() {
+        *output = (value(index) * value(index + H / 2) / 512) as u8;
     }
 }
 
 /// The first dense layer, over the first layer's nonzero chunks only: a
 /// chunk of zeros adds nothing to any output.
+#[inline]
 fn first_layer(weights: &[i8], transformed: &Transformed, sums: &mut [i32; FC0]) {
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("dotprod") {
@@ -1283,6 +1745,7 @@ fn first_layer(weights: &[i8], transformed: &Transformed, sums: &mut [i32; FC0])
 /// other. Inputs are at most 127, so they read as signed bytes.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
+#[inline]
 unsafe fn first_layer_dotprod(weights: &[i8], transformed: &Transformed, sums: &mut [i32; FC0]) {
     use std::arch::aarch64::{
         int32x4_t, vaddq_s32, vdotq_s32, vdupq_n_s32, vld1q_dup_u32, vld1q_s8, vld1q_s32,
@@ -1343,6 +1806,7 @@ fn first_layer_portable(weights: &[i8], transformed: &Transformed, sums: &mut [i
 /// activations, the second dense layer and both of its, and the output's
 /// sum over all four, with the first layer's last two sums added and taken
 /// away.
+#[inline]
 fn later_layers(stack: &Stack, sums: &[i32; FC0]) -> i32 {
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("dotprod") {
@@ -1445,7 +1909,7 @@ mod avx2 {
         _mm256_storeu_si256, _mm256_sub_epi16,
     };
 
-    use super::{CHUNKS, FC0, FC1, HALF, LAST, Stack, Transformed, WEIGHT_SCALE_BITS};
+    use super::{CHUNKS, FC0, FC1, INPUTS, LAST, Stack, Transformed, WEIGHT_SCALE_BITS};
 
     /// Sixteen weights as values.
     ///
@@ -1463,12 +1927,12 @@ mod avx2 {
     /// # Safety
     ///
     /// The processor must have AVX2, and every row lie inside `weights`, as
-    /// HALF weights from the row times HALF.
+    /// H weights from the row times H.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn change_rows(
+    pub unsafe fn change_rows<const H: usize>(
         weights: &[i8],
-        from: &[i16; HALF],
-        to: &mut [i16; HALF],
+        from: &[i16; H],
+        to: &mut [i16; H],
         removed: &[u32],
         added: &[u32],
     ) {
@@ -1476,6 +1940,7 @@ mod avx2 {
         // stores need no alignment.
         unsafe {
             change_rows_in_tiles!(
+                H,
                 16,
                 8,
                 _mm256_loadu_si256,
@@ -1499,16 +1964,16 @@ mod avx2 {
     ///
     /// The processor must have AVX2.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn products(
-        piece_squares: &[i16; HALF],
-        threats: &[i16; HALF],
-        output: &mut [u8; HALF / 2],
+    pub unsafe fn products<const H: usize>(
+        piece_squares: &[i16; H],
+        threats: &[i16; H],
+        output: &mut [u8; INPUTS / 2],
     ) {
         let (floor, ceiling) = (_mm256_setzero_si256(), _mm256_set1_epi16(255));
         let (piece_squares, threats) = (piece_squares.as_ptr(), threats.as_ptr());
         // SAFETY: the loads read 16 values inside each part, from an index
-        // below 512 or one 512 on, and the store writes 32 bytes inside
-        // `output`.
+        // below H / 2 or one H / 2 on, and the store writes 32 bytes inside
+        // `output`, whose places are no fewer.
         unsafe {
             let value = |at: usize| {
                 let sum = _mm256_add_epi16(
@@ -1518,9 +1983,9 @@ mod avx2 {
                 _mm256_min_epi16(_mm256_max_epi16(sum, floor), ceiling)
             };
             let product = |at: usize| {
-                _mm256_mulhi_epi16(_mm256_slli_epi16::<7>(value(at)), value(at + HALF / 2))
+                _mm256_mulhi_epi16(_mm256_slli_epi16::<7>(value(at)), value(at + H / 2))
             };
-            for at in (0..HALF / 2).step_by(32) {
+            for at in (0..H / 2).step_by(32) {
                 // Packing keeps to each 128-bit half, so the bytes come out
                 // as the first product's first eight, the second's first
                 // eight, then the second eights: the middle two swap back.
@@ -1713,20 +2178,20 @@ mod simd128 {
         v128_load32_splat, v128_store,
     };
 
-    use super::{CHUNKS, FC0, HALF, Transformed};
+    use super::{CHUNKS, FC0, INPUTS, Transformed};
 
     /// `products`, sixteen outputs at a time: the clipped values' products
     /// fit 16 bits without a sign.
-    pub fn products(
-        piece_squares: &[i16; HALF],
-        threats: &[i16; HALF],
-        output: &mut [u8; HALF / 2],
+    pub fn products<const H: usize>(
+        piece_squares: &[i16; H],
+        threats: &[i16; H],
+        output: &mut [u8; INPUTS / 2],
     ) {
         let (floor, ceiling) = (i16x8_splat(0), i16x8_splat(255));
         let (piece_squares, threats) = (piece_squares.as_ptr(), threats.as_ptr());
         // SAFETY: the loads read eight values inside each part, from an
-        // index below 512 or one 512 on, and the store writes sixteen bytes
-        // inside `output`.
+        // index below H / 2 or one H / 2 on, and the store writes sixteen
+        // bytes inside `output`, whose places are no fewer.
         unsafe {
             let value = |at: usize| {
                 let sum = i16x8_add(
@@ -1735,8 +2200,8 @@ mod simd128 {
                 );
                 i16x8_min(i16x8_max(sum, floor), ceiling)
             };
-            let product = |at: usize| u16x8_shr(i16x8_mul(value(at), value(at + HALF / 2)), 9);
-            for at in (0..HALF / 2).step_by(16) {
+            let product = |at: usize| u16x8_shr(i16x8_mul(value(at), value(at + H / 2)), 9);
+            for at in (0..H / 2).step_by(16) {
                 let bytes = u8x16_narrow_i16x8(product(at), product(at + 8));
                 v128_store(output.as_mut_ptr().add(at).cast(), bytes);
             }
@@ -1876,14 +2341,40 @@ pub(crate) mod tests {
     use std::sync::OnceLock;
 
     use super::*;
-    use crate::board::from_fen;
-    use crate::nnue::legacy::tests::Random;
+    use crate::board::{Position, from_fen};
+
+    type Chess = crate::chess::position::Position<Standard>;
+    use crate::nnue::layer::tests::Random;
 
     /// A network file of pseudo-random weights, of the sizes a trained one
     /// has: first-layer sums spread around 0-255, three chunks in four of
     /// the first 512 outputs zero, as most are, and the 64 stacks the table
     /// says, every third of the 192.
     pub(crate) fn file() -> Vec<u8> {
+        file_of::<Atom>()
+    }
+
+    /// The same weights as a game's file, every third of its layer stacks
+    /// stored: with its word, and in a game that has them its vectors, of
+    /// values within 64 of zero, and its own table of stacks.
+    pub(crate) fn file_of<K: Inputs>() -> Vec<u8> {
+        let own = K::VECTORS != 0;
+        let transformer = transformer_hash(FILE_HALF, if own { 0 } else { K::WORD });
+        let rows = THREATS + PAIRS + BLOCKS * BLOCK;
+        let vectors = own.then_some((vectors_hash::<K>(FILE_HALF), K::VECTORS));
+        file_with(transformer, K::STACKS, rows, vectors)
+    }
+
+    /// A file of varifish's of generated weights: a first layer of `rows`
+    /// rows under the hash `transformer`, after it a game's vectors under
+    /// theirs, and `stacks` layer stacks of which every third is stored.
+    pub(crate) fn file_with(
+        transformer: u32,
+        stacks: usize,
+        rows: usize,
+        vectors: Option<(u32, usize)>,
+    ) -> Vec<u8> {
+        let hash = transformer ^ vectors.map_or(0, |(hash, _)| hash);
         let mut random = Random(0x9e37_79b9_7f4a_7c15);
         let mut file = Vec::with_capacity(140_000_000);
         let u32s = |file: &mut Vec<u8>, values: &[u32]| {
@@ -1896,16 +2387,16 @@ pub(crate) mod tests {
             &mut file,
             &[
                 VERSION,
-                transformer_hash(FILE_HALF) ^ stack_hash(FILE_HALF) ^ TABLE_HASH,
+                hash ^ stack_hash(FILE_HALF) ^ TABLE_HASH,
                 description.len() as u32,
             ],
         );
         file.extend_from_slice(description);
-        u32s(&mut file, &[TABLE_HASH, STACKS as u32, STACKS as u32 / 3]);
-        for stack in 0..STACKS as u16 {
+        u32s(&mut file, &[TABLE_HASH, stacks as u32, stacks as u32 / 3]);
+        for stack in 0..stacks as u16 {
             file.extend_from_slice(&(stack - stack % 3).to_le_bytes());
         }
-        u32s(&mut file, &[transformer_hash(FILE_HALF)]);
+        u32s(&mut file, &[transformer]);
         for index in 0..FILE_HALF {
             let dead = dead(index);
             let bias = if dead {
@@ -1927,8 +2418,16 @@ pub(crate) mod tests {
             }
             file.truncate(file.len() - (count.div_ceil(8) * 8 - count));
         };
-        bytes(&mut file, (THREATS + PAIRS + BLOCKS * BLOCK) * FILE_HALF, 3);
-        for _ in 0..STACKS / 3 {
+        bytes(&mut file, rows * FILE_HALF, 3);
+        if let Some((hash, vectors)) = vectors {
+            u32s(&mut file, &[hash]);
+            bytes(&mut file, 2 * vectors * FILE_HALF, 0);
+            for value in file.rchunks_exact_mut(2).take(vectors * FILE_HALF) {
+                let bits = u16::from_le_bytes([value[0], value[1]]);
+                value.copy_from_slice(&((bits % 129) as i16 - 64).to_le_bytes());
+            }
+        }
+        for _ in 0..stacks / 3 {
             file.extend_from_slice(&stack_hash(FILE_HALF).to_le_bytes());
             // Each layer's biases, within 4096 of zero, then its weights.
             for (outputs, inputs, shift) in [(FC0, FILE_HALF, 2), (FC1, 2 * FC0, 3), (1, LAST, 0)] {
@@ -1969,8 +2468,18 @@ pub(crate) mod tests {
         prune(&file(), &kept(), (1, 1), "provari's test network").unwrap()
     }
 
-    /// The first layer in the places of the file's 1024 outputs.
-    fn unpruned(values: &[u8; INPUTS]) -> [u8; INPUTS] {
+    /// The test network whole, as varifish reads it, read once.
+    fn whole() -> &'static Network<Atom, FILE_HALF> {
+        static NETWORK: OnceLock<Network<Atom, FILE_HALF>> = OnceLock::new();
+        NETWORK.get_or_init(|| Network::from_bytes(&file()).unwrap())
+    }
+
+    /// The first layer in the places of the file's 1024 outputs: a whole
+    /// network's own, a pruned one's from the places of the outputs kept.
+    fn unpruned<const H: usize>(values: &[u8; INPUTS]) -> [u8; INPUTS] {
+        if H == FILE_HALF {
+            return *values;
+        }
         let mut layer = [0; INPUTS];
         for (place, output) in kept().into_iter().enumerate() {
             layer[output] = values[place];
@@ -1985,13 +2494,235 @@ pub(crate) mod tests {
         layer
     }
 
-    /// Writes the test network to the file `PROVARI_TEST_NETWORK` names,
-    /// for varifish to evaluate: `matches_the_engine`'s values are its own.
+    /// Writes, into the directory `PROVARI_TEST_FILES` names, the test
+    /// network as Atomic's file and as chess's, and the positions of each
+    /// game's test, a FEN a line, for varifish to evaluate:
+    /// `matches_the_engine`'s and `chess_matches_the_engine`'s values are
+    /// its own.
     #[test]
     #[ignore]
-    fn writes_the_test_network() {
-        let path = std::env::var("PROVARI_TEST_NETWORK").unwrap();
-        std::fs::write(path, file()).unwrap();
+    fn writes_the_test_files() {
+        let directory = std::path::PathBuf::from(std::env::var("PROVARI_TEST_FILES").unwrap());
+        std::fs::write(directory.join("atomic.nnue"), file()).unwrap();
+        std::fs::write(directory.join("chess.nnue"), file_of::<Standard>()).unwrap();
+        let mut fens = String::new();
+        games(0x1234_5678_9abc_def1, 30, |_, pos, _| {
+            fens += &(fen(pos) + "\n")
+        });
+        std::fs::write(directory.join("atomic.fens"), fens).unwrap();
+        let mut fens = String::new();
+        chess_games(0x1234_5678_9abc_def1, 30, |_, pos| {
+            fens += &(fen(pos) + "\n")
+        });
+        std::fs::write(directory.join("chess.fens"), fens).unwrap();
+        let write = |name: &str, file: Vec<u8>, fens: String| {
+            std::fs::write(directory.join(format!("{name}.nnue")), file).unwrap();
+            std::fs::write(directory.join(format!("{name}.fens")), fens).unwrap();
+        };
+        let mut fens = String::new();
+        walks(
+            THREE_CHECK_STARTS,
+            |_, pos: &shakmaty::variant::ThreeCheck| fens += &(crate::chess::fen(pos) + "\n"),
+        );
+        write("3check", file_of::<ThreeChecks>(), fens);
+        let mut fens = String::new();
+        walks(
+            CRAZYHOUSE_STARTS,
+            |_, pos: &shakmaty::variant::Crazyhouse| fens += &(crate::chess::fen(pos) + "\n"),
+        );
+        write("crazyhouse", file_of::<Crazy>(), fens);
+    }
+
+    /// Starts of Three-check's random games: with every count of checks
+    /// left, and pieces that give many.
+    const THREE_CHECK_STARTS: &[&str] = &[
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 3+3 0 1",
+        "r3k2r/1P4pp/8/2pP4/8/8/p5PP/R3K2R w KQkq c6 1+2 0 1",
+        "4k3/8/nbrqrbnn/NBRQRBNN/8/8/8/4K3 w - - 2+1 0 1",
+        "1k6/2qqq3/2rbr3/8/8/3RBR2/3QQQ2/6K1 w - - 3+3 0 1",
+        "8/8/8/8/8/5k2/N1N5/1K6 w - - 1+1 0 1",
+        "4k3/pppppppp/8/8/8/8/PPPPPPPP/4K3 b - - 3+2 0 1",
+    ];
+
+    /// Starts of Crazyhouse's random games: empty hands and full ones, more
+    /// pieces of a role held than have a vector, and promotions.
+    const CRAZYHOUSE_STARTS: &[&str] = &[
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR[] w KQkq - 0 1",
+        "r3k2r/1P4pp/8/2pP4/8/8/p5PP/R3K2R[QRBNPqrbnp] w KQkq c6 0 1",
+        "4k3/8/nbrqrbnn/NBRQRBNN/8/8/8/4K3[] w - - 0 1",
+        "4k3/8/8/8/8/8/8/4K3[QQQNNNNNPPPPPPPPqqqrrrrrbbbbb] w - - 0 1",
+        "1k6/2qqq3/2rbr3/8/8/3RBR2/3QQQ2/6K1[Pp] b - - 0 1",
+        "4k3/pppppppp/8/8/8/8/PPPPPPPP/4K3[NNnn] w - - 0 1",
+    ];
+
+    /// Random games of one of shakmaty's games, 30 from each start: `seen`
+    /// gets each position after a move that does not end the game, with its
+    /// parent.
+    pub(crate) fn walks<P>(starts: &[&str], mut seen: impl FnMut(&P, &P))
+    where
+        P: shakmaty::Position + shakmaty::FromSetup + Clone,
+    {
+        let mut random = Random(0x1234_5678_9abc_def1);
+        for start in starts {
+            for _ in 0..30 {
+                let mut pos: P = crate::chess::parse_fen(start).unwrap();
+                for _ in 0..120 {
+                    let moves = pos.legal_moves();
+                    if moves.is_empty() {
+                        break;
+                    }
+                    let mut next = pos.clone();
+                    next.play_unchecked(moves[(random.next() % moves.len() as u64) as usize]);
+                    if next.is_game_over() {
+                        break;
+                    }
+                    seen(&pos, &next);
+                    pos = next;
+                }
+            }
+        }
+    }
+
+    /// varifish's own evaluations of the test network as the file of a game
+    /// with vectors and layer stacks of its own, read whole: of a few
+    /// positions, and `all`, the count and the hash, of every position of
+    /// the game's random games, as `matches_the_engine`'s. Each position's
+    /// first layer from its parent's gives them too, and the file is no
+    /// other game's.
+    fn own_matches_the_engine<K: Inputs>(
+        starts: &[&str],
+        expected: &[(&str, i32)],
+        all: (usize, u64),
+    ) where
+        K::Shakmaty: shakmaty::FromSetup + Clone,
+    {
+        let file = file_of::<K>();
+        let network = Network::<K, FILE_HALF>::from_bytes(&file).unwrap();
+        for &(fen, value) in expected {
+            let pos = crate::chess::position::Position::<K>::of(
+                &crate::chess::parse_fen::<K::Shakmaty>(fen).unwrap(),
+            );
+            assert_eq!(network.evaluate(&pos), value, "{fen}");
+        }
+        let (mut hash, mut positions) = (0xcbf2_9ce4_8422_2325u64, 0);
+        let mut cache = RefreshCache::new(&network);
+        let (mut parent, mut updated) = (Accumulator::default(), Accumulator::default());
+        walks(starts, |before: &K::Shakmaty, pos: &K::Shakmaty| {
+            let before = crate::chess::position::Position::<K>::of(before);
+            let pos = crate::chess::position::Position::<K>::of(pos);
+            let (value, layer) = (network.evaluate(&pos), network.evaluate_layer(&pos));
+            network.refresh(&before, &mut parent);
+            network.update(&parent, &pos, &mut updated, &mut cache);
+            let mut transformed = Transformed::default();
+            network.transform_at(&updated, &pos, &mut transformed);
+            assert_eq!(network.output_at(&transformed, &updated, &pos), value);
+            assert!(transformed.values == layer);
+            let layer: String = layer.iter().map(|value| format!("{value:02x}")).collect();
+            for byte in format!("{value} {layer}\n").bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            positions += 1;
+        });
+        assert_eq!((positions, hash), all);
+        assert!(Network::<Standard, FILE_HALF>::from_bytes(&file).is_err());
+        assert!(Network::<Atom, FILE_HALF>::from_bytes(&file).is_err());
+        assert!(Network::<K, FILE_HALF>::from_bytes(&file_of::<Standard>()).is_err());
+    }
+
+    #[test]
+    fn three_check_matches_the_engine() {
+        let expected = [
+            (
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 3+3 0 1",
+                -1684,
+            ),
+            (
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 1+3 0 1",
+                2213,
+            ),
+            (
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 3+1 0 1",
+                -760,
+            ),
+            ("r3k2r/1P4pp/8/2pP4/8/8/p5PP/R3K2R w KQkq c6 1+2 0 1", -5301),
+            ("4k3/8/nbrqrbnn/NBRQRBNN/8/8/8/4K3 w - - 2+1 0 1", 3302),
+            ("8/8/8/8/8/5k2/N1N5/1K6 w - - 1+1 0 1", 2184),
+            ("4k3/pppppppp/8/8/8/8/PPPPPPPP/4K3 b - - 3+2 0 1", -1610),
+        ];
+        let all = (7_858, 0x27f5_e1b0_8e5a_6b1c);
+        own_matches_the_engine::<ThreeChecks>(THREE_CHECK_STARTS, &expected, all);
+        assert!(Network::<ThreeChecks, FILE_HALF>::from_bytes(&file_of::<Crazy>()).is_err());
+    }
+
+    #[test]
+    fn crazyhouse_matches_the_engine() {
+        let expected = [
+            (
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR[] w KQkq - 0 1",
+                -2420,
+            ),
+            (
+                "r3k2r/1P4pp/8/2pP4/8/8/p5PP/R3K2R[QRBNPqrbnp] w KQkq c6 0 1",
+                3929,
+            ),
+            ("4k3/8/nbrqrbnn/NBRQRBNN/8/8/8/4K3[] w - - 0 1", -774),
+            (
+                "4k3/8/8/8/8/8/8/4K3[QQQNNNNNPPPPPPPPqqqrrrrrbbbbb] w - - 0 1",
+                -448,
+            ),
+            ("1k6/2qqq3/2rbr3/8/8/3RBR2/3QQQ2/6K1[Pp] b - - 0 1", 285),
+            ("4k3/pppppppp/8/8/8/8/PPPPPPPP/4K3[NNnn] w - - 0 1", -4493),
+            ("4k3/8/8/8/8/8/8/4K3[Q] b - - 0 1", -747),
+        ];
+        let all = (19_138, 0xda71_c7ec_444f_3a22);
+        own_matches_the_engine::<Crazy>(CRAZYHOUSE_STARTS, &expected, all);
+        assert!(Network::<Crazy, FILE_HALF>::from_bytes(&file_of::<ThreeChecks>()).is_err());
+    }
+
+    /// A position as far as a network reads it, in FEN: its pieces and the
+    /// side to move.
+    fn fen<K: Kind>(pos: &crate::chess::position::Position<K>) -> String {
+        let setup = shakmaty::Setup {
+            board: pos.board(),
+            turn: pos.turn(),
+            ..shakmaty::Setup::empty()
+        };
+        let Ok(fen) = shakmaty::fen::Fen::try_from_setup(setup) else {
+            panic!("a board and a side make a FEN")
+        };
+        fen.to_string()
+    }
+
+    /// Random games of chess, from starts that reach castling, en passant,
+    /// promotions, kings that walk and endings. `seen` gets each position
+    /// after a move, with its parent.
+    fn chess_games(seed: u64, rounds: usize, mut seen: impl FnMut(&Chess, &Chess)) {
+        let starts = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "rn2k2r/pp3ppp/2p5/3pP3/8/2N5/PPP2PPP/R3K2R w KQkq d6 0 1",
+            "r3k2r/1P4pp/8/2pP4/8/8/p5PP/R3K2R w KQkq c6 0 1",
+            "4k3/8/nbrqrbnn/NBRQRBNN/8/8/8/4K3 w - - 0 1",
+            "1k6/2qqq3/2rbr3/8/8/3RBR2/3QQQ2/6K1 w - - 0 1",
+            "8/8/8/8/8/5k2/N1N5/1K6 w - - 0 1",
+            "4K1R1/RR6/8/8/8/8/qqq3p1/7k b - - 0 1",
+            "4k3/pppppppp/8/8/8/8/PPPPPPPP/4K3 w - - 0 1",
+        ];
+        let mut random = Random(seed);
+        for start in starts {
+            for _ in 0..rounds {
+                let mut pos = Chess::of(&crate::chess::parse_fen(start).unwrap());
+                for _ in 0..120 {
+                    let moves = pos.moves();
+                    let moves = moves.as_slice();
+                    if moves.is_empty() {
+                        break;
+                    }
+                    let next = pos.play(moves[(random.next() % moves.len() as u64) as usize]);
+                    seen(&pos, &next);
+                    pos = next;
+                }
+            }
+        }
     }
 
     /// Random games from starts that reach what updates must handle:
@@ -2047,14 +2778,14 @@ pub(crate) mod tests {
 
     /// The network's value and first layer for the side to move, from
     /// scratch.
-    fn evaluate(network: &Network, pos: &Position) -> (i32, [u8; INPUTS]) {
+    fn evaluate<const H: usize>(network: &Network<Atom, H>, pos: &Position) -> (i32, [u8; INPUTS]) {
         let mut accumulator = Accumulator::default();
         network.refresh(pos, &mut accumulator);
         let mut transformed = Transformed::default();
         network.transform_for(&accumulator, pos.turn(), &mut transformed);
         (
             network.output_for(&transformed, &accumulator, pos.turn()),
-            unpruned(&transformed.values),
+            unpruned::<H>(&transformed.values),
         )
     }
 
@@ -2062,10 +2793,16 @@ pub(crate) mod tests {
     /// and of every position of random games, the values and first layers
     /// as one FNV-1a hash of their lines, `VALUE LAYER` with the layer in
     /// hexadecimal. They come from varifish's library reading the file
-    /// `writes_the_test_network` writes.
+    /// `writes_the_test_files` writes (`Network::read` and `evaluate`, and
+    /// its feature transformer's `transform` for the layer). The whole
+    /// network gives them as the pruned one does.
     #[test]
     fn matches_the_engine() {
-        let network = network();
+        matches(network());
+        matches(whole());
+    }
+
+    fn matches<const H: usize>(network: &Network<Atom, H>) {
         let expected = [
             (
                 "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -2095,15 +2832,71 @@ pub(crate) mod tests {
         assert_eq!((positions, hash), (23_299, 0xfcef_0425_287d_0f40));
     }
 
+    /// varifish's own evaluations of the test network as chess's, read
+    /// whole: of a few positions and of every position of random games of
+    /// chess, as `matches_the_engine`'s. Each position's first layer from
+    /// its parent's gives them too. A network of one game is not read as
+    /// another's.
+    #[test]
+    fn chess_matches_the_engine() {
+        let file = file_of::<Standard>();
+        let network = Network::<Standard, FILE_HALF>::from_bytes(&file).unwrap();
+        let evaluate = |pos: &Chess| (network.evaluate(pos), network.evaluate_layer(pos));
+        let expected = [
+            (
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                1928,
+            ),
+            ("r3k2r/1P4pp/8/2pP4/8/8/p5PP/R3K2R w KQkq c6 0 1", 3036),
+            ("4k3/8/nbrqrbnn/NBRQRBNN/8/8/8/4K3 w - - 0 1", 413),
+            ("8/8/8/8/8/5k2/N1N5/1K6 w - - 0 1", 657),
+            ("4K1R1/RR6/8/8/8/8/qqq3p1/7k b - - 0 1", 544),
+            ("4k3/pppppppp/8/8/8/8/PPPPPPPP/4K3 b - - 0 1", 1500),
+        ];
+        for (fen, value) in expected {
+            let pos = Chess::of(&crate::chess::parse_fen(fen).unwrap());
+            assert_eq!(evaluate(&pos).0, value, "{fen}");
+        }
+        let (mut hash, mut positions) = (0xcbf2_9ce4_8422_2325u64, 0);
+        let mut cache = RefreshCache::new(&network);
+        let (mut parent, mut updated) = (Accumulator::default(), Accumulator::default());
+        chess_games(0x1234_5678_9abc_def1, 30, |before, pos| {
+            let (value, layer) = evaluate(pos);
+            network.refresh(before, &mut parent);
+            network.update(&parent, pos, &mut updated, &mut cache);
+            let mut transformed = Transformed::default();
+            network.transform_for(&updated, pos.turn(), &mut transformed);
+            assert_eq!(
+                network.output_for(&transformed, &updated, pos.turn()),
+                value
+            );
+            assert!(transformed.values == layer);
+            let layer: String = layer.iter().map(|value| format!("{value:02x}")).collect();
+            for byte in format!("{value} {layer}\n").bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            positions += 1;
+        });
+        assert_eq!((positions, hash), (27_333, 0x2921_aa5a_08b9_823b));
+        assert!(
+            Network::<Atom, FILE_HALF>::from_bytes(&file)
+                .is_err_and(|error| error.contains("Atomic"))
+        );
+        assert!(
+            Network::<Standard, FILE_HALF>::from_bytes(&self::file())
+                .is_err_and(|error| error.contains("chess"))
+        );
+    }
+
     /// A position's first layer by its definition: for each side the biases
     /// and the rows of its inputs, added one at a time and wrapping. The
     /// threats are every attack of a piece on another that has an input.
-    fn defined(network: &Network, pos: &Position) -> [[i16; HALF]; 2] {
+    fn defined<const H: usize>(network: &Network<Atom, H>, pos: &Position) -> [[i16; H]; 2] {
         let board = Board::of(pos);
         let mut values = [*network.biases; 2];
         for (side, values) in values.iter_mut().enumerate() {
             let mut add = |weights: &[i8], row: usize| {
-                for (value, &weight) in values.iter_mut().zip(&weights[row * HALF..]) {
+                for (value, &weight) in values.iter_mut().zip(&weights[row * H..]) {
                     *value = value.wrapping_add(i16::from(weight));
                 }
             };
@@ -2149,7 +2942,7 @@ pub(crate) mod tests {
     }
 
     /// A first layer's two parts, added.
-    fn sums(accumulator: &Accumulator) -> [[i16; HALF]; 2] {
+    fn sums<const H: usize>(accumulator: &Accumulator<H>) -> [[i16; H]; 2] {
         [0, 1].map(|side| {
             std::array::from_fn(|index| {
                 accumulator.piece_squares[side][index]
@@ -2161,10 +2954,15 @@ pub(crate) mod tests {
     /// The first layers a line updates, and those computed from scratch,
     /// match the definition over random games: after plain moves, captures
     /// that blow up many pieces, moves of a king within its half of the
-    /// board and across it, and changes of a side's block.
+    /// board and across it, and changes of a side's block; with a first
+    /// layer of either width.
     #[test]
     fn updates_match_refreshes() {
-        let network = network();
+        updates(network());
+        updates(whole());
+    }
+
+    fn updates<const H: usize>(network: &Network<Atom, H>) {
         let mut cache = RefreshCache::new(network);
         let mut parent = Accumulator::default();
         // Positions, and those among them after a capture that changed eight
@@ -2219,14 +3017,14 @@ pub(crate) mod tests {
                     assert_eq!(
                         (
                             network.output_for(&transformed, &quiet, them),
-                            unpruned(&transformed.values)
+                            unpruned::<H>(&transformed.values)
                         ),
                         evaluate(network, &pos.play(other))
                     );
                     seen[5] += 1;
                 }
             }
-            last = Some(next.clone());
+            last = Some(*next);
             parent = updated;
         };
         games(0x9e37_79b9_7f4a_7c15, 12, &mut check);
@@ -2339,7 +3137,7 @@ pub(crate) mod tests {
                         continue;
                     }
                     let mut rows = List::new();
-                    pairs(WHITE, 0, white | black, white, black, &mut rows);
+                    pairs(WHITE, 0, white | black, white, black, THREATS, &mut rows);
                     let &[row] = rows.as_slice() else {
                         panic!("{first} {second}: {:?}", rows.as_slice());
                     };
@@ -2356,6 +3154,7 @@ pub(crate) mod tests {
                         flip(white | black),
                         flip(black),
                         flip(white),
+                        THREATS,
                         &mut rows,
                     );
                     assert_eq!(rows.as_slice(), [(row + THREATS) as u32]);
@@ -2369,27 +3168,31 @@ pub(crate) mod tests {
     /// does not store.
     #[test]
     fn files_are_read_whole_or_refused() {
-        // varifish's own file is refused, with the way to prune it.
-        assert!(Network::from_bytes(&file()).is_err_and(|error| error.contains("prune")));
+        // varifish's own file is refused as a pruned one, with the way to
+        // prune it, and a pruned one as varifish's own.
+        type Pruned = Network;
+        assert!(Pruned::from_bytes(&file()).is_err_and(|error| error.contains("prune")));
         let file = pruned();
-        let refused = |bytes: &[u8]| Network::from_bytes(bytes).is_err();
+        assert!(
+            Network::<Atom, FILE_HALF>::from_bytes(&file)
+                .is_err_and(|error| error.ends_with("of varifish's"))
+        );
+        let refused = |bytes: &[u8]| Pruned::from_bytes(bytes).is_err();
         assert!(refused(&file[..file.len() - 1]));
         assert!(refused(&[&file[..], &[0]].concat()));
         assert!(refused(&file[..2_000_000]));
         let mut other = file[..2_000_000].to_vec();
         other[4] ^= 1;
-        assert!(
-            Network::from_bytes(&other).is_err_and(|error| error.starts_with("not an SFNNv20"))
-        );
+        assert!(Pruned::from_bytes(&other).is_err_and(|error| error.starts_with("not an SFNNv20")));
         // The table follows the description and the factor: its hash, the
         // 192, the stored count, then each stack's.
         let table = 12 + 22 + 8;
         let mut other = file.clone();
         other[table + 12 + 2 * 50] = 49;
-        assert!(Network::from_bytes(&other).is_err_and(|error| error.contains("table")));
+        assert!(Pruned::from_bytes(&other).is_err_and(|error| error.contains("table")));
         let mut other = file.clone();
         other[table + 8] += 1;
-        assert!(Network::from_bytes(&other).is_err_and(|error| error.contains("table")));
+        assert!(Pruned::from_bytes(&other).is_err_and(|error| error.contains("table")));
         // The stacks a position chooses among: every third is stored.
         let network = network();
         assert_eq!(network.stacks.len(), STACKS / 3);
@@ -2403,10 +3206,16 @@ pub(crate) mod tests {
     #[test]
     fn kernels_as_portable() {
         let mut random = Random(0x2545_f491_4f6c_dd1d);
+        first_layer_kernels::<HALF>(&mut random);
+        first_layer_kernels::<FILE_HALF>(&mut random);
+        dense_kernels(&mut random);
+    }
+
+    fn first_layer_kernels<const H: usize>(random: &mut Random) {
         let rows = 96;
-        let weights: Vec<i8> = (0..rows * HALF).map(|_| random.next() as i8).collect();
+        let weights: Vec<i8> = (0..rows * H).map(|_| random.next() as i8).collect();
         for trial in 0..300 {
-            let from: [i16; HALF] = std::array::from_fn(|_| random.next() as i16);
+            let from: [i16; H] = std::array::from_fn(|_| random.next() as i16);
             let mut list = |most: u64| -> Vec<u32> {
                 let count = random.next() % (most + 1);
                 (0..count)
@@ -2414,7 +3223,7 @@ pub(crate) mod tests {
                     .collect()
             };
             let (removed, added) = (list(trial % 50), list(trial % 70));
-            let (mut vector, mut plain) = ([0; HALF], [0; HALF]);
+            let (mut vector, mut plain) = ([0; H], [0; H]);
             change_rows(&weights, &from, &mut vector, &removed, &added);
             change_rows_portable(&weights, &from, &mut plain, &removed, &added);
             assert_eq!(vector, plain, "trial {trial}");
@@ -2422,17 +3231,22 @@ pub(crate) mod tests {
         for trial in 0..2000 {
             // Sums around the clipped range, far from it, and wrapping.
             let spread = [600, 3000, 70_000][trial % 3];
-            let mut part = || -> [i16; HALF] {
+            let mut part = || -> [i16; H] {
                 std::array::from_fn(|_| {
                     ((random.next() % spread) as i64 - spread as i64 / 2) as i16
                 })
             };
             let (piece_squares, threats) = (part(), part());
-            let (mut vector, mut plain) = ([0; HALF / 2], [0; HALF / 2]);
+            // The places past the outputs are left as they were.
+            let (mut vector, mut plain) = ([7; INPUTS / 2], [7; INPUTS / 2]);
             products(&piece_squares, &threats, &mut vector);
             products_portable(&piece_squares, &threats, &mut plain);
             assert_eq!(vector, plain, "trial {trial}");
+            assert!(plain[H / 2..].iter().all(|&place| place == 7));
         }
+    }
+
+    fn dense_kernels(random: &mut Random) {
         let stack = Stack {
             b0: [0; FC0],
             w0: (0..FC0 * INPUTS).map(|_| random.next() as i8).collect(),

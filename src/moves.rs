@@ -46,6 +46,13 @@ pub struct Mover<'a> {
     uncovering_targets: Bitboard,
 }
 
+impl<'a> crate::chess::position::Movers<'a, crate::board::Atom> for Mover<'a> {
+    #[inline(always)]
+    fn of(pos: &'a Position) -> Mover<'a> {
+        Mover::new(pos)
+    }
+}
+
 impl<'a> Mover<'a> {
     pub fn new(pos: &'a Position) -> Mover<'a> {
         let us = pos.turn();
@@ -300,7 +307,11 @@ impl<'a> Mover<'a> {
     /// Whether a pseudo-legal move is plain: quiet, by a piece other than the
     /// king, neither promoting nor uncovering anything, and neither checking
     /// nor threatening to explode their king. Exact, and much cheaper than
-    /// scoring the move.
+    /// scoring the move. Compiled into the loops that ask it of every move:
+    /// as a function of its own it saved and restored two registers at each
+    /// call, and a loop that kept the move in one of them searched 6% slower
+    /// on an M2.
+    #[inline(always)]
     pub fn plain(&self, m: Move) -> bool {
         let Some((from, to)) = self.quiet(m) else {
             return false;
@@ -668,7 +679,7 @@ mod tests {
                                 .iter()
                                 .filter(|&reply| {
                                     let after = theirs.clone().play(*reply).unwrap();
-                                    let after = Position::from_atomic(&after);
+                                    let after = Position::of(&after);
                                     after.king(us).is_none()
                                         || exploding_capture(&after, us).is_none()
                                 })

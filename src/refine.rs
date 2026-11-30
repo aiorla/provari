@@ -3,22 +3,21 @@
 //! searched with a budget in proportion to its subproof, and a move whose
 //! proof comes out smaller replaces it, if the whole proof then still holds
 //! and shrinks. It tries harder rather than claiming the smallest proof.
-//! Proofs are maps from attacker boards to their winning moves, measured by
-//! the proof's walk (`walk`). Shorter wins are `--shorten`'s, which does
-//! that better within the search.
+//! Proofs are maps from attacker positions to their winning moves, measured
+//! by the proof's walk (`walk`), in every game: the game's search comes from
+//! the caller, which knows its guide and tables. Shorter wins are
+//! `--shorten`'s, which does that better within the search.
 
 use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use shakmaty::{Color, Move, Position as _, variant::Atomic};
+use shakmaty::{Color, Move};
 
-use crate::dfpn::{Dfpn, Guide};
-use crate::format;
-use crate::search::{self, Status, hash, key, status};
-use crate::tablebase::{Tablebase, Verdict};
-use crate::walk::{Measure, Moves, Walk, measure, measure_after, winning_capture};
+use crate::chess::{Game, key};
+use crate::lines::Verdicts;
+use crate::walk::{Measure, Moves, Status, Walk, measure, measure_after, status, winning};
 
 /// What a refinement makes smaller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,15 +31,17 @@ pub enum Objective {
 
 /// A refinement's settings.
 #[derive(Clone, Copy)]
-pub struct Settings<'a> {
+pub struct Settings {
     pub objective: Objective,
     /// The budget of all its searches together, whichever comes first: one
     /// at least. Nodes alone repeat a run exactly.
     pub nodes: Option<u64>,
     pub seconds: Option<f64>,
-    pub seed: u64,
-    pub guide: Guide<'a>,
 }
+
+/// A search for the attacker's win from a position, within a node budget
+/// and a deadline: the nodes it took, and the proof it found as moves.
+pub type Search<'a, P> = dyn FnMut(&P, u64, Instant) -> Result<(u64, Option<Moves>), String> + 'a;
 
 /// Passes of tries, each from the largest subproof down: the 16 largest
 /// with four times their subtree's nodes, where a smaller proof saves most,
@@ -58,12 +59,13 @@ const PASSES: [(u64, usize, u64); 4] = [
 /// Makes the proof of `attacker`'s win from `root`, either side to move
 /// there, smaller within the budget: the refined proof's moves, and what
 /// changed as JSON. The refined proof is for the checker like any other.
-pub fn refine(
-    root: &Atomic,
+pub fn refine<P: Game>(
+    root: &P,
     attacker: Color,
     mut moves: Moves,
-    tablebase: Option<&Tablebase>,
+    tables: &impl Verdicts<P>,
     settings: &Settings,
+    search: &mut Search<'_, P>,
 ) -> Result<(Moves, Value), String> {
     if settings.nodes.is_none() && settings.seconds.is_none() {
         return Err("refine needs --nodes or --seconds, the budget of all its tries".into());
@@ -71,18 +73,18 @@ pub fn refine(
     let started = Instant::now();
     // From a defender's root, as a sampled position's proof starts, the
     // measures of its replies' subproofs.
-    let walk_from_root = |moves: &Moves| -> Result<(Walk, Measure), String> {
+    let walk_from_root = |moves: &Moves| -> Result<(Walk<P>, Measure), String> {
         let mut walk = Walk::default();
         let measure = if root.turn() == attacker {
-            measure(root, attacker, moves, tablebase, &mut walk)?
+            measure(root, attacker, moves, tables, &mut walk)?
         } else {
-            measure_after(root, attacker, moves, tablebase, &mut walk)?
+            measure_after(root, attacker, moves, tables, &mut walk)?
         };
         Ok((walk, measure))
     };
     let (mut walk, before) = walk_from_root(&moves)?;
     let mut now = before;
-    let listed_before = size(root, attacker, &moves, tablebase);
+    let listed_before = size(root, attacker, &moves, tables);
     let mut listed_now = listed_before;
     let distinct = settings.objective == Objective::Positions;
     if let Some(seconds) = settings.seconds
@@ -103,7 +105,6 @@ pub fn refine(
     };
     let left = |nodes: u64| total.is_none_or(|total| nodes < total);
     let mut tried = HashSet::new();
-    let mut cached: Option<(usize, Dfpn<'_>)> = None;
     let (mut pass, mut in_pass) = (0, 0);
     let (mut tries, mut replaced, mut nodes) = (0u64, 0u64, 0u64);
     'positions: while Instant::now() < deadline && left(nodes) {
@@ -137,7 +138,7 @@ pub fn refine(
         };
         let mut best: Option<(Move, Moves, u64)> = None;
         let current_size = if distinct {
-            size(&pos, attacker, &moves, tablebase) as u64
+            size(&pos, attacker, &moves, tables) as u64
         } else {
             current.tree
         };
@@ -148,7 +149,7 @@ pub fn refine(
             }
             let mut next = pos.clone();
             next.play_unchecked(m);
-            if !matches!(status(&next, attacker), Status::Open) {
+            if status(&next, attacker) != Status::Open {
                 continue;
             }
             if Instant::now() >= deadline || !left(nodes) {
@@ -163,47 +164,19 @@ pub fn refine(
                 .saturating_mul(factor)
                 .max(4096)
                 .min(cap - nodes);
-            let filled = budget.div_ceil(50_000) as usize;
-            let table = filled.next_power_of_two().clamp(16, 4096);
-            let search = match &mut cached {
-                Some((size, search)) if *size == table => {
-                    search.clear();
-                    search.nodes = 0;
-                    search.set_deadline(end);
-                    search
-                }
-                _ => {
-                    // Drop the old allocation before taking a different size.
-                    cached = None;
-                    let search =
-                        Dfpn::new(&next, tablebase, settings.guide, end, (table, table / 2));
-                    &mut cached.insert((table, search)).1
-                }
-            };
-            search.set_limit(budget);
-            search.set_attacker(attacker);
-            search.set_seed(settings.seed);
-            let found = search.solve(&next).is_some();
+            let (spent_nodes, found) = search(&next, budget, end)?;
             tries += 1;
-            nodes += search.nodes;
-            if !found {
+            nodes += spent_nodes;
+            let Some(found_moves) = found else {
                 continue;
-            }
-            let mut found_moves = Moves::new();
-            collect(
-                &next,
-                attacker,
-                tablebase,
-                |p, k| search.winning_move(p, k, false),
-                &mut found_moves,
-            )?;
+            };
             let size = if distinct {
                 let mut local = found_moves.clone();
                 local.insert(here, Some(m));
-                size(&pos, attacker, &local, tablebase) as u64
+                size(&pos, attacker, &local, tables) as u64
             } else {
-                let mut alone = Walk::default();
-                measure_after(&next, attacker, &found_moves, tablebase, &mut alone)?.tree + 1
+                let mut alone = Walk::<P>::default();
+                measure_after(&next, attacker, &found_moves, tables, &mut alone)?.tree + 1
             };
             if size < current_size && best.as_ref().is_none_or(|best| size < best.2) {
                 best = Some((m, found_moves, size));
@@ -221,7 +194,7 @@ pub fn refine(
             // Kept only if the whole proof still holds and shrinks: positions
             // it shares keep their old moves, and a repetition voids it.
             let trial_listed = if distinct {
-                size(root, attacker, &trial, tablebase)
+                size(root, attacker, &trial, tables)
             } else {
                 0
             };
@@ -244,7 +217,7 @@ pub fn refine(
     }
     // The positions the proof lists, as JSON lines would: the same measure
     // as before refining, whatever the format written.
-    let listed = size(root, attacker, &moves, tablebase);
+    let listed = size(root, attacker, &moves, tables);
     let mut result = json!({
         "objective": match settings.objective {
             Objective::Size => "size",
@@ -270,119 +243,68 @@ pub fn refine(
     Ok((moves, result))
 }
 
-/// Writes a proof of `attacker`'s win from its moves in the compact format
-/// (`format`).
-pub fn write(
-    root: &Atomic,
+/// Writes a proof of `attacker`'s win in `variant` from its moves, in the
+/// proof format (`chess::format`).
+pub fn write<P: Game>(
+    variant: &'static str,
+    root: &P,
     attacker: Color,
-    tablebase: Option<&Tablebase>,
+    tables: &impl Verdicts<P>,
     path: &Path,
     moves: &Moves,
 ) -> Result<(), String> {
-    let (header, indices) = format::walk(root, attacker, tablebase, |pos| {
-        moves
-            .get(&pos.hash())
-            .copied()
-            .flatten()
-            .and_then(|m| format::board_move(pos, &m))
-    })?;
-    format::save(path, &format::file(&header, &indices)?)
+    let decides = |pos: &P| tables.verdict(pos);
+    let proof = crate::chess::format::write(
+        variant,
+        root,
+        attacker,
+        crate::format::MOST,
+        Some(&decides),
+        |_, key, _, _| moves.get(&key).copied().flatten(),
+    )?;
+    crate::chess::format::save(path, &proof.bytes)
 }
 
-/// Adds to `moves` the winning moves of a proof found from `start`, an
-/// attacker or a defender position, as `winning_move` gives them, for the
-/// positions `moves` does not hold yet.
-pub fn collect(
-    start: &Atomic,
-    attacker: Color,
-    tablebase: Option<&Tablebase>,
-    winning_move: impl Fn(&Atomic, &search::Key) -> Option<Move>,
-    moves: &mut Moves,
-) -> Result<(), String> {
-    let probe = |pos: &Atomic| tablebase.and_then(|tables| tables.probe(pos));
-    let mut seen = HashSet::new();
-    let mut pending = Vec::new();
-    if start.turn() == attacker {
-        pending.push(start.clone());
-    } else {
-        replies(start, attacker, tablebase, &mut pending);
-    }
-    while let Some(pos) = pending.pop() {
-        let here = hash(&pos);
-        if !seen.insert(key(&pos)) {
-            continue;
-        }
-        if probe(&pos) == Some(Verdict::Win) {
-            moves.entry(here).or_insert(None);
-            continue;
-        }
-        if winning_capture(&pos, attacker).is_some() {
-            continue;
-        }
-        let m = match moves.get(&here) {
-            Some(known) => *known,
-            None => {
-                let m = winning_move(&pos, &key(&pos)).ok_or("no winning move recorded")?;
-                moves.insert(here, Some(m));
-                Some(m)
-            }
-        };
-        let Some(m) = m else { continue };
-        let mut after = pos.clone();
-        after.play_unchecked(m);
-        replies(&after, attacker, tablebase, &mut pending);
-    }
-    Ok(())
-}
-
-/// The distinct attacker positions a proof lists from its root, as its file
-/// would: tablebase wins included, wins by a capture at once left out. From
-/// a defender's root, those its replies' subproofs list.
-pub fn size(root: &Atomic, attacker: Color, moves: &Moves, tablebase: Option<&Tablebase>) -> usize {
-    let probe = |pos: &Atomic| tablebase.and_then(|tables| tables.probe(pos));
+/// The distinct attacker positions a proof lists from its root: tablebase
+/// wins included, wins at once left out. From a defender's root, those its
+/// replies' subproofs list.
+pub fn size<P: Game>(root: &P, attacker: Color, moves: &Moves, tables: &impl Verdicts<P>) -> usize {
     let mut seen = HashSet::new();
     let mut listed = 0;
     let mut pending = Vec::new();
     if root.turn() == attacker {
         pending.push(root.clone());
     } else {
-        replies(root, attacker, tablebase, &mut pending);
+        replies(root, attacker, tables, &mut pending);
     }
     while let Some(pos) = pending.pop() {
-        if !seen.insert(key(&pos)) || winning_capture(&pos, attacker).is_some() {
+        if !seen.insert(key(&pos)) || winning(&pos, attacker).is_some() {
             continue;
         }
         listed += 1;
-        if probe(&pos) == Some(Verdict::Win) {
+        if tables.verdict(&pos) == Some(true) {
             continue;
         }
-        let Some(Some(m)) = moves.get(&hash(&pos)) else {
+        let Some(Some(m)) = moves.get(&key(&pos)) else {
             continue;
         };
         let mut after = pos.clone();
         after.play_unchecked(*m);
-        replies(&after, attacker, tablebase, &mut pending);
+        replies(&after, attacker, tables, &mut pending);
     }
     listed
 }
 
 /// A defender position's replies, each an attacker position to prove: none
-/// once the game is over or the tablebase has the defender lost.
-fn replies(
-    after: &Atomic,
-    attacker: Color,
-    tablebase: Option<&Tablebase>,
-    pending: &mut Vec<Atomic>,
-) {
-    if !matches!(status(after, attacker), Status::Open)
-        || tablebase.and_then(|tables| tables.probe(after)) == Some(Verdict::Loss)
-    {
+/// once the game is over or the tables have the defender lost.
+fn replies<P: Game>(after: &P, attacker: Color, tables: &impl Verdicts<P>, pending: &mut Vec<P>) {
+    if status(after, attacker) != Status::Open || tables.verdict(after) == Some(false) {
         return;
     }
     for reply in after.legal_moves() {
         let mut next = after.clone();
         next.play_unchecked(reply);
-        if matches!(status(&next, attacker), Status::Open) {
+        if status(&next, attacker) == Status::Open {
             pending.push(next);
         }
     }
@@ -395,24 +317,22 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use serde_json::Value;
-    use shakmaty::{Color, EnPassantMode, Position as _, fen::Fen};
+    use shakmaty::{Color, EnPassantMode, Position as _, fen::Fen, variant::Atomic};
 
-    use super::{Objective, Settings, collect, refine, write};
+    use super::{Objective, Settings, refine, write};
     use crate::dfpn::{Dfpn, Guide};
-    use crate::walk::Moves;
+    use crate::walk::{Moves, strategy};
 
     /// A win in four that the search proves in some 70 nodes.
     const WIN_IN_FOUR: &str =
         "r1bqkbnr/1p1p2pp/p1n2p2/1B2p3/3PP3/2P2N2/PP3PPP/R1BQK2R w KQkq - 0 1";
 
-    /// A small budget and the hand-crafted guide.
-    fn settings(objective: Objective) -> Settings<'static> {
+    /// A small budget.
+    fn settings(objective: Objective) -> Settings {
         Settings {
             objective,
             nodes: Some(20_000),
             seconds: None,
-            seed: 0,
-            guide: Guide::Hand,
         }
     }
 
@@ -423,21 +343,46 @@ mod tests {
         dir
     }
 
-    /// The search's proof of `fen`'s win for the side to move, as moves.
-    fn found(fen: &str) -> (shakmaty::variant::Atomic, Moves) {
-        let root = crate::position(fen).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut search = Dfpn::new(&root, None, Guide::None, deadline, (16, 8));
-        assert!(search.solve(&root).is_some());
-        let mut moves = Moves::new();
-        collect(
-            &root,
-            root.turn(),
-            None,
-            |pos, key| search.winning_move(pos, key, false),
-            &mut moves,
-        )
+    /// The moves of a search's proof of `attacker`'s win from `root`, read
+    /// back from the proof as written.
+    fn moves_of(search: &Dfpn, root: &Atomic, attacker: Color, length: u32) -> Moves {
+        let proof = crate::format::write(root, attacker, length, None, |pos| {
+            let board = crate::board::Position::of(pos);
+            search
+                .proof_move(&board, false)
+                .map(|m| board.to_shakmaty(m))
+        })
         .unwrap();
+        let (header, indices) = crate::chess::format::decode(&proof.bytes).unwrap();
+        strategy::<Atomic>(&header, &indices, &()).unwrap().2
+    }
+
+    /// Atomic's search with the hand-crafted guide, as refine's tries run it.
+    fn tries(
+        attacker: Color,
+    ) -> impl FnMut(&Atomic, u64, Instant) -> Result<(u64, Option<Moves>), String> {
+        move |next, budget, end| {
+            let mut search = Dfpn::new(next, None, Guide::Hand, end, (16, 8));
+            search.set_limit(budget);
+            search.set_attacker(attacker);
+            let found = search.solve(next);
+            let moves = found.map(|length| moves_of(&search, next, attacker, length));
+            Ok((search.nodes, moves))
+        }
+    }
+
+    /// The search's proof of `pos`'s win for `attacker`, as moves.
+    fn found_from(pos: &Atomic, attacker: Color) -> Moves {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut search = Dfpn::new(pos, None, Guide::None, deadline, (16, 8));
+        search.set_attacker(attacker);
+        let length = search.solve(pos).unwrap();
+        moves_of(&search, pos, attacker, length)
+    }
+
+    fn found(fen: &str) -> (Atomic, Moves) {
+        let root: Atomic = crate::position(fen).unwrap();
+        let moves = found_from(&root, root.turn());
         (root, moves)
     }
 
@@ -456,15 +401,17 @@ mod tests {
                 &root,
                 root.turn(),
                 moves.clone(),
-                None,
+                &(),
                 &settings(objective),
+                &mut tries(root.turn()),
             )
             .unwrap();
             let number = |when: &str| result[format!("{measure}_{when}")].as_u64().unwrap();
             assert!(number("after") <= number("before"), "{result}");
+            assert!(result["tries"].as_u64().unwrap() > 0, "{result}");
             let out = dir.join(format!("{measure}.pvr"));
-            write(&root, root.turn(), None, &out, &refined).unwrap();
-            assert!(crate::check::run(&[out.display().to_string()]).unwrap());
+            write("atomic", &root, root.turn(), &(), &out, &refined).unwrap();
+            assert!(crate::chess::check::run(&[out.display().to_string()]).unwrap());
         }
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -474,7 +421,7 @@ mod tests {
     /// its objective, still rooted there.
     #[test]
     fn refines_from_a_defender_position() {
-        let root = crate::position(WIN_IN_FOUR).unwrap();
+        let root: Atomic = crate::position(WIN_IN_FOUR).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut search = Dfpn::new(&root, None, Guide::None, deadline, (16, 8));
         assert!(search.solve(&root).is_some());
@@ -483,15 +430,7 @@ mod tests {
             .unwrap();
         let mut after = root.clone();
         after.play_unchecked(m);
-        let mut moves = Moves::new();
-        collect(
-            &after,
-            Color::White,
-            None,
-            |p, k| search.winning_move(p, k, false),
-            &mut moves,
-        )
-        .unwrap();
+        let moves = found_from(&after, Color::White);
         let dir = scratch("defender");
         for (objective, measure) in [
             (Objective::Size, "tree"),
@@ -501,8 +440,9 @@ mod tests {
                 &after,
                 Color::White,
                 moves.clone(),
-                None,
+                &(),
                 &settings(objective),
+                &mut tries(Color::White),
             )
             .unwrap();
             let (before, after_refining) = (
@@ -510,11 +450,10 @@ mod tests {
                 result[format!("{measure}_after")].as_u64().unwrap(),
             );
             assert!(after_refining <= before, "{result}");
-            assert!(result["tries"].as_u64().unwrap() > 0, "{result}");
             let out = dir.join(format!("{measure}.pvr"));
-            write(&after, Color::White, None, &out, &refined).unwrap();
+            write("atomic", &after, Color::White, &(), &out, &refined).unwrap();
             let bytes = fs::read(&out).unwrap();
-            let checked = crate::check::check_proof(measure, &bytes, None);
+            let checked = crate::chess::check::check_proof(measure, &bytes, None);
             assert_eq!(checked["valid"], true, "{checked}");
             let header = bytes.split(|&b| b == b'\n').next().unwrap();
             let header: Value = serde_json::from_slice(header).unwrap();
@@ -530,7 +469,8 @@ mod tests {
         let (root, moves) = found(WIN_IN_FOUR);
         let mut settings = settings(Objective::Size);
         settings.nodes = None;
-        assert!(refine(&root, root.turn(), moves, None, &settings).is_err());
+        let mut tries = tries(root.turn());
+        assert!(refine(&root, root.turn(), moves, &(), &settings, &mut tries).is_err());
     }
 
     #[test]
@@ -539,8 +479,17 @@ mod tests {
         for bad in [-1.0, f64::NAN, f64::INFINITY, 2e9] {
             let mut settings = settings(Objective::Size);
             settings.seconds = Some(bad);
+            let mut tries = tries(root.turn());
             assert!(
-                refine(&root, root.turn(), moves.clone(), None, &settings).is_err(),
+                refine(
+                    &root,
+                    root.turn(),
+                    moves.clone(),
+                    &(),
+                    &settings,
+                    &mut tries
+                )
+                .is_err(),
                 "accepted {bad}"
             );
         }

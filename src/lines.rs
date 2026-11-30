@@ -1,43 +1,331 @@
-//! A proof's lines, as `provari line` and the browser page show them: the
-//! proof's move and every defence with the attacker moves it lasts, a
-//! longest line, and the proof's tree as PGN; and for the page, how many
-//! attacker moves the proof takes from any position it covers.
+//! A proof's lines, in every game, as `provari line` and the browser page
+//! show them: the proof's move and every defence with the attacker moves it
+//! lasts, a longest line, and the proof's tree as PGN; and for the page, how
+//! many attacker moves the proof takes from any position it covers.
+//!
+//! A proof is read back by its own walk (`chess::format::read`), which
+//! gives each attacker position its moves at the 50-move counters it was
+//! proven at. A position met at some counter takes the shortest move proven
+//! at a counter as high, as the format's walk does, so a position proven at
+//! two counters keeps both moves.
+
+use std::collections::HashMap;
 
 use serde_json::{Value, json};
 use shakmaty::san::{San, SanPlus};
-use shakmaty::{
-    Color, EnPassantMode, Move, Position as _, fen::Fen, uci::UciMove, variant::Atomic,
-};
+use shakmaty::{Color, Move, Position, uci::UciMove};
 
-use crate::search;
-use crate::tablebase::{Tablebase, Verdict};
-use crate::walk;
+use crate::chess::format::{Header, Moves, decode, read};
+use crate::chess::{Ending, Game, counter, ending, fen, key};
+
+/// The tablebase verdict for the side to move: true for a win, false for a
+/// loss, none for anything else or no tables. A proof lets them decide only
+/// what its format does (`Proof::verdict`).
+pub trait Verdicts<P> {
+    fn verdict(&self, pos: &P) -> Option<bool>;
+}
+
+/// No tables.
+impl<P> Verdicts<P> for () {
+    fn verdict(&self, _: &P) -> Option<bool> {
+        None
+    }
+}
+
+impl<P, T: Verdicts<P>> Verdicts<P> for Option<&T> {
+    fn verdict(&self, pos: &P) -> Option<bool> {
+        self.and_then(|tables| tables.verdict(pos))
+    }
+}
+
+impl Verdicts<shakmaty::variant::Atomic> for crate::tablebase::Tablebase {
+    fn verdict(&self, pos: &shakmaty::variant::Atomic) -> Option<bool> {
+        match self.probe(pos)? {
+            crate::tablebase::Verdict::Win => Some(true),
+            crate::tablebase::Verdict::Loss => Some(false),
+            crate::tablebase::Verdict::Other => None,
+        }
+    }
+}
+
+/// A subproof's tree size and length in attacker moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Measure {
+    pub tree: u64,
+    pub length: u32,
+}
+
+/// A proof read for its lines: its game, its attacker, each attacker
+/// position's moves, and the measures of the positions walked so far.
+pub struct Proof<P> {
+    variant: &'static str,
+    attacker: Color,
+    /// The most pieces of a tablebase verdict the proof lets decide.
+    pieces: usize,
+    moves: Moves<P>,
+    measures: HashMap<(u64, u32), Measure>,
+}
+
+/// Reads a proof's file for its lines: its root and the proof, with the
+/// tables where its lines end at them.
+pub fn open<P: Game>(bytes: &[u8], tables: &impl Verdicts<P>) -> Result<(P, Proof<P>), String> {
+    let (header, indices) = decode(bytes)?;
+    of(&header, &indices, tables)
+}
+
+/// A proof from its header and moves.
+pub fn of<P: Game>(
+    header: &Header,
+    indices: &[u32],
+    tables: &impl Verdicts<P>,
+) -> Result<(P, Proof<P>), String> {
+    let decides = |pos: &P| tables.verdict(pos);
+    let (root, moves) = read::<P>(header, indices, Some(&decides))?;
+    let proof = Proof {
+        variant: header.variant,
+        attacker: header.attacker,
+        pieces: header.tablebases,
+        moves,
+        measures: HashMap::new(),
+    };
+    Ok((root, proof))
+}
+
+impl<P: Game> Proof<P> {
+    pub fn attacker(&self) -> Color {
+        self.attacker
+    }
+
+    pub fn variant(&self) -> &'static str {
+        self.variant
+    }
+
+    /// How the game stands, for the attacker.
+    fn stands(&self, pos: &P) -> Ending {
+        ending(pos, pos.legal_moves().len())
+    }
+
+    fn open(&self, pos: &P) -> bool {
+        self.stands(pos) == Ending::Open
+    }
+
+    fn won(&self, pos: &P) -> bool {
+        self.stands(pos) == Ending::Won(self.attacker)
+    }
+
+    /// The tables' verdict where the proof lets them decide: at most its
+    /// pieces, a counter of 0, no castling rights.
+    fn verdict(&self, pos: &P, tables: &impl Verdicts<P>) -> Option<bool> {
+        if self.pieces == 0
+            || pos.board().occupied().count() > self.pieces
+            || pos.halfmoves() != 0
+            || pos.castles().any()
+        {
+            return None;
+        }
+        tables.verdict(pos)
+    }
+
+    /// The length and move the proof has for an attacker position at its
+    /// counter: the shortest proven at a counter as high; no move for a
+    /// tablebase win.
+    fn proven(&self, pos: &P) -> Option<(u32, Option<Move>)> {
+        let (_, at) = self.moves.get(&key(pos))?;
+        let counter = counter(pos);
+        at.iter()
+            .filter(|&&(proven, ..)| proven >= counter)
+            .min_by_key(|&&(_, length, _)| length)
+            .map(|&(_, length, m)| (length, m))
+    }
+
+    /// The attacker's move: none at a tablebase win, the proof's otherwise.
+    pub fn proof_move(&self, pos: &P, tables: &impl Verdicts<P>) -> Result<Option<Move>, String> {
+        if self.verdict(pos, tables) == Some(true) {
+            return Ok(None);
+        }
+        match self.proven(pos) {
+            Some((_, m)) => Ok(m),
+            None => Err(format!("the proof has no move for {}", fen(pos))),
+        }
+    }
+
+    /// The subproof of an attacker position: its tree, the attacker
+    /// positions along every line, and its length.
+    pub fn measure(&mut self, pos: &P, tables: &impl Verdicts<P>) -> Result<Measure, String> {
+        let at = (key(pos), counter(pos));
+        if let Some(&measure) = self.measures.get(&at) {
+            return Ok(measure);
+        }
+        let measure = match self.proof_move(pos, tables)? {
+            None => Measure { tree: 1, length: 0 },
+            Some(m) => {
+                let mut after = pos.clone();
+                after.play_unchecked(m);
+                if self.won(&after) {
+                    Measure { tree: 0, length: 1 }
+                } else {
+                    let replies = self.measure_after(&after, tables)?;
+                    Measure {
+                        tree: replies.tree.saturating_add(1),
+                        length: replies.length + 1,
+                    }
+                }
+            }
+        };
+        self.measures.insert(at, measure);
+        Ok(measure)
+    }
+
+    /// The replies' subproofs after an attacker's move: their trees summed
+    /// and their longest length.
+    pub fn measure_after(
+        &mut self,
+        after: &P,
+        tables: &impl Verdicts<P>,
+    ) -> Result<Measure, String> {
+        let mut total = Measure { tree: 0, length: 0 };
+        if !self.open(after) || self.verdict(after, tables) == Some(false) {
+            return Ok(total);
+        }
+        for reply in after.legal_moves() {
+            let mut next = after.clone();
+            next.play_unchecked(reply);
+            if !self.won(&next) {
+                let child = self.measure(&next, tables)?;
+                total.tree = total.tree.saturating_add(child.tree);
+                total.length = total.length.max(child.length);
+            }
+        }
+        Ok(total)
+    }
+
+    /// The defender's replies with the attacker moves each lasts, longest
+    /// first and the larger subproof first among equals; none once the game
+    /// or the tables have decided.
+    fn replies(
+        &mut self,
+        after: &P,
+        tables: &impl Verdicts<P>,
+    ) -> Result<Vec<(u32, Move)>, String> {
+        if !self.open(after) || self.verdict(after, tables) == Some(false) {
+            return Ok(Vec::new());
+        }
+        let mut replies = Vec::new();
+        for reply in after.legal_moves() {
+            let mut next = after.clone();
+            next.play_unchecked(reply);
+            let lasts = if self.won(&next) {
+                (0, 0)
+            } else {
+                let measure = self.measure(&next, tables)?;
+                (measure.length, measure.tree)
+            };
+            replies.push((lasts, reply));
+        }
+        replies.sort_by_key(|&(lasts, _)| std::cmp::Reverse(lasts));
+        Ok(replies
+            .into_iter()
+            .map(|((length, _), reply)| (length, reply))
+            .collect())
+    }
+
+    /// A longest line from `pos`: the proof's moves against the replies that
+    /// last longest, and whether it ends at a tablebase win.
+    pub fn longest_line(
+        &mut self,
+        pos: &P,
+        tables: &impl Verdicts<P>,
+    ) -> Result<(Vec<Move>, bool), String> {
+        let mut line = Vec::new();
+        let mut here = pos.clone();
+        while self.open(&here) {
+            let m = if here.turn() == self.attacker {
+                self.proof_move(&here, tables)?
+            } else {
+                self.replies(&here, tables)?
+                    .first()
+                    .map(|&(_, reply)| reply)
+            };
+            let Some(m) = m else {
+                return Ok((line, true));
+            };
+            here.play_unchecked(m);
+            line.push(m);
+        }
+        Ok((line, false))
+    }
+
+    /// Whether the attacker's move here ends the game.
+    fn wins_at_once(&self, pos: &P, tables: &impl Verdicts<P>) -> Result<bool, String> {
+        Ok(self.proof_move(pos, tables)?.is_some_and(|m| {
+            let mut next = pos.clone();
+            next.play_unchecked(m);
+            self.won(&next)
+        }))
+    }
+
+    /// The whole tree from `root` as a PGN game, as `provari line --pgn`
+    /// writes it, handing `report` the moves and comments written so far
+    /// every few thousand.
+    pub fn pgn(
+        &mut self,
+        root: &P,
+        tables: &impl Verdicts<P>,
+        report: &mut dyn FnMut(u64),
+    ) -> Result<String, String> {
+        let mut lines = Lines {
+            proof: self,
+            tables,
+            until: None,
+            report,
+            written: 0,
+        };
+        Ok(lines.tree(root.clone(), &fen(root))?.0)
+    }
+
+    /// How many attacker moves the proof takes to win from `pos`, whoever
+    /// is to move, a tablebase win counted as reached: none where it does not
+    /// cover `pos`, and 0 where the attacker has won.
+    pub fn value(&mut self, pos: &P, tables: &impl Verdicts<P>) -> Option<u32> {
+        match self.stands(pos) {
+            Ending::Won(winner) if winner == self.attacker => return Some(0),
+            Ending::Open => {}
+            _ => return None,
+        }
+        let measure = if pos.turn() == self.attacker {
+            self.measure(pos, tables)
+        } else {
+            self.measure_after(pos, tables)
+        };
+        measure.ok().map(|measure| measure.length)
+    }
+}
 
 /// A proof's lines from the position after `played` (SAN or UCI, move
-/// numbers allowed), as JSON: against the proof's moves for `attacker`, the
-/// most attacker moves the defender can last from there, the proof's move,
-/// each defence with the attacker moves it lasts, longest first, and a
-/// longest line. With `pgn`, the proof's tree from there too, as PGN, ending
-/// its lines where the proof wins within `until` attacker moves.
-pub fn show(
-    root: Atomic,
-    attacker: Color,
-    moves: walk::Moves,
-    tablebase: Option<&Tablebase>,
+/// numbers allowed), as JSON: against the proof's moves, the most attacker
+/// moves the defender can last from there, the proof's move, each defence
+/// with the attacker moves it lasts, longest first, and a longest line. With
+/// `pgn`, the proof's tree from there too, as PGN, ending its lines where
+/// the proof wins within `until` attacker moves.
+pub fn show<P: Game>(
+    root: P,
+    proof: &mut Proof<P>,
+    tables: &impl Verdicts<P>,
     played: &str,
     pgn: bool,
     until: Option<u32>,
 ) -> Result<(Value, Option<String>), String> {
-    let mut proof = Proof::new(attacker, moves);
+    let attacker = proof.attacker;
     let mut quiet = |_| {};
     let mut lines = Lines {
-        proof: &mut proof,
-        tablebase,
+        proof,
+        tables,
         until,
         report: &mut quiet,
         written: 0,
     };
     let mut pos = root;
+    let ends = "the proof ends here, at a tablebase win";
     for token in played.split_whitespace() {
         // A move number, alone or before its move: "6.", "6...", "7.e4".
         let text = match token.find(|c: char| !c.is_ascii_digit()) {
@@ -47,7 +335,7 @@ pub fn show(
         if text.is_empty() {
             continue;
         }
-        if !lines.open(&pos) {
+        if !lines.proof.open(&pos) {
             return Err("the game is over here".into());
         }
         let m = text
@@ -56,7 +344,6 @@ pub fn show(
             .and_then(|san| san.to_move(&pos).ok())
             .or_else(|| text.parse::<UciMove>().ok()?.to_move(&pos).ok())
             .ok_or(format!("{token} is not a legal move here"))?;
-        let ends = "the proof ends here, at a tablebase win";
         if pos.turn() == attacker {
             match lines.proof_move(&pos)? {
                 None => return Err(ends.into()),
@@ -68,15 +355,15 @@ pub fn show(
                 }
                 Some(_) => {}
             }
-        } else if lines.probe(&pos) == Some(Verdict::Loss) {
+        } else if lines.proof.verdict(&pos, lines.tables) == Some(false) {
             return Err(ends.into());
         }
         pos.play_unchecked(m);
     }
-    if !lines.open(&pos) {
+    if !lines.proof.open(&pos) {
         return Err("the game is over here".into());
     }
-    let fen = Fen::from_position(&pos, EnPassantMode::Legal).to_string();
+    let fen = fen(&pos);
     let mut result = json!({ "fen": fen });
     let mut after = pos.clone();
     if pos.turn() == attacker {
@@ -100,7 +387,7 @@ pub fn show(
             ]))
             .collect::<Vec<_>>()
     );
-    let (longest, at_table) = lines.proof.longest_line(&pos, tablebase)?;
+    let (longest, at_table) = lines.proof.longest_line(&pos, lines.tables)?;
     let mut line = Vec::new();
     let mut here = pos.clone();
     for (i, &m) in longest.iter().enumerate() {
@@ -119,171 +406,11 @@ pub fn show(
     Ok((result, text))
 }
 
-/// A proof read for its lines: its attacker's moves, and the measures of
-/// the positions walked so far.
-pub struct Proof {
-    attacker: Color,
-    moves: walk::Moves,
-    walk: walk::Walk,
-}
-
-impl Proof {
-    pub fn new(attacker: Color, moves: walk::Moves) -> Proof {
-        Proof {
-            attacker,
-            moves,
-            walk: walk::Walk::measures_only(),
-        }
-    }
-
-    pub fn attacker(&self) -> Color {
-        self.attacker
-    }
-
-    pub fn moves(&self) -> &walk::Moves {
-        &self.moves
-    }
-
-    fn open(&self, pos: &Atomic) -> bool {
-        matches!(search::status(pos, self.attacker), search::Status::Open)
-    }
-
-    /// The attacker's move as the proof's length counts it: none at a
-    /// tablebase win, a capture that wins at once where there is one, and
-    /// the proof's move otherwise.
-    pub fn proof_move(
-        &self,
-        pos: &Atomic,
-        tablebase: Option<&Tablebase>,
-    ) -> Result<Option<Move>, String> {
-        if probe(tablebase, pos) == Some(Verdict::Win) {
-            return Ok(None);
-        }
-        if let Some(m) = walk::winning_capture(pos, self.attacker) {
-            return Ok(Some(m));
-        }
-        self.moves.get(&search::hash(pos)).copied().ok_or_else(|| {
-            format!(
-                "the proof has no move for {}",
-                Fen::from_position(pos, EnPassantMode::Legal)
-            )
-        })
-    }
-
-    /// The defender's replies with the attacker moves each lasts, longest
-    /// first and the larger subproof first among equals; none once the game
-    /// or the tablebase has decided.
-    fn replies(
-        &mut self,
-        after: &Atomic,
-        tablebase: Option<&Tablebase>,
-    ) -> Result<Vec<(u32, Move)>, String> {
-        if !self.open(after) || probe(tablebase, after) == Some(Verdict::Loss) {
-            return Ok(Vec::new());
-        }
-        let mut replies = Vec::new();
-        for reply in after.legal_moves() {
-            let mut next = after.clone();
-            next.play_unchecked(reply);
-            let lasts = if self.open(&next) {
-                let measure =
-                    walk::measure(&next, self.attacker, &self.moves, tablebase, &mut self.walk)?;
-                (measure.length, measure.tree)
-            } else {
-                (0, 0)
-            };
-            replies.push((lasts, reply));
-        }
-        replies.sort_by_key(|&(lasts, _)| std::cmp::Reverse(lasts));
-        Ok(replies
-            .into_iter()
-            .map(|((length, _), reply)| (length, reply))
-            .collect())
-    }
-
-    /// A longest line from `pos`: the proof's moves against the replies that
-    /// last longest, and whether it ends at a tablebase win.
-    pub fn longest_line(
-        &mut self,
-        pos: &Atomic,
-        tablebase: Option<&Tablebase>,
-    ) -> Result<(Vec<Move>, bool), String> {
-        let mut line = Vec::new();
-        let mut here = pos.clone();
-        while self.open(&here) {
-            let m = if here.turn() == self.attacker {
-                self.proof_move(&here, tablebase)?
-            } else {
-                self.replies(&here, tablebase)?
-                    .first()
-                    .map(|&(_, reply)| reply)
-            };
-            let Some(m) = m else {
-                return Ok((line, true));
-            };
-            here.play_unchecked(m);
-            line.push(m);
-        }
-        Ok((line, false))
-    }
-
-    /// Whether the attacker's move here ends the game.
-    fn wins_at_once(&self, pos: &Atomic, tablebase: Option<&Tablebase>) -> Result<bool, String> {
-        Ok(self.proof_move(pos, tablebase)?.is_some_and(|m| {
-            let mut next = pos.clone();
-            next.play_unchecked(m);
-            matches!(search::status(&next, self.attacker), search::Status::Won)
-        }))
-    }
-
-    /// The whole tree from `root` as a PGN game, as `provari line --pgn`
-    /// writes it, handing `report` the moves and comments written so far
-    /// every few thousand.
-    pub fn pgn(
-        &mut self,
-        root: &Atomic,
-        tablebase: Option<&Tablebase>,
-        report: &mut dyn FnMut(u64),
-    ) -> Result<String, String> {
-        let fen = Fen::from_position(root, EnPassantMode::Legal).to_string();
-        let mut lines = Lines {
-            proof: self,
-            tablebase,
-            until: None,
-            report,
-            written: 0,
-        };
-        Ok(lines.tree(root.clone(), &fen)?.0)
-    }
-
-    /// How many attacker moves the proof takes to win from `pos`, whoever
-    /// is to move, a tablebase win counted as reached: none where it does not
-    /// cover `pos`, and 0 where the attacker has won.
-    pub fn value(&mut self, pos: &Atomic, tablebase: Option<&Tablebase>) -> Option<u32> {
-        match search::status(pos, self.attacker) {
-            search::Status::Won => return Some(0),
-            search::Status::Over => return None,
-            search::Status::Open => {}
-        }
-        let (attacker, moves, walk) = (self.attacker, &self.moves, &mut self.walk);
-        let measure = if pos.turn() == attacker {
-            walk::measure(pos, attacker, moves, tablebase, walk)
-        } else {
-            walk::measure_after(pos, attacker, moves, tablebase, walk)
-        };
-        measure.ok().map(|measure| measure.length)
-    }
-}
-
-fn probe(tablebase: Option<&Tablebase>, pos: &Atomic) -> Option<Verdict> {
-    tablebase.and_then(|tables| tables.probe(pos))
-}
-
 /// A proof read for its lines from a position, with the tables, and where
 /// its PGN tree stops.
-struct Lines<'a> {
-    proof: &'a mut Proof,
-    tablebase: Option<&'a Tablebase>,
+struct Lines<'a, P, T> {
+    proof: &'a mut Proof<P>,
+    tables: &'a T,
     /// Where the tree stops: at positions the proof wins within this many
     /// attacker moves.
     until: Option<u32>,
@@ -292,30 +419,18 @@ struct Lines<'a> {
     written: u64,
 }
 
-impl Lines<'_> {
-    fn probe(&self, pos: &Atomic) -> Option<Verdict> {
-        probe(self.tablebase, pos)
+impl<P: Game, T: Verdicts<P>> Lines<'_, P, T> {
+    fn proof_move(&self, pos: &P) -> Result<Option<Move>, String> {
+        self.proof.proof_move(pos, self.tables)
     }
 
-    fn open(&self, pos: &Atomic) -> bool {
-        self.proof.open(pos)
-    }
-
-    fn proof_move(&self, pos: &Atomic) -> Result<Option<Move>, String> {
-        self.proof.proof_move(pos, self.tablebase)
-    }
-
-    fn replies(&mut self, after: &Atomic) -> Result<Vec<(u32, Move)>, String> {
-        self.proof.replies(after, self.tablebase)
-    }
-
-    fn wins_at_once(&self, pos: &Atomic) -> Result<bool, String> {
-        self.proof.wins_at_once(pos, self.tablebase)
+    fn replies(&mut self, after: &P) -> Result<Vec<(u32, Move)>, String> {
+        self.proof.replies(after, self.tables)
     }
 
     /// The proof's tree from `pos`, whose FEN is `fen`, as a PGN game, and
     /// the moves it writes.
-    fn tree(&mut self, pos: Atomic, fen: &str) -> Result<(String, usize), String> {
+    fn tree(&mut self, pos: P, fen: &str) -> Result<(String, usize), String> {
         let attacker = self.proof.attacker;
         let (us, them) = if attacker.is_white() {
             ("White", "Black")
@@ -338,9 +453,13 @@ impl Lines<'_> {
             .filter(|token| !token.starts_with(['{', '(', ')']))
             .count();
         tokens.push(outcome.to_owned());
+        let variant = match pgn_variant(self.proof.variant) {
+            Some(name) => format!("[Variant \"{name}\"]\n"),
+            None => String::new(),
+        };
         let text = format!(
             "[Event \"Proof\"]\n[Site \"?\"]\n[Date \"????.??.??\"]\n[Round \"?\"]\n\
-             [White \"?\"]\n[Black \"?\"]\n[Result \"{outcome}\"]\n[Variant \"Atomic\"]\n\
+             [White \"?\"]\n[Black \"?\"]\n[Result \"{outcome}\"]\n{variant}\
              [SetUp \"1\"]\n[FEN \"{fen}\"]\n\n{}\n\n",
             movetext(&tokens)
         );
@@ -364,11 +483,11 @@ impl Lines<'_> {
     /// defence that lasts no longer ends its line there.
     fn pgn(
         &mut self,
-        mut pos: Atomic,
+        mut pos: P,
         tokens: &mut Vec<String>,
         mut numbered: bool,
     ) -> Result<(), String> {
-        while self.open(&pos) {
+        while self.proof.open(&pos) {
             if pos.turn() == self.proof.attacker {
                 let Some(m) = self.proof_move(&pos)? else {
                     self.write(tokens, "{tablebase win}".to_owned());
@@ -387,7 +506,7 @@ impl Lines<'_> {
             for &(length, reply) in &replies[1..] {
                 let mut next = pos.clone();
                 next.play_unchecked(reply);
-                if !self.wins_at_once(&next)? {
+                if !self.proof.won(&next) && !self.proof.wins_at_once(&next, self.tables)? {
                     others.push((length, reply));
                 }
             }
@@ -418,9 +537,22 @@ impl Lines<'_> {
     }
 }
 
+/// A game's name in a PGN's Variant tag, as Lichess writes it: none for
+/// standard chess.
+fn pgn_variant(variant: &str) -> Option<&'static str> {
+    match variant {
+        "atomic" => Some("Atomic"),
+        "chess960" => Some("Chess960"),
+        "3check" => Some("Three-check"),
+        "crazyhouse" => Some("Crazyhouse"),
+        "antichess" => Some("Antichess"),
+        _ => None,
+    }
+}
+
 /// Plays a move and writes it in SAN, numbered as PGN numbers it: always for
 /// White, for Black where `numbered`.
-pub fn play(pos: &mut Atomic, m: Move, numbered: bool) -> String {
+pub fn play<P: Position>(pos: &mut P, m: Move, numbered: bool) -> String {
     let number = pos.fullmoves().get();
     let white = pos.turn().is_white();
     let san = SanPlus::from_move_and_play_unchecked(pos, m);
@@ -456,12 +588,12 @@ fn movetext(tokens: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use shakmaty::{Position as _, uci::UciMove, variant::Atomic};
+    use shakmaty::{Chess, Position as _, uci::UciMove, variant::Atomic};
 
-    use super::Proof;
-    use crate::format::{SMALL, decode, encode_jsonl, small_defended, strategy};
+    use super::{open, show};
+    use crate::format::{small, small_defended};
 
-    fn play(pos: &Atomic, uci: &str) -> Atomic {
+    fn play<P: shakmaty::Position + Clone>(pos: &P, uci: &str) -> P {
         let m = uci.parse::<UciMove>().unwrap().to_move(pos).unwrap();
         let mut next = pos.clone();
         next.play_unchecked(m);
@@ -471,15 +603,12 @@ mod tests {
     /// The page's PGN tree is the one `provari line --pgn` writes.
     #[test]
     fn writes_the_tree_as_the_line_command() {
-        let (_, bytes) = encode_jsonl(SMALL, None).unwrap();
-        let (header, indices) = decode(&bytes).unwrap().unwrap();
-        let (root, attacker, moves) = strategy(&header, &indices, None).unwrap();
-        let mut proof = Proof::new(attacker, moves.clone());
-        let (shown, pgn) =
-            super::show(root.clone(), attacker, moves, None, "", true, None).unwrap();
+        let (_, bytes) = small();
+        let (root, mut proof) = open::<Atomic>(&bytes, &()).unwrap();
+        let (shown, pgn) = show(root.clone(), &mut proof, &(), "", true, None).unwrap();
         let mut reports = 0;
         assert_eq!(
-            proof.pgn(&root, None, &mut |_| reports += 1).unwrap(),
+            proof.pgn(&root, &(), &mut |_| reports += 1).unwrap(),
             pgn.unwrap()
         );
         // Too few moves and comments to report any.
@@ -493,23 +622,21 @@ mod tests {
     /// proof's move, none off the proof, and 0 once its longest line wins.
     #[test]
     fn values_follow_the_proof() {
-        let (_, bytes) = encode_jsonl(SMALL, None).unwrap();
-        let (header, indices) = decode(&bytes).unwrap().unwrap();
-        let (root, attacker, moves) = strategy(&header, &indices, None).unwrap();
-        let mut proof = Proof::new(attacker, moves);
-        assert_eq!(proof.value(&root, None), Some(4));
-        assert_eq!(proof.value(&play(&root, "g5f7"), None), Some(3));
-        assert_eq!(proof.value(&play(&root, "h4h5"), None), None);
+        let (_, bytes) = small();
+        let (root, mut proof) = open::<Atomic>(&bytes, &()).unwrap();
+        assert_eq!(proof.value(&root, &()), Some(4));
+        assert_eq!(proof.value(&play(&root, "g5f7"), &()), Some(3));
+        assert_eq!(proof.value(&play(&root, "h4h5"), &()), None);
         // A failed walk leaves the next one unharmed.
-        assert_eq!(proof.value(&root, None), Some(4));
-        let (line, at_table) = proof.longest_line(&root, None).unwrap();
+        assert_eq!(proof.value(&root, &()), Some(4));
+        let (line, at_table) = proof.longest_line(&root, &()).unwrap();
         assert!(!at_table);
         assert_eq!(line.len(), 7);
         let end = line.iter().fold(root, |mut pos, &m| {
             pos.play_unchecked(m);
             pos
         });
-        assert_eq!(proof.value(&end, None), Some(0));
+        assert_eq!(proof.value(&end, &()), Some(0));
     }
 
     /// A proof whose root has the defender to move shows its defences
@@ -518,10 +645,8 @@ mod tests {
     #[test]
     fn shows_a_proof_from_the_defender_to_move() {
         let (_, bytes) = small_defended();
-        let (header, indices) = decode(&bytes).unwrap().unwrap();
-        let (root, attacker, moves) = strategy(&header, &indices, None).unwrap();
-        let (shown, pgn) =
-            super::show(root.clone(), attacker, moves.clone(), None, "", true, None).unwrap();
+        let (root, mut proof) = open::<Atomic>(&bytes, &()).unwrap();
+        let (shown, pgn) = show(root.clone(), &mut proof, &(), "", true, None).unwrap();
         assert_eq!(
             (shown["moves"].as_u64(), shown.get("move")),
             (Some(3), None)
@@ -532,6 +657,38 @@ mod tests {
             pgn.contains("[Result \"1-0\"]") && pgn.contains("}\n1... "),
             "{pgn}"
         );
-        assert_eq!(Proof::new(attacker, moves).value(&root, None), Some(3));
+        assert_eq!(proof.value(&root, &()), Some(3));
+    }
+
+    /// Standard chess's proofs show as Atomic's do, without a Variant tag:
+    /// a back-rank mate.
+    #[test]
+    fn shows_a_chess_proof() {
+        let root: Chess = crate::chess::parse_fen("6k1/5ppp/8/8/8/8/8/R3R1K1 w - - 0 1").unwrap();
+        let written = crate::chess::format::write(
+            "chess",
+            &root,
+            shakmaty::Color::White,
+            10,
+            None,
+            |_: &Chess, _, _, moves: &[shakmaty::Move]| {
+                moves
+                    .iter()
+                    .copied()
+                    .find(|m| m.to() == shakmaty::Square::E8)
+                    .or(moves.first().copied())
+            },
+        )
+        .unwrap();
+        let (root, mut proof) = open::<Chess>(&written.bytes, &()).unwrap();
+        let (shown, pgn) = show(root, &mut proof, &(), "", true, None).unwrap();
+        assert_eq!(
+            (&shown["moves"], &shown["move"]),
+            (&1.into(), &"Ra8#".into()),
+            "{shown}"
+        );
+        let pgn = pgn.unwrap();
+        assert!(!pgn.contains("[Variant"), "{pgn}");
+        let _ = proof.variant();
     }
 }

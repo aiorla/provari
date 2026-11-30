@@ -5,7 +5,8 @@
 // line`, move by move along a longest line, and its PGN tree with
 // `provari line --pgn`; searches limited to short wins must agree too, and
 // so must shortening a win, each shorter win's proof handed over valid, and
-// a win for the side not to move. Threads must prove again what one thread
+// a win for the side not to move; and the same for every other game the
+// build proves, each in a worker of its own. Threads must prove again what one thread
 // proves, each proof passing both checkers, and a thread that traps must say
 // so to the page. A search that the page stops must reply at once, its
 // threads' workers closing, as each must once its search ends.
@@ -29,6 +30,7 @@ const nodes = Number(process.argv[2] ?? 2_000_000);
 const dist = process.argv[3] ?? new URL("./dist/", import.meta.url).pathname;
 const native = new URL("../target/release/provari", import.meta.url).pathname;
 const manifest = JSON.parse(readFileSync(join(dist, "manifest.json"), "utf8"));
+const atomic = manifest.games.atomic;
 const build = process.argv[4] ?? "wasm";
 const memory = 256;
 
@@ -84,6 +86,7 @@ const base = pathToFileURL(join(dist, "/")).href;
 const loaded = await request("load", {
   base,
   manifest: build === "relaxed" ? manifest : { ...manifest, relaxed: undefined },
+  game: "atomic",
   search: true,
   stop: stop.buffer,
 });
@@ -95,14 +98,14 @@ failures.onmessage = ({ data }) => {
   console.log(`a thread failed: ${data}`);
   process.exit(1);
 };
-const tables = join(dist, manifest.tables_folder || "tables");
+const tables = join(dist, atomic.tables_folder || "tables");
 
 const moves = (proof) => zstdDecompressSync(proof.subarray(proof.indexOf(10) + 1));
 const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
 const scratch = mkdtempSync(join(tmpdir(), "provari-compare-"));
 // A build without tables is checked against native searches without them.
-const withTables = manifest.tables.length > 0 ? ["--tablebases", tables] : [];
-const inputs = [...withTables, "--network", join(dist, manifest.network), "--model", join(dist, manifest.model)];
+const withTables = atomic.tables.length > 0 ? ["--tablebases", tables] : [];
+const inputs = [...withTables, "--network", join(dist, atomic.network), "--model", join(dist, atomic.model)];
 const run = (...args) => JSON.parse(execFileSync(native, args));
 
 /** Walks a longest line of the open proof, asking the page's view and `provari line` at each step. */
@@ -364,6 +367,156 @@ const settle = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   ok &&= closing && stopped && !untold;
   console.log(`a thread's worker waiting: closes when told ${closing}, when its search stops ${stopped}, ` +
     `otherwise ${untold ? "CLOSES" : "waits on"}`);
+}
+// The other games, each in a worker of its own as its page starts it, with
+// the game's network where the build has one: the same searches as
+// natively with `--variant` and that network, node for node, each proof
+// passing the other build's checker, the page's view of it agreeing with
+// `provari line` along a longest line and its PGN tree with `provari line
+// --pgn`, a shortened win's proofs each valid and shorter than the one
+// before, and a search with two threads proving again what one proves.
+const GAMES = {
+  chess: [
+    "2b5/p1pk4/7B/3r4/8/P5P1/P1n1K3/3Q1BN1 w - - 0 24",
+    "1n1qkb1r/2pp1ppp/1p6/r3p3/Q1bP2n1/5K2/P5BP/RNB3NR b k - 1 11",
+    "1B1R4/5pk1/7p/4p3/BP2N3/5b2/PP3P2/4K3 w - - 0 23",
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+  ],
+  // Wins with Chess960's castling rights, the attacker's or the defender's,
+  // read by its rule, one with kings on the e-file and rooks in the corners,
+  // whose castling the page writes as the king taking its rook, and a start
+  // with all four rights.
+  chess960: [
+    "r3nr2/1kppb3/8/4Bp1q/7P/5P2/1P1Pb3/R1K2R2 b KQ - 0 14",
+    "r3k2r/1pn2p1p/5p2/p7/4N3/2P1B2P/P1P1B3/R2QK2R w KQkq - 0 15",
+    "4r1k1/pb1p1p1n/2p5/8/2P1P1p1/4q1N1/P6P/4RK1R b q - 3 16",
+    "qbbnrnkr/pppppppp/8/8/8/8/PPPPPPPP/QBBNRNKR w KQkq - 0 1",
+  ],
+  "3check": [
+    "r1b1k1n1/2qpp3/2p2pp1/p1P1N3/2P3r1/P3P3/6PP/RNB1K2R w KQq - 1+3 4 17",
+    "r1b1kbn1/p2pp1p1/p1p2pr1/q6Q/4PP1P/P7/1PPP2P1/RNB1K1NR b KQq - 2+3 0 9",
+    "rnbqk1nr/1ppp4/5p2/Q3p2p/3P4/4PK2/PPP2PPP/RNb2B1R b kq - 3+2 0 9",
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 3+3 0 1",
+  ],
+  crazyhouse: [
+    "1nb1kb1r/rppppp1p/p1p4p/P4Q2/8/1Pn3P1/P2QPP2/RNB1KBNR[p] w KQk - 0 12",
+    "r4b1r/1q2p2p/1pk2p2/R1n5/3P1PP1/2K1PqP1/2PB4/1N2R2B[BPPPPPnnp] b - - 0 25",
+    "rnb1k2r/1p1pnppp/p7/8/6p1/P1p3P1/P1PNPK1P/R1B2BNR[QQBPP] w kq - 1 12",
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR[] w KQkq - 0 1",
+  ],
+  antichess: [
+    "rn2kB1r/pp1b1p2/5np1/8/8/5P1N/PqP3PP/RN2KB1R b - - 0 11",
+    "r4bn1/ppp1p1p1/2np4/8/R7/8/1P1P1PPR/1NB1K1N1 w - - 1 11",
+    "r2qkbr1/p1ppp2p/2p3p1/6P1/8/8/PP1PB1PP/RNBQK2R w - - 0 11",
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1",
+  ],
+};
+for (const [game, fens] of Object.entries(GAMES)) {
+  const files = manifest.games[game];
+  if (files === undefined) continue;
+  const worker = new BrowserWorker(new URL("./worker.js", import.meta.url));
+  const asked = new Map();
+  const shorter = [];
+  let id = 0;
+  worker.onmessage = ({ data }) => {
+    if (data.found !== undefined) shorter.push(data.found);
+    if (data.id === undefined) return;
+    const { resolve, reject } = asked.get(data.id);
+    asked.delete(data.id);
+    if (data.error === undefined) resolve(data.result);
+    else reject(new Error(data.error));
+  };
+  const ask = (type, payload = {}) =>
+    new Promise((resolve, reject) => {
+      const at = id++;
+      asked.set(at, { resolve, reject });
+      worker.postMessage({ id: at, type, ...payload });
+    });
+  await ask("load", { base, manifest: { ...manifest, relaxed: undefined }, game, search: true });
+  // `provari --variant antichess` is Antichess's own commands; the games'
+  // shared ones name it antichess-layer.
+  const named = game === "antichess" ? "antichess-layer" : game;
+  const guide = files.network === undefined ? [] : ["--network", new URL(files.network, base).pathname];
+  const budget = ["--nodes", String(nodes), "--memory", String(memory)];
+  const theirs = (fen, ...more) => run("prove", fen, "--variant", named, "--json", ...budget, ...guide, ...more);
+  /** Walks a longest line of the open proof, asking the page's view and `provari line` at each step. */
+  const walk = async (file, root, longest) => {
+    let fen = root;
+    for (let ply = 0; ply <= longest.length; ply += 1) {
+      const here = await ask("position", { fen });
+      if (here.outcome !== null) return here.value === 0;
+      const line = run("line", file, longest.slice(0, ply).join(" "));
+      if (line.error !== undefined || here.value !== line.moves) return false;
+      if (here.proof_move !== undefined && here.proof_move !== longest[ply]) return false;
+      const next = here.moves.find((move) => move.uci === longest[ply]);
+      if (next === undefined) return false;
+      fen = next.fen;
+    }
+    return false;
+  };
+  const won = [];
+  for (const [i, fen] of fens.entries()) {
+    const ours = must(await ask("prove", { request: { fen, nodes, memory_mb: memory, progress: 1000 } }));
+    const nativeProof = join(scratch, `native-${game}-${i}.pvr`);
+    const native = theirs(fen, "--progress", "1000", "--proofs", nativeProof);
+    const agree = ours.found === native.found && ours.nodes === native.nodes &&
+      (ours.mate ?? null) === (native.mate ?? null) && same(ours.line ?? [], native.line ?? []);
+    let checks = "";
+    if (ours.proof) {
+      won.push(fen);
+      const webProof = join(scratch, `web-${game}-${i}.pvr`);
+      writeFileSync(webProof, ours.proof);
+      const nativeBytes = readFileSync(nativeProof);
+      const sameMoves = same(moves(ours.proof), moves(nativeBytes));
+      const byNative = run("check", webProof);
+      const byWeb = await ask("check", { proof: nativeBytes });
+      const opened = await ask("open", { proof: ours.proof });
+      const view = opened.variant === game && opened.mate === ours.mate &&
+        (await walk(webProof, opened.root, opened.longest));
+      const tree = decoder.decode((await ask("pgn")).pgn);
+      const nativePgn = join(scratch, `native-${game}-${i}.pgn`);
+      run("line", webProof, "--pgn", nativePgn);
+      const samePgn = tree === readFileSync(nativePgn, "utf8");
+      await ask("close");
+      checks = `, same moves ${sameMoves}, checked ${byNative.valid}/${byWeb.valid}, ` +
+        `page view ${view} along ${opened.longest.length} plies, same PGN ${samePgn}`;
+      ok &&= sameMoves && byNative.valid && byWeb.valid && view && samePgn;
+    }
+    ok &&= agree;
+    console.log(`${game} ${i}: found ${ours.found}/${native.found}, nodes ${ours.nodes}/${native.nodes}, ` +
+      `mate ${ours.mate}/${native.mate}${checks}`);
+  }
+  if (won.length === 0) {
+    ok = false;
+    console.log(`${game}: NOTHING PROVEN`);
+    await worker.terminate();
+    continue;
+  }
+  shorter.length = 0;
+  const fen = won[0];
+  const ours = must(await ask("prove", { request: { fen, nodes, memory_mb: memory, shorten: true, progress: 0.05 } }));
+  const native = theirs(fen, "--shorten");
+  const lengths = shorter.map((proof) => header(proof).moves);
+  let valid = true;
+  for (const proof of shorter) valid &&= (await ask("check", { proof })).valid === true;
+  const shrinking = lengths.every((length, i) => i === 0 || length < lengths[i - 1]);
+  const agree = ours.found && ours.nodes === native.nodes && ours.mate === native.mate &&
+    ours.first_mate === native.first_mate && ours.passes === native.passes && ours.shortest === native.shortest &&
+    valid && shrinking && lengths[0] === ours.first_mate && lengths.at(-1) >= ours.mate;
+  ok &&= agree;
+  console.log(`${game} shorten: mate ${ours.first_mate}->${ours.mate}/${native.first_mate}->${native.mate}, ` +
+    `passes ${ours.passes}/${native.passes}, nodes ${ours.nodes}/${native.nodes}; handed over ${lengths.join(" ")}, ` +
+    `${agree ? "agree" : "DISAGREE"}`);
+  const together = must(await ask("prove", { request: { fen, nodes: 2 * nodes, memory_mb: memory, threads: 2 } }));
+  let proven = together.found && together.threads === 2;
+  if (proven) {
+    const file = join(scratch, `threads-${game}.pvr`);
+    writeFileSync(file, together.proof);
+    proven = run("check", file).valid === true;
+  }
+  ok &&= proven;
+  console.log(`${game} 2 threads: found ${together.found}, mate ${together.mate}, ${proven ? "valid" : "WRONG"}`);
+  await worker.terminate();
 }
 const mean = Math.exp(rates.reduce((sum, r) => sum + Math.log(r), 0) / rates.length);
 console.log(`${ok ? "all agree" : "DISAGREEMENT"}; the browser build takes x${mean.toFixed(2)} the native time`);
