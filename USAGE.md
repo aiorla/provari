@@ -197,21 +197,26 @@ module proves every game; a page's worker loads one game (`load`'s `game`,
 Atomic by default) and the files the build gives it:
 
 ```sh
-web/build.sh --network atomic=data/network.nnue --model data/model.json \
-    --tablebases DIR \
-    --network chess=CHESS.nnue --network chess960=CHESS.nnue \
-    --network 3check=3CHECK.nnue --network crazyhouse=CRAZYHOUSE.nnue \
+web/build.sh --network atomic=data/network-3d76258c556c.nnue \
+    --model data/model-51be8f472304.json --tablebases DIR \
+    --network chess=data/chess-684d0e60e71d.nnue \
+    --network chess960=data/chess-684d0e60e71d.nnue \
+    --network 3check=data/3check-ae396b7e8123.nnue \
+    --network crazyhouse=data/crazyhouse-b39a7a9b9831.nnue \
+    --network antichess=data/antichess-9dde4091383a.nnue \
     [--share DIR]... [OUT]
 ```
 
-Atomic's network and model, as `prove` takes them, and the 3-4 piece tables
-from DIR, in a folder named after their contents, which the worker fetches
-all at once when a proof or a search first needs them; and for chess,
-Chess960 (chess's network), Three-check, Crazyhouse and Antichess,
-varifish's network for the game, whose search it guides, as `--network` does. A game without a network is searched without
-one. With `--share DIR`, a folder served beside the build's (varifish's build
-for a game, say), a file whose bytes are already there is named there rather
-than copied, so that a browser fetches it once for both. `manifest.json`
+Here with the files `data/fetch.sh` fetches, as `data/networks.txt` names
+them: Atomic's network and model, as `prove` takes them, and the 3-4 piece
+tables from DIR, in a folder named after their contents, which the worker
+fetches all at once when a proof or a search first needs them; and for
+chess, Chess960 (chess's network), Three-check, Crazyhouse and Antichess,
+varifish's network for the game, whose search it guides, as `--network`
+does. A game without a network is searched without one. With `--share DIR`,
+a folder served beside the build's (varifish's build for a game, say), a
+file whose bytes are already there is named there rather than copied, so
+that a browser fetches it once for both. `manifest.json`
 names each game's files under `games`. The threads share memory, which
 browsers allow only on a cross-origin isolated page (served with
 `Cross-Origin-Opener-Policy: same-origin` and

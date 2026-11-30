@@ -8,4 +8,4 @@ atomic-model model-51be8f472304.json 51be8f472304ce535a385ad88906c75a976e5c8d2b2
 chess chess-684d0e60e71d.nnue 684d0e60e71dc6a995cc5026fa623d46b96ae52931894609e981914cf3dd3d94 https://github.com/aiorla/varifish/releases/download/networks/chess-684d0e60e71d.nnue
 3check 3check-ae396b7e8123.nnue ae396b7e8123fd3923ecf781ef5b58b368303f404d41a7e5bc278d9941129dd1 https://github.com/aiorla/varifish/releases/download/networks/3check-ae396b7e8123.nnue
 crazyhouse crazyhouse-b39a7a9b9831.nnue b39a7a9b9831241fda4df559e151a754779adfa4801e78b873ef50656fb7f3ab https://github.com/aiorla/varifish/releases/download/networks/crazyhouse-b39a7a9b9831.nnue
-antichess antichess-64def68f336c.nnue 64def68f336c18a4bc63694a121c42dddf0a3d7b453fe694bbbac082e60ee2ab https://github.com/aiorla/varifish/releases/download/networks/antichess-64def68f336c.nnue
+antichess antichess-9dde4091383a.nnue 9dde4091383ab6c4b4421e7ab50c20a7ebf21b307a2589eb1f4d0e4a5beaf879 https://github.com/aiorla/varifish/releases/download/networks/antichess-9dde4091383a.nnue

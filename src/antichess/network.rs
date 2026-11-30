@@ -11,11 +11,12 @@
 //!
 //! The inputs are varifish's as its networks were trained on them. An
 //! attack's input tells what is attacked in one of eight ways, six for an
-//! enemy piece by its role and two for one's own pawn or other piece; in
-//! varifish's tables an enemy piece has its role's way only where its role
-//! is the attacker's, and every other enemy piece the way of one's own.
-//! The reader repeats the tables (`Tables`): other inputs in varifish are
-//! another reader here.
+//! enemy piece by its role and two for one's own pawn or other piece. The
+//! reader repeats varifish's tables (`Tables`): other inputs in varifish are
+//! another reader here. Its networks before "Foes" in their hash (network D,
+//! `antichess-64def68f336c.nnue`) told an enemy piece by its role only where
+//! that was the attacker's own, and as one's own otherwise; they are not
+//! read, and varifish's trainer puts them under today's inputs (`foes`).
 //!
 //! It guides Antichess's search (`aid::Guide`). A position's first layer
 //! follows from its parent's as the other games' do (`nnue`), whose code it
@@ -35,6 +36,9 @@ use crate::nnue::{Dense, List, Transformed, change_rows, pairs, squares, transfo
 const HALF: usize = 1024;
 /// "Anti", which the hash of its inputs carries.
 const WORD: u32 = 0x416E_7469;
+/// "Foes", which the hash of the inputs that tell every enemy piece by its
+/// role carries.
+const FOES: u32 = 0x466F_6573;
 /// The attacks' inputs, then the pawn pairs', whose rows follow theirs.
 const ATTACKS: usize = 60_032;
 const PAIRS: usize = 96 * 95 / 2;
@@ -48,7 +52,12 @@ const STACKS: usize = 6 * 6 * 4;
 
 /// The hash of the inputs, as varifish combines its three parts.
 const FIRST: u32 = {
-    let parts = [WORD, (ATTACKS + PAIRS) as u32, (BLOCKS * BLOCK) as u32];
+    let parts = [
+        WORD,
+        FOES,
+        (ATTACKS + PAIRS) as u32,
+        (BLOCKS * BLOCK) as u32,
+    ];
     let mut hash = 0u32;
     let mut part = 0;
     while part < parts.len() {
@@ -104,9 +113,8 @@ fn tables() -> &'static Tables {
             spans[role as usize] = span;
         }
         // Eight ways to tell what is attacked, for each attacker in turn,
-        // White's then Black's: an enemy of the attacker's own role by that
-        // role, and anything else as a pawn or as another piece, as
-        // varifish's tables have it.
+        // White's then Black's: an enemy piece by its role, and one's own as
+        // a pawn or as another piece.
         let pieces = || {
             [Color::White, Color::Black]
                 .into_iter()
@@ -117,7 +125,7 @@ fn tables() -> &'static Tables {
         for attacker in pieces() {
             let span = spans[attacker.role as usize];
             for attacked in pieces() {
-                let way = if code(attacker) ^ code(attacked) == 8 {
+                let way = if attacker.color != attacked.color {
                     attacked.role as u32 - 1
                 } else if attacked.role == Role::Pawn {
                     6
@@ -585,16 +593,16 @@ pub(crate) mod tests {
         ("rnbk4/6p1/p7/3p4/8/4B3/2P1PK2/5B2 w - - 4 21", 1122),
         (
             "rnb1kb1r/ppppnpp1/8/6Np/4Pp2/7P/PPPPK3/RNBQ3R w - - 0 8",
-            -2346,
+            -2354,
         ),
         (
             "r3k1nr/1p5p/2p5/2p3p1/4P3/1PP4B/3K1P2/1N1Q2N1 b - - 0 18",
             5,
         ),
-        ("4k3/8/nbrqNbnn/NBRQRB1N/8/8/8/4K3 b - - 0 1", -3122),
+        ("4k3/8/nbrqNbnn/NBRQRB1N/8/8/8/4K3 b - - 0 1", -3563),
         ("8/1p6/3pP1pp/p7/1pP2P2/6P1/P3P3/8 b - - 0 12", 298),
         ("3k4/1kk5/8/4K3/8/8/6KK/8 w - - 56 29", -4116),
         ("6K1/8/8/8/8/3k4/8/5n2 w - - 22 15", 1362),
     ];
-    const ALL: (usize, u64) = (8326, 0x87eb_beef_e706_f9c1);
+    const ALL: (usize, u64) = (8326, 0x9f3b_e3a1_ffc8_2310);
 }
