@@ -57,19 +57,9 @@ pub struct Proven {
     pub counter: u32,
 }
 
-/// A move's number in square order: the square it leaves, the square it
-/// reaches, its promotion (none, knight, bishop, rook, queen, king).
-fn number(m: Move) -> u32 {
-    let from = m.from().map_or(0, |square| square as u32);
-    let promotion = m.promotion().map_or(0, |role| role as u32 - 1);
-    (from * 64 + m.to() as u32) * 6 + promotion
-}
-
 /// Legal moves in the format's order in Antichess, square order.
 pub fn ordered(legal: &MoveList) -> Vec<Move> {
-    let mut moves: Vec<Move> = legal.iter().copied().collect();
-    moves.sort_unstable_by_key(|&m| number(m));
-    moves
+    crate::chess::format::ordered(legal)
 }
 
 struct Walk<'a> {
@@ -79,7 +69,6 @@ struct Walk<'a> {
     proven: HashMap<u64, Vec<(u32, u32)>>,
     /// The positions of the line being walked.
     line: HashSet<u64>,
-    walked: u64,
     /// The White positions walked, if kept, as steps or in short.
     steps: Option<Vec<Step>>,
     short: Option<Vec<Proven>>,
@@ -91,7 +80,6 @@ impl<'a> Walk<'a> {
             reading: Reading { indices, next: 0 },
             proven: HashMap::new(),
             line: HashSet::new(),
-            walked: 0,
             steps: steps.then(Vec::new),
             short: None,
         }
@@ -148,7 +136,6 @@ impl<'a> Walk<'a> {
         after.play_unchecked(m);
         let length = 1 + self.black(&after, budget)?;
         self.line.remove(&key);
-        self.walked += 1;
         if let (Some(steps), Some(place)) = (&mut self.steps, place) {
             steps[place].length = length;
         }
@@ -225,12 +212,7 @@ impl Reading<'_> {
 /// Writes a proof's file through a temporary one, so that a proof there is
 /// always whole.
 pub fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let failed = |error: std::io::Error| format!("cannot write {}: {error}", path.display());
-    let partial = path.with_extension("partial");
-    let mut out = File::create(&partial).map_err(failed)?;
-    out.write_all(bytes).map_err(failed)?;
-    out.sync_all().map_err(failed)?;
-    fs::rename(&partial, path).map_err(failed)
+    crate::chess::format::save(path, bytes)
 }
 
 /// Writes a file of a directory that several builds may write at once,
@@ -301,43 +283,7 @@ pub fn read_header(path: &Path) -> Result<Header, String> {
 /// A proof's header and moves from the bytes of its file.
 pub fn decode(bytes: &[u8]) -> Result<(Header, Vec<u32>), String> {
     let (header, end) = self::header(bytes)?;
-    let positions = usize::try_from(header.positions).map_err(|_| "a bad positions")?;
-    // Read as a stream, so that memory follows the data rather than the
-    // header: a move takes at most five bytes, and anything longer is not a
-    // proof.
-    let damaged = |error: std::io::Error| format!("a damaged proof: {error}");
-    let mut frame = zstd::stream::read::Decoder::with_buffer(&bytes[end + 1..])
-        .map_err(damaged)?
-        .single_frame();
-    let mut body = Vec::new();
-    (&mut frame)
-        .take(header.positions.saturating_mul(5).saturating_add(1))
-        .read_to_end(&mut body)
-        .map_err(damaged)?;
-    if !frame.finish().is_empty() {
-        return Err("a damaged proof: not one whole zstd frame".into());
-    }
-    let mut indices = Vec::with_capacity(positions.min(body.len()));
-    let mut value = 0u64;
-    let mut shift = 0;
-    for byte in body {
-        if byte == 0 && shift > 0 {
-            return Err("a damaged proof: a move not in its shortest form".into());
-        }
-        value |= u64::from(byte & 127) << shift;
-        if byte < 128 {
-            indices.push(u32::try_from(value).map_err(|_| "a damaged proof: a move too large")?);
-            (value, shift) = (0, 0);
-        } else {
-            shift += 7;
-            if shift > 28 {
-                return Err("a damaged proof: a move too large".into());
-            }
-        }
-    }
-    if shift > 0 || indices.len() != positions {
-        return Err("a damaged proof: its moves do not match its header".into());
-    }
+    let indices = crate::chess::format::decode_moves(&bytes[end + 1..], header.positions)?;
     Ok((header, indices))
 }
 

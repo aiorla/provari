@@ -133,6 +133,44 @@ impl Model {
         self.attacker.layer.is_some() || self.defender.layer.is_some()
     }
 
+    /// The contribution of the network's first layer for this side, or 0 if
+    /// the model does not read the first layer.
+    pub fn layer_score(&self, attacking: bool, layer: &Transformed) -> f32 {
+        let weights = if attacking {
+            &self.attacker
+        } else {
+            &self.defender
+        };
+        weights
+            .layer
+            .as_deref()
+            .map_or(0.0, |weights| dot(weights, layer))
+    }
+
+    /// The chance that the position is proven, given a precomputed first-layer
+    /// contribution (`layer_score`).
+    pub fn predict_with_layer_score(
+        &self,
+        attacking: bool,
+        features: &[f32; FEATURES],
+        layer_score: f32,
+    ) -> f32 {
+        let weights = if attacking {
+            &self.attacker
+        } else {
+            &self.defender
+        };
+        let sum = weights.bias
+            + weights
+                .weights
+                .iter()
+                .zip(features)
+                .map(|(weight, feature)| weight * feature)
+                .sum::<f32>()
+            + layer_score;
+        1.0 / (1.0 + (-sum).exp())
+    }
+
     /// The chance that the position is proven, given the network's first
     /// layer when the model reads it.
     pub fn predict(
@@ -141,22 +179,8 @@ impl Model {
         features: &[f32; FEATURES],
         layer: Option<&Transformed>,
     ) -> f32 {
-        let weights = if attacking {
-            &self.attacker
-        } else {
-            &self.defender
-        };
-        let mut sum = weights.bias
-            + weights
-                .weights
-                .iter()
-                .zip(features)
-                .map(|(weight, feature)| weight * feature)
-                .sum::<f32>();
-        if let (Some(weights), Some(layer)) = (&weights.layer, layer) {
-            sum += dot(weights, layer);
-        }
-        1.0 / (1.0 + (-sum).exp())
+        let layer_score = layer.map_or(0.0, |layer| self.layer_score(attacking, layer));
+        self.predict_with_layer_score(attacking, features, layer_score)
     }
 }
 

@@ -14,11 +14,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use shakmaty::{Color, EnPassantMode, Position, Role, variant::Antichess};
+use shakmaty::{Color, EnPassantMode, Position as _, Role, variant::Antichess};
 
 use super::file::{Kept, TableFile};
 use super::index::{self, Index, Material, Placed};
 use super::{DEFAULT_KEPT, Entry, Unpacked};
+use crate::chess::position::{Anti, Position, side as pos_side};
 
 const COMPRESSED: u16 = 1 << 0;
 const HAS_DTZ: u16 = 1 << 1;
@@ -168,7 +169,26 @@ impl Set {
     /// What the tables say of `pos`, through the answer of his API
     /// (`antichess_tb_probe_dtw`): the plies to the end, or a draw.
     pub fn probe(&self, pos: &Antichess) -> Option<Entry> {
-        let (value, _) = self.probe_tb(pos).ok()?;
+        Self::entry(self.probe_tb(pos))
+    }
+
+    /// Direct probe from `Position<Anti>`, avoiding `Antichess` conversion
+    /// except when a legal en passant capture exists. When `open` is true,
+    /// the caller has already verified the position is open.
+    pub fn probe_position(&self, pos: &Position<Anti>, open: bool) -> Option<Entry> {
+        if !open && (pos.colors[pos_side(pos.turn())].is_empty() || pos.count() == 0) {
+            return None;
+        }
+        if pos.ep.is_some() {
+            return pos.to_antichess().and_then(|pos| self.probe(&pos));
+        }
+        let placed = placed_position(pos);
+        let table = &self.list[*self.tables.get(&key_of(&placed.material))?];
+        Self::entry(self.read_one(table, &placed))
+    }
+
+    fn entry(probed: Probed) -> Option<Entry> {
+        let (value, _) = probed.ok()?;
         if i32::from(value).abs() >= i32::from(DRAW) {
             return Some(Entry::Draw);
         }
@@ -352,6 +372,26 @@ fn placed(pos: &Antichess) -> Placed {
         let color = usize::from(piece.color == Color::Black);
         let role = piece.role as usize;
         placed.board[square as usize] = role as u8 + 8 * color as u8;
+        placed.material[color][role] += 1;
+    }
+    placed
+}
+
+/// `placed` directly from `Position<Anti>`, whose square codes store role
+/// plus 8 for White (opposite bit 3 from Stockfish's piece numbering).
+fn placed_position(pos: &Position<Anti>) -> Placed {
+    let mut placed = Placed {
+        board: [0; 64],
+        occupied: pos.occupied.0,
+        turn: usize::from(pos.turn() == Color::Black),
+        material: [[0; 7]; 2],
+    };
+    for square in pos.occupied {
+        let sq = square as usize;
+        let code = pos.squares[sq];
+        let role = usize::from(code & 7);
+        let color = usize::from(code & 8 == 0);
+        placed.board[sq] = code ^ 8;
         placed.material[color][role] += 1;
     }
     placed

@@ -1,12 +1,13 @@
 //! Exhaustive cross-checks of provari's Antichess search, proof writer,
 //! rules, guidance, and (with `antichess-tablebases`) depth-to-win tables.
 
+mod common;
+
 use std::collections::{HashMap, HashSet};
 
 use shakmaty::{Color, Position, variant::Antichess};
 
 use provari::antichess::aid::Guide;
-use provari::antichess::exhaustive;
 use provari::antichess::format::{self, Header, Step};
 use provari::antichess::rules::{self, Status};
 use provari::antichess::search::{Dfpn, Limits, Outcome, Stop};
@@ -14,6 +15,7 @@ use provari::antichess::search::{Dfpn, Limits, Outcome, Stop};
 use provari::antichess::search::{Settled, settle};
 #[cfg(feature = "antichess-tablebases")]
 use provari::antichess::tablebases::{self, Entry, Tablebases, WHOLE_SET};
+use provari::chess::exhaustive;
 
 /// The tables the tests read, from `PROVARI_ANTICHESS_TABLEBASES`: tolius's
 /// whole set, or the few that antichess-tb-sys's repository holds for its own
@@ -30,7 +32,7 @@ fn position(fen: &str) -> Antichess {
 
 /// A prover of White's wins, with a table and proofs of these megabytes.
 fn prover(table_mb: usize, proofs_mb: usize) -> Dfpn {
-    Dfpn::new::<provari::variant::AntichessLayer>(table_mb, proofs_mb)
+    Dfpn::new(table_mb, proofs_mb)
 }
 
 /// The proof of `root` within `most` that the search left, written as
@@ -182,7 +184,7 @@ fn the_fifty_move_rule_draws_at_a_hundred() {
     assert_eq!(solve(&mut dfpn, &last_chance, 3), Outcome::Won { need: 1 });
     let too_late = position("7r/8/8/8/8/8/8/R7 w - - 99 50");
     assert_eq!(solve(&mut dfpn, &too_late, 3), Outcome::NotWithin);
-    assert_eq!(exhaustive::fewest(&too_late, 3), None);
+    assert_eq!(exhaustive::fewest(&too_late, Color::White, 3), None);
 }
 
 /// Lichess's insufficient material, which leaves the side to move unable
@@ -223,7 +225,7 @@ fn stuck_pawns_and_opposite_bishops_draw() {
     );
     let mut dfpn = prover(1, 1);
     assert_eq!(solve(&mut dfpn, &root, 3), Outcome::NotWithin);
-    assert_eq!(exhaustive::fewest(&root, 3), None);
+    assert_eq!(exhaustive::fewest(&root, Color::White, 3), None);
 }
 
 /// A small random number generator, so that the tests need no crate.
@@ -347,7 +349,7 @@ fn cross_check(positions: &[Antichess], most: u32) -> usize {
 fn cross_check_with(dfpn: &mut Dfpn, positions: &[Antichess], most: u32) -> usize {
     let mut won = 0;
     for (index, root) in positions.iter().enumerate() {
-        let fewest = exhaustive::fewest(root, most);
+        let fewest = exhaustive::fewest(root, Color::White, most);
         for most in 0..=most {
             // Alternate between a fresh search and one that keeps what
             // earlier positions taught it.
@@ -498,7 +500,7 @@ fn mirrored(pos: &Antichess) -> Antichess {
 #[cfg(feature = "antichess-tablebases")]
 #[test]
 fn the_layers_proofs_play_the_tables_wins_out() {
-    use provari::chess::search as layer;
+    use common as layer;
     let Some(tables) = tables() else {
         return;
     };
@@ -551,31 +553,39 @@ fn the_layers_proofs_play_the_tables_wins_out() {
     assert!(proven >= 5, "only {proven} long wins");
 }
 
-/// The commands every game has (`--variant antichess-layer`) take
-/// `--tablebases DIR` as Antichess's own (`--variant antichess`) do: only the
-/// whole set, and `--tablebase-memory` only with it. Each position of a bench
-/// ends after the same nodes with the same answer through both, and the
-/// common commands' proofs check: with the whole set where the tests have it,
-/// as many positions settled from the tables by both, and without it unaided.
-/// A game already over is the one place the two answer apart: Antichess's own
-/// call the side that has won found in no moves, and the common ones, as for
-/// every game, say how the game ended and search nothing.
+/// `provari bench --variant antichess` takes `--tablebases DIR` as
+/// `provari serve --variant antichess` does: only the whole set, and
+/// `--tablebase-memory` only with it. Each position ends after the same nodes
+/// with the same answer through both, and `bench`'s proofs check: with the
+/// whole set where the tests have it, as many positions settled from the
+/// tables by both, and without it unaided. A game already over is the one
+/// place the two answer apart: `serve` calls the side that has won found in no
+/// moves, and `bench`, as for every game, says how the game ended and searches
+/// nothing.
 #[test]
 fn both_commands_take_the_tables() {
+    use std::fs::File;
     use std::process::Command;
     let dir = std::env::temp_dir().join(format!("provari-layer-tables-{}", std::process::id()));
     let empty = dir.join("empty");
     std::fs::create_dir_all(&empty).unwrap();
     let provari = || Command::new(env!("CARGO_BIN_EXE_provari"));
     let start = "rnbqkbnr/ppp1pppp/3p4/8/8/4P3/PPPP1PPP/RNBQKBNR w - - 0 2";
-    let layer = ["--variant", "antichess-layer", "--nodes", "100"];
+    let base = [
+        "--variant",
+        "antichess",
+        "--guide",
+        "hand",
+        "--nodes",
+        "100",
+    ];
     for given in [
         vec!["--tablebases", empty.to_str().unwrap()],
         vec!["--tablebase-memory", "16"],
     ] {
         let output = provari()
             .args(["prove", start])
-            .args(layer)
+            .args(base)
             .args(&given)
             .output()
             .unwrap();
@@ -605,16 +615,23 @@ fn both_commands_take_the_tables() {
         })
         .collect();
     std::fs::write(&positions, lines.join("\n")).unwrap();
-    let run = |variant: &str| -> Vec<serde_json::Value> {
-        let out = dir.join(format!("{variant}.jsonl"));
+    let run_bench = || -> Vec<serde_json::Value> {
+        let out = dir.join("bench.jsonl");
         let mut command = provari();
         command.arg("bench").arg(&positions);
-        command.args(["--variant", variant, "--nodes", "20000"]);
+        command.args([
+            "--variant",
+            "antichess",
+            "--guide",
+            "hand",
+            "--nodes",
+            "20000",
+        ]);
         command.args(["--memory", "64", "--out"]).arg(&out);
         if let Some(set) = &set {
             command.arg("--tablebases").arg(set);
         }
-        command.arg("--proofs").arg(dir.join(variant));
+        command.arg("--proofs").arg(dir.join("proofs"));
         let output = command.output().unwrap();
         assert!(output.status.success(), "{output:?}");
         let results = std::fs::read_to_string(&out).unwrap();
@@ -628,8 +645,29 @@ fn both_commands_take_the_tables() {
         }
         results
     };
-    let own = run("antichess");
-    let common = run("antichess-layer");
+    let run_serve = || -> Vec<serde_json::Value> {
+        let mut command = provari();
+        command.args(["serve", "--variant", "antichess", "--nodes", "20000"]);
+        command.args(["--memory", "64"]);
+        if let Some(set) = &set {
+            command.arg("--tablebases").arg(set);
+        }
+        command.stdin(File::open(&positions).unwrap());
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let results = String::from_utf8(output.stdout).unwrap();
+        let mut results: Vec<serde_json::Value> = results
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        results.sort_by_key(|result| result["id"].as_str().unwrap().to_owned());
+        for result in &results {
+            assert!(result.get("error").is_none(), "{result}");
+        }
+        results
+    };
+    let own = run_serve();
+    let common = run_bench();
     assert_eq!((own.len(), common.len()), (roots.len(), roots.len()));
     let (mut won, mut over, mut written, mut hits) = (0, 0, 0, 0);
     for ((root, own), common) in roots.iter().zip(&own).zip(&common) {
@@ -638,7 +676,7 @@ fn both_commands_take_the_tables() {
         hits += own["tablebase_hits"].as_u64().unwrap_or(0);
         assert_eq!(own["tablebase_hits"].is_u64(), set.is_some(), "{own}");
         if common.get("over").is_some() {
-            // Over at the root: no search by either, and Antichess's own find it for
+            // Over at the root: no search by either, and `serve` finds it for
             // the side to move exactly when that side has won.
             over += 1;
             let winner = common["winner"].as_str();
@@ -666,13 +704,13 @@ fn both_commands_take_the_tables() {
     if set.is_some() {
         assert!(hits > 100, "{hits} hits");
     }
-    let proofs: Vec<_> = std::fs::read_dir(dir.join("antichess-layer"))
+    let proofs: Vec<_> = std::fs::read_dir(dir.join("proofs"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
     assert_eq!(proofs.len(), written);
     let output = provari()
-        .args(["check", "--variant", "antichess-layer"])
+        .args(["check", "--variant", "antichess"])
         .args(&proofs)
         .output()
         .unwrap();
@@ -680,12 +718,13 @@ fn both_commands_take_the_tables() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// `provari bench --variant antichess-layer --network FILE` is guided as
-/// `--variant antichess --network FILE` is: with the same network, one of
-/// random weights, each position ends after the same nodes with the same
-/// answer, and not after the unguided search's.
+/// `provari bench --variant antichess --network FILE` is guided as
+/// `provari serve --variant antichess --network FILE` is: with the same
+/// network, one of random weights, each position ends after the same nodes
+/// with the same answer, and not after the unguided search's.
 #[test]
 fn both_commands_take_a_network() {
+    use std::fs::File;
     use std::process::Command;
     let dir = std::env::temp_dir().join(format!("provari-layer-network-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -702,19 +741,8 @@ fn both_commands_take_a_network() {
         .map(|most| format!(r#"{{"id":"d6-{most}","fen":"{start}","most":{most}}}"#))
         .collect();
     std::fs::write(&positions, lines.join("\n")).unwrap();
-    let run = |variant: &str, guided: bool| -> Vec<(bool, u64)> {
-        let out = dir.join(format!("{variant}-{guided}.jsonl"));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_provari"));
-        command.arg("bench").arg(&positions);
-        command.args(["--variant", variant, "--nodes", "300000"]);
-        command.args(["--memory", "64", "--out"]).arg(&out);
-        if guided {
-            command.arg("--network").arg(&network);
-        }
-        let output = command.output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let results = std::fs::read_to_string(&out).unwrap();
-        let mut results: Vec<serde_json::Value> = results
+    let parse_results = |text: &str| -> Vec<(bool, u64)> {
+        let mut results: Vec<serde_json::Value> = text
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
@@ -730,23 +758,47 @@ fn both_commands_take_a_network() {
             })
             .collect()
     };
-    let own = run("antichess", true);
-    let common = run("antichess-layer", true);
+    let run_bench = |guided: bool| -> Vec<(bool, u64)> {
+        let out = dir.join(format!("bench-{guided}.jsonl"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_provari"));
+        command.arg("bench").arg(&positions);
+        command.args(["--variant", "antichess", "--nodes", "300000"]);
+        command.args(["--memory", "64", "--out"]).arg(&out);
+        if guided {
+            command.arg("--network").arg(&network);
+        } else {
+            command.args(["--guide", "hand"]);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        parse_results(&std::fs::read_to_string(&out).unwrap())
+    };
+    let run_serve = || -> Vec<(bool, u64)> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_provari"));
+        command.args(["serve", "--variant", "antichess", "--nodes", "300000"]);
+        command.args(["--memory", "64", "--network"]).arg(&network);
+        command.stdin(File::open(&positions).unwrap());
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        parse_results(&String::from_utf8(output.stdout).unwrap())
+    };
+    let own = run_serve();
+    let common = run_bench(true);
     assert_eq!(common, own);
     // The longer search ends within its nodes, and the shorter one's nodes
     // run out in both.
     assert!(own[1].0 && own[1].1 < 300_000, "{own:?}");
-    assert_ne!(common, run("antichess-layer", false));
+    assert_ne!(common, run_bench(false));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-type Layer = provari::chess::search::Prover<provari::variant::AntichessLayer>;
+type Layer = common::Prover<provari::variant::Antichess>;
 
 /// Antichess's own driver and the common prover, each given the same by
 /// `equip`, held against each other search by search, the network guiding
 /// them or not.
 fn both_drivers_search_alike(guided: bool, equip: impl Fn(&mut Dfpn, &mut Layer)) {
-    use provari::chess::search as layer;
+    use common as layer;
     let mut own = prover(4, 12);
     let mut common = Layer::new((4, 12), 1).unwrap();
     equip(&mut own, &mut common);
@@ -1058,7 +1110,7 @@ fn what_one_counter_teaches_holds_at_others() {
             }
             for counter in ordered {
                 let pos = with_counter(&root, counter);
-                let fewest = exhaustive::fewest(&pos, 4);
+                let fewest = exhaustive::fewest(&pos, Color::White, 4);
                 let outcome = solve(&mut dfpn, &pos, 4);
                 match fewest {
                     Some(fewest) => {

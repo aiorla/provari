@@ -43,10 +43,14 @@ use crate::clock::Instant;
 
 use shakmaty::{Color, variant::Atomic};
 
-use super::guide::perturb_model_step;
+use super::chess::{
+    DTZ_PLAYOUT_BUDGET_LARGE, DTZ_PLAYOUT_BUDGET_SMALL, DTZ_ROOT_BUDGET_LARGE,
+    DTZ_ROOT_BUDGET_SMALL,
+};
+use super::guide::{GuideStep, perturb_band, perturb_model_step, seed_unit};
 use super::network::Frames;
 use super::{Child, Dfpn, LAST, Numbers, Store, Value, before, lock, mated, proof_through};
-use crate::board::{Effect, Move, Position};
+use crate::board::{Atom, Effect, Move, Position};
 use crate::chess::position::Listed;
 use crate::chess::{Aid, Entry, Rules, Take};
 use crate::model::{FEATURES, Model};
@@ -55,7 +59,7 @@ use crate::nnue::{Accumulator, KEPT, Network, Transformed};
 use crate::proofs::Proof;
 use crate::search::{Key, Status, status};
 use crate::table::Known;
-use crate::tablebase::{Tablebase, Verdict};
+use crate::tablebase::{Refutation, Tablebase, dtz_wins_within_fifty, wdl_wins};
 use crate::variant;
 
 /// The starting proof numbers of attacker moves: a check or a threat to
@@ -130,7 +134,7 @@ pub struct State<'a> {
     guide: Guide<'a>,
     /// The network's first layers along the line, and the expanded
     /// position's as the dense layers and the model read it.
-    frames: Frames<KEPT>,
+    frames: Frames<Atom, KEPT>,
     /// A plain move's first layer while the moves are graded.
     scratch_frame: Box<Accumulator>,
     scratch_transformed: Box<Transformed>,
@@ -162,6 +166,50 @@ impl Aid<variant::Atomic> for Aids {
         (state.tablebase, state.guide)
     }
 
+    const STEPS: bool = true;
+    const SETTLES: bool = true;
+
+    #[inline(always)]
+    fn settle(
+        search: &mut Dfpn<'_, variant::Atomic>,
+        pos: &Position,
+        hash: u64,
+        attacking: bool,
+        remaining: u32,
+        level: usize,
+    ) -> Option<Value> {
+        let tb = search.var.aid.tablebase?;
+        if !tb.has_piece_count(pos.occupied().count() as u32) || pos.has_castling() {
+            return None;
+        }
+        settle_syzygy(search, pos, hash, attacking, remaining, level)
+    }
+
+    #[inline(always)]
+    fn active(state: &Self::State<'_>) -> bool {
+        !matches!(state.guide, Guide::None)
+    }
+
+    #[inline(always)]
+    fn expands(state: &mut Self::State<'_>, _: &Position, level: usize, _: u32) -> bool {
+        if state.guide.network().is_some() {
+            state.frames.enter(level);
+        }
+        false
+    }
+
+    #[inline(always)]
+    fn step_before_group(search: &Dfpn<'_, variant::Atomic>) -> bool {
+        matches!(search.var.aid.guide, Guide::Model(..))
+    }
+
+    #[inline(always)]
+    fn defer(state: &mut Self::State<'_>, pos: &Position, level: usize) {
+        if state.guide.network().is_some() {
+            state.frames.defer(level, pos);
+        }
+    }
+
     /// The attacker's plain moves wait together, except where a pawn move
     /// could reach the tablebases.
     fn groups(search: &Dfpn<'_, variant::Atomic>, pos: &Position) -> bool {
@@ -172,16 +220,14 @@ impl Aid<variant::Atomic> for Aids {
             .is_none_or(|tables| pos.occupied().count() > tables.max_pieces() + 1)
     }
 
-    /// With one move left a plain move neither captures nor checks, so it
-    /// cannot win, unless a pawn's reaches a tablebase win.
-    fn last_keeps(search: &Dfpn<'_, variant::Atomic>, pos: &Position, m: Move) -> bool {
+    /// A plain move takes no pieces, but a forced reply can take up to ten.
+    fn last_keeps(search: &Dfpn<'_, variant::Atomic>, pos: &Position, _: Move) -> bool {
         !search.exact
             && search
                 .var
                 .aid
                 .tablebase
-                .is_some_and(|tables| pos.occupied().count() <= tables.max_pieces())
-            && pos.role_at(m.from()) == Some(shakmaty::Role::Pawn)
+                .is_some_and(|tables| pos.occupied().count() <= tables.max_pieces() + 10)
     }
 
     #[inline(always)]
@@ -191,7 +237,7 @@ impl Aid<variant::Atomic> for Aids {
         attacking: bool,
         children: &[Child],
         held: u32,
-    ) -> Option<f32> {
+    ) -> Option<GuideStep> {
         search.step(pos, attacking, children, held)
     }
 
@@ -199,6 +245,73 @@ impl Aid<variant::Atomic> for Aids {
     fn grade(search: &mut Dfpn<'_, variant::Atomic>, pos: &Position, plain: &mut [Child]) {
         search.grade(pos, plain);
     }
+}
+
+#[inline(never)]
+fn settle_syzygy(
+    search: &mut Dfpn<'_, variant::Atomic>,
+    pos: &Position,
+    hash: u64,
+    attacking: bool,
+    remaining: u32,
+    level: usize,
+) -> Option<Value> {
+    let tb = search.var.aid.tablebase?;
+    let pieces = pos.occupied().count() as u32;
+    if tb.has_piece_count(pieces.saturating_sub(1)) && !tb.has_material_key(pos.material_key()) {
+        return None;
+    }
+    let wdl = tb.probe_wdl_cached(pos, hash, false)?;
+    if !wdl_wins(wdl, attacking) {
+        return Some(Value::DRAWN);
+    }
+    let counter = pos.halfmoves();
+    if !search.exact && counter == 0 {
+        #[cfg(test)]
+        search.check_short(pos, Proof::TABLEBASE);
+        search.add_proof(hash, Proof::TABLEBASE);
+        return Some(Value::WON);
+    }
+    if !tb.has_dtz() {
+        return None;
+    }
+    let bounded = search.most.is_some();
+    match tb.refutation_cached(
+        pos,
+        hash,
+        wdl,
+        attacking,
+        counter,
+        bounded.then_some(remaining),
+        search.tablebase_wins(),
+    ) {
+        Refutation::Always => return Some(Value::DRAWN),
+        Refutation::Fifty => return Some(Value::DRAWN_FIFTY),
+        Refutation::None => {}
+    }
+    let auto_interior = pieces <= 4 && pos.by_color(!search.attacker).count() <= 1;
+    let want_playout = search.exact
+        && !bounded
+        && pieces <= tb.max_dtz_pieces()
+        && search.playout_pieces.is_none_or(|cap| pieces <= cap)
+        && (level == 0 || auto_interior || search.playout_pieces.is_some());
+    if want_playout {
+        let can_playout = if counter == 0 {
+            true
+        } else if let Some((dtz_wdl, _, upper)) = tb.probe_dtz_bounds_cached(pos, hash, Some(wdl)) {
+            dtz_wins_within_fifty(dtz_wdl, upper, attacking, counter)
+        } else {
+            false
+        };
+        if can_playout
+            && search
+                .playout_dtz_atomic(pos, attacking, tb, level)
+                .is_some()
+        {
+            return Some(Value::WON);
+        }
+    }
+    None
 }
 
 /// Atomic as a game of the layer the variants share, on provari's own board
@@ -229,7 +342,7 @@ impl Rules for variant::Atomic {
         left: u32,
         _rated: bool,
     ) -> Child {
-        search.evaluate(pos, mover, m, &effect, seen, attacking, left, EVASIONS)
+        search.evaluate::<false>(pos, mover, m, &effect, seen, attacking, left, EVASIONS)
     }
 
     fn scored(
@@ -240,7 +353,7 @@ impl Rules for variant::Atomic {
         remaining: u32,
         children: &mut [Child],
     ) {
-        if !attacking && fresh && !children.is_empty() && !pos.in_check() {
+        if !attacking && remaining > 0 && fresh && !children.is_empty() && !pos.in_check() {
             search.replay_threat(pos, remaining, children);
         }
     }
@@ -342,13 +455,12 @@ impl<'a> Dfpn<'a, variant::Atomic> {
     /// kept is read. A position may keep a longer proof than the short one
     /// its parents counted on, and a walk that followed the longer one could
     /// come back to a position on its line. Of the proofs kept, the shortest
-    /// that holds at the counter, or with `furthest` the one that holds at
-    /// the highest counter (`kept_proof`).
-    pub fn winning_move(&self, pos: &Atomic, key: &Key, furthest: bool) -> Option<shakmaty::Move> {
+    /// that holds at the counter.
+    pub fn winning_move(&self, pos: &Atomic, key: &Key) -> Option<shakmaty::Move> {
         let pos = Position::of(pos);
         let m = match self.short_proof(&pos).and_then(|proof| proof.m) {
             Some(m) => m,
-            None => match self.kept_proof(key.0, key.1, furthest) {
+            None => match self.proof_at(key.0, key.1) {
                 Some(proof) => proof.m?,
                 None => self.dropped_mate(&pos)?,
             },
@@ -369,10 +481,10 @@ impl<'a> Dfpn<'a, variant::Atomic> {
     pub fn with_moves_ahead<R>(
         &self,
         threads: usize,
-        write: impl FnOnce(&mut dyn FnMut(&Atomic, &Key, bool) -> Option<shakmaty::Move>) -> R,
+        write: impl FnOnce(&mut dyn FnMut(&Atomic, &Key) -> Option<shakmaty::Move>) -> R,
     ) -> R {
         if threads <= 1 || self.short_drops() == 0 {
-            return write(&mut |pos, key, furthest| self.winning_move(pos, key, furthest));
+            return write(&mut |pos, key| self.winning_move(pos, key));
         }
         let ahead = Ahead::default();
         let moves = WalkMoves {
@@ -388,14 +500,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
                 // A thread that cannot start leaves its share to the walk.
                 let _ = std::thread::Builder::new().spawn_scoped(scope, || ahead.work(&moves));
             }
-            write(&mut |pos, key, furthest| {
-                // The walk again with the furthest proofs, after a first
-                // that gave a position two moves: none of the moves worked
-                // out ahead, chosen the shortest way, may serve it.
-                if furthest {
-                    ahead.stop();
-                    return self.winning_move(pos, key, true);
-                }
+            write(&mut |pos, key| {
                 let pos = Position::of(pos);
                 let m = match ahead.take(key) {
                     Some(m) => m,
@@ -412,13 +517,13 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         })
     }
 
-    /// `winning_move` on the board a proof's walk plays (`format::walk`),
+    /// `winning_move` on the board a proof's walk plays (`format::write`),
     /// with no position or move to convert.
-    pub fn proof_move(&self, pos: &Position, furthest: bool) -> Option<Move> {
+    pub fn proof_move(&self, pos: &Position) -> Option<Move> {
         if let Some(m) = self.short_proof(pos).and_then(|proof| proof.m) {
             return Some(m);
         }
-        match self.kept_proof(pos.hash(), pos.halfmoves(), furthest) {
+        match self.proof_at(pos.hash(), pos.halfmoves()) {
             Some(proof) => proof.m,
             None => self.dropped_mate(pos),
         }
@@ -434,68 +539,62 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         attacking: bool,
         children: &[Child],
         plain: u32,
-    ) -> Option<f32> {
-        let value = self
-            .var
-            .aid
-            .guide
-            .network()
-            .map(|network| self.network_value(network, pos));
+    ) -> Option<GuideStep> {
+        let level = self.path.len();
+        let (value, layer_score) = match self.var.aid.guide {
+            Guide::Network(network) => (Some(self.var.aid.frames.value(network, level, pos)), 0.0),
+            Guide::Model(model, Some(network)) => {
+                let key = pos.hash() ^ (u64::from(attacking) * 0x9E37_79B9_7F4A_7C15);
+                let (value, extra) =
+                    self.var
+                        .aid
+                        .frames
+                        .value_with(network, level, pos, key, |layer| {
+                            if model.reads_layer() {
+                                model.layer_score(attacking, layer).to_bits()
+                            } else {
+                                0
+                            }
+                        });
+                (Some(value), f32::from_bits(extra))
+            }
+            Guide::None | Guide::Hand | Guide::Model(_, None) => (None, 0.0),
+        };
         if self.record {
             // The first position expanded: the root.
             self.recorded = Some(self.features(pos, attacking, children, plain, value));
             self.record = false;
         }
-        let step = match self.var.aid.guide {
+        match self.var.aid.guide {
             Guide::None => None,
             Guide::Hand => {
                 let value = crate::eval::evaluate(pos);
-                Some(self.band(pos, value, HAND_DECISIVE))
+                let step = self.band(pos, value, HAND_DECISIVE);
+                Some(GuideStep::Band(perturb_band(pos.hash(), self.seed, step)))
             }
-            Guide::Network(_) => value.map(|value| self.band(pos, value, DECISIVE)),
-            Guide::Model(model, network) => {
+            Guide::Network(_) => value.map(|value| {
+                let step = self.band(pos, value, DECISIVE);
+                GuideStep::Band(perturb_band(pos.hash(), self.seed, step))
+            }),
+            Guide::Model(model, _) => {
                 let features = self.features(pos, attacking, children, plain, value);
-                // The position's first layer, which `Frames::value` just
-                // transformed.
-                let layer = network
-                    .filter(|_| model.reads_layer())
-                    .map(|_| &*self.var.aid.frames.transformed);
                 let logit = |chance: f32| {
                     let chance = chance.clamp(1e-6, 1.0 - 1e-6);
                     (chance / (1.0 - chance)).ln()
                 };
                 // Centred on the share proven among the model's own positions,
                 // so that an average position takes the middle step.
-                let chance = model.predict(attacking, &features, layer);
+                let chance = model.predict_with_layer_score(attacking, &features, layer_score);
                 let centred = logit(chance) - logit(model.prior(attacking));
-                Some(2.0 / (1.0 + (-centred).exp()))
+                let step = 2.0 / (1.0 + (-centred).exp());
+                let step = if self.seed == 0 {
+                    step
+                } else {
+                    perturb_model_step(step, seed_unit(pos.hash(), self.seed))
+                };
+                Some(GuideStep::Model(step))
             }
-        };
-        step.map(|step| self.perturb(pos, step))
-    }
-
-    /// The step moved by up to 1% either way when a seed is set, by a hash of
-    /// the position and the seed, so that every expansion of a position
-    /// agrees. A model's step moves through its odds: moved itself, it could
-    /// pass 2, where `scale` switches to EF-PN's formula.
-    fn perturb(&self, pos: &Position, step: f32) -> f32 {
-        if self.seed == 0 {
-            return step;
         }
-        let mixed = (pos.hash() ^ self.seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let unit = (mixed >> 40) as f32 / (1 << 23) as f32 - 1.0;
-        if matches!(self.var.aid.guide, Guide::Model(..)) {
-            perturb_model_step(step, unit)
-        } else {
-            step * (1.0 + 0.01 * unit)
-        }
-    }
-
-    /// The network's evaluation for the side to move, with its first layer
-    /// transformed where the model reads it (`Frames::value`).
-    fn network_value(&mut self, network: &Network, pos: &Position) -> i32 {
-        let level = self.path.len();
-        self.var.aid.frames.value(network, level, pos)
     }
 
     /// A position's features for the provability model, from the attacker's
@@ -548,7 +647,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
                 losing as f32 / children.len().max(1) as f32,
             )
         };
-        let ln = |count: usize| (1.0 + count as f32).ln();
+        let ln = |count: usize| ln1p(count);
         [
             net.map_or(0.0, |net| clip(net as f32 / 2080.0)),
             net.map_or(0.0, |net| f32::from(net >= DECISIVE)),
@@ -598,12 +697,11 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         let Some(network) = self.var.aid.guide.network() else {
             return;
         };
-        // The expanded position's first layer, which `Frames::value` computed
-        // when this visit expanded it.
         let level = self.path.len();
-        if self.var.aid.frames.line.len() <= level || plain.len() <= GRADED {
+        if plain.len() <= GRADED || !plain.iter().any(|child| child.fresh) {
             return;
         }
+        let parent = self.var.aid.frames.ensure(network, level, pos);
         // The best GRADED values and their moves, earlier moves first among
         // equal values.
         let mut best: [Option<(i32, usize)>; GRADED] = [None; GRADED];
@@ -614,12 +712,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
             // A plain move is quiet and not a king's: its first layer follows
             // from the expanded position's without building the position.
             let (m, them) = (child.m, !pos.turn());
-            network.update_quiet(
-                &self.var.aid.frames.line[level],
-                m.from(),
-                m.to(),
-                &mut self.var.aid.scratch_frame,
-            );
+            network.update_quiet(parent, m.from(), m.to(), &mut self.var.aid.scratch_frame);
             network.transform_for(
                 &self.var.aid.scratch_frame,
                 them,
@@ -653,8 +746,11 @@ impl<'a> Dfpn<'a, variant::Atomic> {
     /// What is known about a child before searching it, from its move's
     /// effect, with `remaining` attacker moves left there; the child position
     /// is built only for a check, a tablebase probe, or en passant.
+    /// When `ONLY_WIN` is true (`replay_threat`), only whether the move wins at
+    /// once matters, so unused history and non-winning proof heuristics are
+    /// skipped.
     #[allow(clippy::too_many_arguments)]
-    fn evaluate(
+    fn evaluate<const ONLY_WIN: bool>(
         &mut self,
         pos: &Position,
         mover: &Mover,
@@ -668,7 +764,11 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         let counter = effect.counter;
         let hash = effect.hash;
         let key = self.key(hash, remaining);
-        let score = self.history(pos, m, attacking);
+        let score = if ONLY_WIN {
+            0
+        } else {
+            self.history(pos, m, attacking)
+        };
         let child = |value: Value, exploded: bool| Child {
             m,
             hash,
@@ -704,7 +804,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         // A defence after which the attacker explodes the defender's king at
         // once is won without a search, as a mate in one is, unless it
         // reaches the 50-move limit.
-        if !attacking && counter <= LAST && mover.exposes(m, effect) {
+        if !attacking && remaining > 0 && counter <= LAST && mover.exposes(m, effect) {
             return Child {
                 winning: true,
                 ..child(Value::WON, false)
@@ -722,13 +822,32 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         {
             return child(value, false);
         }
-        // Out of attacker moves, only a mate still wins.
+        // The last attacker move must mate or leave the defender
+        // with only replies that reach tablebase wins.
         if remaining == 0 {
-            let mated = mover.gives_check(m, effect)
+            if attacking && mover.gives_check(m, effect) && !moves::has_legal_move(&pos.play(m)) {
+                return child(Value::WON, false);
+            }
+            if attacking && counter > LAST {
+                return child(Value::DRAWN_FIFTY, false);
+            }
+            if attacking
+                && !self.exact
                 && self
-                    .mated(&pos.play(m))
-                    .is_some_and(|value| value.numbers.proof == 0);
-            return child(if mated { Value::WON } else { Value::DRAWN }, false);
+                    .var
+                    .aid
+                    .tablebase
+                    .is_some_and(|tables| effect.occupied.count() <= tables.max_pieces() + 10)
+            {
+                return child(
+                    Value::open(Numbers {
+                        proof: 1,
+                        disproof: 1,
+                    }),
+                    false,
+                );
+            }
+            return child(Value::DRAWN, false);
         }
         let check = mover.gives_check(m, effect);
         if counter > LAST {
@@ -795,6 +914,15 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         if threats >= 2 && self.exposed(&pos.play(m)).is_some() {
             return child(Value::WON, false);
         }
+        if ONLY_WIN {
+            return child(
+                Value::open(Numbers {
+                    proof: 1,
+                    disproof: 1,
+                }),
+                false,
+            );
+        }
         let proof = if check {
             check_proof
         } else {
@@ -825,7 +953,8 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         seen: bool,
     ) -> Option<Value> {
         let tables = self.var.aid.tablebase?;
-        if effect.occupied.count() > tables.max_pieces() {
+        let pieces = effect.occupied.count() as u32;
+        if !tables.has_piece_count(pieces) {
             return None;
         }
         if seen
@@ -834,13 +963,18 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         {
             return Some(value);
         }
-        let verdict = tables.probe(&pos.play(m).to_atomic())?;
-        let attacker_wins = if pos.turn() == self.attacker {
-            verdict == Verdict::Loss
-        } else {
-            verdict == Verdict::Win
-        };
-        if !attacker_wins {
+        let child_pos = pos.play(m);
+        if child_pos.has_castling() {
+            return None;
+        }
+        if tables.has_piece_count(pieces.saturating_sub(1))
+            && !tables.has_material_key(child_pos.material_key())
+        {
+            return None;
+        }
+        let wdl = tables.probe_wdl_cached(&child_pos, effect.hash, false)?;
+        let child_attacking = pos.turn() != self.attacker;
+        if !wdl_wins(wdl, child_attacking) {
             self.store(key, 0, Value::DRAWN, 0);
             return Some(Value::DRAWN);
         }
@@ -848,9 +982,256 @@ impl<'a> Dfpn<'a, variant::Atomic> {
             return None;
         }
         #[cfg(test)]
-        self.check_short(&pos.play(m), Proof::TABLEBASE);
+        self.check_short(&child_pos, Proof::TABLEBASE);
         self.add_proof(effect.hash, Proof::TABLEBASE);
         Some(Value::WON)
+    }
+
+    /// Plays a verified Atomic Syzygy DTZ win out into self-contained proofs
+    /// stored in `self.proofs` (sound by construction).
+    fn playout_dtz_atomic(
+        &mut self,
+        pos: &Position,
+        attacking: bool,
+        tables: &Tablebase,
+        level: usize,
+    ) -> Option<(u32, u32)> {
+        let pieces = pos.occupied().count() as u32;
+        let mut budget = match (level == 0, pieces <= 4) {
+            (true, true) => DTZ_ROOT_BUDGET_SMALL,
+            (true, false) => DTZ_ROOT_BUDGET_LARGE,
+            (false, true) => DTZ_PLAYOUT_BUDGET_SMALL,
+            (false, false) => DTZ_PLAYOUT_BUDGET_LARGE,
+        };
+        let mut line = std::mem::take(&mut self.var.aid.line);
+        let reached = if attacking {
+            self.playout_dtz_atomic_attack(pos, tables, &mut budget, &mut line)
+        } else {
+            self.playout_dtz_atomic_defend(pos, tables, &mut budget, &mut line)
+        };
+        self.var.aid.line = line;
+        reached
+    }
+
+    fn playout_dtz_atomic_attack(
+        &mut self,
+        pos: &Position,
+        tables: &Tablebase,
+        budget: &mut u32,
+        line: &mut Vec<u64>,
+    ) -> Option<(u32, u32)> {
+        let counter = pos.halfmoves();
+        if let Some(proof) = self.proof_at(pos.hash(), counter) {
+            return Some((proof.length, proof.limit));
+        }
+        if pos.king(!self.attacker).is_none() {
+            return Some((0, u32::MAX));
+        }
+        if pos.king(self.attacker).is_none()
+            || counter > LAST
+            || *budget == 0
+            || self.on_line(pos.hash(), line)
+            || self.full
+            || self.stopped
+        {
+            return None;
+        }
+        *budget -= 1;
+        self.nodes += 1;
+        if self.nodes >= self.limit {
+            self.stopped = true;
+            return None;
+        }
+        if (*budget & 15 == 0) && self.check_deadline() {
+            return None;
+        }
+        // Fast path: immediate king explosion, already-proven child, or
+        // WDL-cached winning capture/move selection so only the few
+        // WDL-winning quiet moves ever touch DTZ.
+        if let Some(m) = moves::exploding_capture(pos, self.attacker) {
+            let after = pos.play(m);
+            let limit = before(after.halfmoves(), u32::MAX);
+            if limit >= counter {
+                let proof = Proof {
+                    m: Some(m),
+                    length: 1,
+                    limit,
+                };
+                self.keep_attacker(pos, proof, false);
+                return Some((1, limit));
+            }
+        }
+        let pieces = pos.occupied().count() as u32;
+        let max_pieces = tables.max_pieces() as u32;
+        let mut capture_win: Option<(Move, Position)> = None;
+        let mut quiet_wins: Vec<(Move, Position, bool)> = Vec::new();
+        for &m in pos.legal_moves_only().as_slice() {
+            let after = pos.play(m);
+            if after.king(!self.attacker).is_none() {
+                let limit = before(after.halfmoves(), u32::MAX);
+                if limit >= counter {
+                    let proof = Proof {
+                        m: Some(m),
+                        length: 1,
+                        limit,
+                    };
+                    self.keep_attacker(pos, proof, false);
+                    return Some((1, limit));
+                }
+            }
+            if let Some(child) = self.proof_at(after.hash(), after.halfmoves()) {
+                let mates = mated(child.length, child.limit);
+                let limit = before(after.halfmoves(), child.limit);
+                if limit >= counter {
+                    let proof = Proof {
+                        m: Some(m),
+                        length: child.length + 1,
+                        limit,
+                    };
+                    self.keep_attacker(pos, proof, mates);
+                    return Some((proof.length, proof.limit));
+                }
+            }
+            let after_pieces = after.occupied().count() as u32;
+            if after_pieces > max_pieces || after.has_castling_rights() {
+                continue;
+            }
+            let Some(wdl) = tables.probe_wdl_cached(&after, after.hash(), false) else {
+                continue;
+            };
+            if wdl != shakmaty_syzygy::Wdl::Loss {
+                continue;
+            }
+            let check = after.in_check();
+            if after_pieces < pieces {
+                if check {
+                    capture_win = Some((m, after));
+                    break;
+                }
+                if capture_win.is_none() {
+                    capture_win = Some((m, after));
+                }
+            } else {
+                quiet_wins.push((m, after, check));
+            }
+        }
+        let (m, after) = if let Some(chosen) = capture_win {
+            chosen
+        } else if quiet_wins.len() == 1 {
+            let (m, after, _) = quiet_wins.pop().unwrap();
+            (m, after)
+        } else if !quiet_wins.is_empty() {
+            let mut best: Option<(bool, u32, bool, u32, Move, Position)> = None;
+            for (m, after, check) in quiet_wins {
+                let Some((wdl, lower, upper)) = tables.probe_dtz_bounds_cached(
+                    &after,
+                    after.hash(),
+                    Some(shakmaty_syzygy::Wdl::Loss),
+                ) else {
+                    continue;
+                };
+                if wdl != shakmaty_syzygy::Wdl::Loss {
+                    continue;
+                }
+                let fits = after.halfmoves() + upper <= 100;
+                if best.as_ref().is_none_or(|(bf, bu, bc, bl, _, _)| {
+                    (!fits, upper, !check, lower) < (!*bf, *bu, !*bc, *bl)
+                }) {
+                    best = Some((fits, upper, check, lower, m, after));
+                }
+            }
+            let (_, _, _, _, m, after) = best?;
+            (m, after)
+        } else {
+            return None;
+        };
+        line.push(pos.hash());
+        let reached = self.playout_dtz_atomic_defend(&after, tables, budget, line);
+        line.pop();
+        let (length, limit) = reached?;
+        let mates = mated(length, limit);
+        let limit = before(after.halfmoves(), limit);
+        if limit < counter {
+            return None;
+        }
+        let proof = Proof {
+            m: Some(m),
+            length: length + 1,
+            limit,
+        };
+        self.keep_attacker(pos, proof, mates);
+        Some((proof.length, proof.limit))
+    }
+
+    fn playout_dtz_atomic_defend(
+        &mut self,
+        pos: &Position,
+        tables: &Tablebase,
+        budget: &mut u32,
+        line: &mut Vec<u64>,
+    ) -> Option<(u32, u32)> {
+        if pos.king(!self.attacker).is_none() {
+            return Some((0, u32::MAX));
+        }
+        pos.king(self.attacker)?;
+        let counter = pos.halfmoves();
+        if let Some(proof) = self.proof_at(pos.hash(), counter) {
+            return Some((proof.length, proof.limit));
+        }
+        if counter > LAST || self.on_line(pos.hash(), line) || self.full || self.stopped {
+            return None;
+        }
+        let mover = Mover::for_defence(pos);
+        let mut length = 0;
+        let mut limit = LAST;
+        let mut defences = 0;
+        let mut exposed = true;
+        let mut answered = true;
+        line.push(pos.hash());
+        for &reply in pos.pseudo_legal().as_slice() {
+            let Some((occupied, capture)) = mover.legal_occupied(reply) else {
+                continue;
+            };
+            defences += 1;
+            if mover.explodes_them_after(occupied, capture) {
+                answered = false;
+                break;
+            }
+            let next = pos.play(reply);
+            let exposing =
+                next.halfmoves() <= LAST && mover.exposes_after(reply, occupied, capture);
+            exposed &= exposing;
+            let reached = if exposing {
+                moves::exploding_capture(&next, self.attacker).map(|_| (1, LAST))
+            } else {
+                self.playout_dtz_atomic_attack(&next, tables, budget, line)
+            };
+            let Some((reply_length, reply_limit)) = reached else {
+                answered = false;
+                break;
+            };
+            length = length.max(reply_length);
+            limit = limit.min(before(next.halfmoves(), reply_limit));
+        }
+        line.pop();
+        if !answered || (defences == 0 && !pos.in_check()) || limit < counter {
+            return None;
+        }
+        let proof = if defences == 0 {
+            Proof::FINISHED
+        } else {
+            Proof {
+                m: None,
+                length,
+                limit,
+            }
+        };
+        if defences != 0 && !(exposed && counter < LAST) {
+            #[cfg(test)]
+            self.check_short(pos, proof);
+            self.add_proof(pos.hash(), proof);
+        }
+        Some((proof.length, proof.limit))
     }
 
     /// Tries to prove `pos`, attacker to move, by replaying the proof of
@@ -928,7 +1309,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         if counter > LAST || self.on_line(pos.hash(), line) {
             return None;
         }
-        let mover = Mover::new(pos);
+        let mover = Mover::for_defence(pos);
         let mut length = 0;
         let mut limit = LAST;
         let mut defences = 0;
@@ -938,17 +1319,17 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         // makes the proof one `recomputed` finds again.
         let mut exposed = true;
         for &reply in pos.pseudo_legal().as_slice() {
-            if !mover.legal(reply) {
+            let Some((occupied, capture)) = mover.legal_occupied(reply) else {
                 continue;
-            }
+            };
             defences += 1;
-            let effect = mover.effect(reply);
-            if mover.explodes_them(&effect) {
+            if mover.explodes_them_after(occupied, capture) {
                 answered = false;
                 break;
             }
             let next = pos.play(reply);
-            let exposing = next.halfmoves() <= LAST && mover.exposes(reply, &effect);
+            let exposing =
+                next.halfmoves() <= LAST && mover.exposes_after(reply, occupied, capture);
             exposed &= exposing;
             let reached = if exposing {
                 moves::exploding_capture(&next, self.attacker)
@@ -1005,21 +1386,22 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         if pos.halfmoves() >= LAST {
             return None;
         }
-        let mover = Mover::new(pos);
+        let mover = Mover::for_defence(pos);
         let mut any = false;
         let mut limit = LAST;
         for &reply in pos.pseudo_legal().as_slice() {
-            if !mover.legal(reply) {
+            let Some((occupied, capture)) = mover.legal_occupied(reply) else {
                 continue;
-            }
-            let effect = mover.effect(reply);
-            if mover.explodes_them(&effect) || !mover.exposes(reply, &effect) {
+            };
+            if mover.explodes_them_after(occupied, capture)
+                || !mover.exposes_after(reply, occupied, capture)
+            {
                 return None;
             }
             any = true;
             // Where a reply leaves the 50-move counter running, the win holds
             // at one counter less.
-            if effect.counter != 0 {
+            if !capture && pos.role_at(reply.from()) != Some(shakmaty::Role::Pawn) {
                 limit = LAST - 1;
             }
         }
@@ -1086,7 +1468,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         pos.turn() == self.attacker
             && pos.halfmoves() <= LAST
             && pos.is_pseudo_legal(m)
-            && mates(&Mover::new(pos), pos, m)
+            && mates(&Mover::for_mate(pos), pos, m)
     }
 
     /// The proof of the attacker exploding the king at once.
@@ -1179,7 +1561,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
             for &(Listed { effect, m }, _, _, seen) in &moves {
                 // Only whether the move wins at once counts here, so a check
                 // needs one surviving evasion, not their number.
-                let child = self.evaluate(&passed, &mover, m, &effect, seen, true, left, 1);
+                let child = self.evaluate::<true>(&passed, &mover, m, &effect, seen, true, left, 1);
                 if child.value.numbers.proof != 0 {
                     continue;
                 }
@@ -1504,7 +1886,7 @@ fn mate_in_one(pos: &Position) -> Option<Move> {
     if pos.halfmoves() > LAST {
         return None;
     }
-    let mover = Mover::new(pos);
+    let mover = Mover::for_mate(pos);
     pos.pseudo_legal()
         .as_slice()
         .iter()
@@ -1515,12 +1897,25 @@ fn mate_in_one(pos: &Position) -> Option<Move> {
 /// Whether a pseudo-legal move mates: a check the other side has no move
 /// against, rather than an explosion of its king.
 fn mates(mover: &Mover, pos: &Position, m: Move) -> bool {
-    // Plain moves check nothing, and telling them costs a bit test.
-    if mover.plain(m) || !mover.legal(m) {
+    if !mover.might_check(m) {
         return false;
     }
-    let effect = mover.effect(m);
-    !mover.explodes_them(&effect)
-        && mover.gives_check(m, &effect)
+    let Some((occupied, capture)) = mover.legal_occupied(m) else {
+        return false;
+    };
+    !mover.explodes_them_after(occupied, capture)
+        && mover.gives_check_after(m, occupied, capture)
         && !moves::has_legal_move(&pos.play(m))
+}
+
+/// `(1.0 + count as f32).ln()`, cached for small move counts so `features`
+/// avoids repeated `logf` calls with bit-identical results.
+#[inline(always)]
+fn ln1p(count: usize) -> f32 {
+    static TABLE: std::sync::LazyLock<[f32; 128]> =
+        std::sync::LazyLock::new(|| std::array::from_fn(|n| (1.0 + n as f32).ln()));
+    TABLE
+        .get(count)
+        .copied()
+        .unwrap_or_else(|| (1.0 + count as f32).ln())
 }

@@ -1,9 +1,9 @@
 //! Standard chess as provari proves it (`dfpn::chess`): the attacker's forced
 //! mates, on shakmaty's rules, with the board the search plays on (`Play`:
-//! provari's own, `position`, or shakmaty's with its key, `Board`), the
-//! search as a prover runs it (`search`), its proofs' format (`format`),
-//! their checker, which shares no code with the rest (`check`), and the
-//! exhaustive baseline the search must agree with (`exhaustive`).
+//! provari's own, `position`), helpers for its drivers (`search`), its proofs'
+//! format (`format`), their checker, which shares no code with the rest
+//! (`check`), and the exhaustive baseline the search must agree with
+//! (`exhaustive`).
 //!
 //! The board and the search take the game's rules as a type (`Rules`), so
 //! that the variants played with chess's pieces on shakmaty's rules get the
@@ -26,8 +26,8 @@ pub mod position;
 pub mod search;
 
 use shakmaty::{
-    Bitboard, CastlingMode, Color, EnPassantMode, File, FromSetup, KnownOutcome, Outcome, Position,
-    PositionError, Role, fen::Fen, uci::UciMove, zobrist::Zobrist64,
+    CastlingMode, Color, EnPassantMode, File, FromSetup, KnownOutcome, Outcome, Position,
+    PositionError, fen::Fen, uci::UciMove, zobrist::Zobrist64,
 };
 
 use crate::board::Move;
@@ -89,31 +89,7 @@ impl Game for shakmaty::variant::Antichess {
     /// and the two colors different, and every pawn stuck behind a pawn, on
     /// its own bishops' color, with no en passant capture to make.
     fn dead(&self) -> bool {
-        let board = self.board();
-        let pawns = board.pawns();
-        if board.occupied() != board.bishops() | pawns {
-            return false;
-        }
-        // The color of square all of a side's bishops stand on.
-        let color = |side: Color| {
-            let bishops = board.bishops() & board.by_color(side);
-            [Bitboard::LIGHT_SQUARES, Bitboard::DARK_SQUARES]
-                .into_iter()
-                .find(|&squares| bishops.any() && bishops.is_subset(squares))
-        };
-        let (Some(white), Some(black)) = (color(Color::White), color(Color::Black)) else {
-            return false;
-        };
-        let white_pawns = pawns & board.white();
-        let black_pawns = pawns & board.black();
-        // On their own bishops' color, pawns can neither capture nor be
-        // captured.
-        white != black
-            && white_pawns.is_subset(white)
-            && black_pawns.is_subset(black)
-            && white_pawns.shift(8).is_subset(pawns)
-            && black_pawns.shift(-8).is_subset(pawns)
-            && self.ep_square(EnPassantMode::Legal).is_none()
+        crate::antichess::rules::insufficient_material(self)
     }
 
     fn cannot_win(&self, _: Color) -> bool {
@@ -147,10 +123,9 @@ pub type Mover<'a, R> = <<R as Rules>::Board as Play<<R as Rules>::Pos>>::Mover<
 /// 50-move counter, and whether the table's filter may hold the child.
 pub type Entry<R> = (Listed<R>, u64, u32, bool);
 
-/// The board a game's search plays on, for positions `P` of shakmaty's:
-/// shakmaty's own with its key (`Board`), or provari's where the game has
-/// one (`position`). Either lists a position's moves in shakmaty's order and
-/// gives its positions shakmaty's keys, so the search is the same on both.
+/// The board a game's search plays on, for positions `P` of shakmaty's
+/// (`position::Position`, or `crate::board::Position` for Atomic). It lists a
+/// position's moves in shakmaty's order and gives its positions shakmaty's keys.
 pub trait Play<P>: crate::dfpn::Board + 'static {
     /// A legal move as the board lists it, with what the game's scoring of
     /// it reads that listing it worked out.
@@ -164,6 +139,13 @@ pub trait Play<P>: crate::dfpn::Board + 'static {
     fn of(root: &P) -> Self;
 
     fn mover(&self) -> Self::Mover<'_>;
+
+    /// Builds a mover knowing whether the attacker is to move and whether
+    /// `plain` will be queried for this node.
+    #[inline(always)]
+    fn mover_for(&self, _attacking: bool, _need_plain: bool) -> Self::Mover<'_> {
+        self.mover()
+    }
 
     /// Each legal move that `take` lists, in shakmaty's order, with the key
     /// of the position after it and whether it starts the 50-move counter
@@ -211,7 +193,7 @@ pub trait Play<P>: crate::dfpn::Board + 'static {
 /// the search finds it.
 pub trait Aid<R: Rules>: 'static {
     /// What every thread of a search shares of it: none of it by default.
-    type Shared<'a>: Copy + Send + Default;
+    type Shared<'a>: Clone + Send + Default;
     /// What each thread keeps of it.
     type State<'a>: Send;
 
@@ -237,6 +219,37 @@ pub trait Aid<R: Rules>: 'static {
     /// Whether `starts` is to be asked.
     const STARTS: bool = false;
 
+    /// Whether `settle` may settle a newly expanded position before scoring
+    /// its children (e.g. Syzygy WDL/DTZ refutation, `--tablebase-wins`, or
+    /// DTZ-guided mate playout).
+    const SETTLES: bool = false;
+
+    /// Attempts to settle `pos` from external endgames before expanding its
+    /// children. Returns `Some(Value::WON)` after recording its proof, or
+    /// `Some(Value::DRAWN)` (with `fifty: true` if counter-dependent).
+    #[inline(always)]
+    fn settle(
+        _: &mut Dfpn<'_, R>,
+        _pos: &R::Board,
+        _hash: u64,
+        _attacking: bool,
+        _remaining: u32,
+        _level: usize,
+    ) -> Option<crate::dfpn::Value> {
+        None
+    }
+
+    /// Whether `tablebase_win` may settle a `counter == 0` child before the
+    /// move-limit cutoff when `--tablebase-wins` is active.
+    const TABLEBASE_WINS: bool = false;
+
+    /// Settles an open child reached at `counter == 0` as a tablebase win when
+    /// `--tablebase-wins` is active (`!search.exact`), recording `Proof::TABLEBASE`.
+    #[inline(always)]
+    fn tablebase_win(_: &mut Dfpn<'_, R>, _after: &R::Board, _hash: u64, _attacking: bool) -> bool {
+        false
+    }
+
     /// The proof of an open position the attacker wins that the proofs do
     /// not keep, the attacker to move there or not.
     fn proof(_: &Self::State<'_>, _pos: &R::Board, _attacking: bool) -> Option<Proof> {
@@ -255,13 +268,33 @@ pub trait Aid<R: Rules>: 'static {
         _attacking: bool,
         _: &[Child],
         _held: u32,
-    ) -> Option<f32> {
+    ) -> Option<crate::dfpn::GuideStep> {
         None
     }
 
     /// Whether `step` may give one: the search then marks the children that
     /// start from their starting numbers, which a step scales.
     const STEPS: bool = false;
+
+    /// Whether this search currently has an active guide (`false` for an
+    /// unaided search so `score` skips checking `fresh` children and deferring
+    /// frames).
+    fn active(_: &Self::State<'_>) -> bool {
+        Self::STEPS
+    }
+
+    /// Whether `step` must still be computed when all non-group children and
+    /// the group itself are already known (e.g. a provability model whose
+    /// features depend on the pre-search children list if the group opens
+    /// later).
+    fn step_before_group(_: &Dfpn<'_, R>) -> bool {
+        false
+    }
+
+    /// Called when `score` skips `step` at `level`, so a lazy first-layer
+    /// stack can save `pos` to materialize one ply at a time if a descendant
+    /// needs evaluation.
+    fn defer(_: &mut Self::State<'_>, _pos: &R::Board, _level: usize) {}
 
     /// After a group's plain moves are scored and scaled: raises the
     /// starting numbers of those the guide likes less than its best.
@@ -274,9 +307,8 @@ pub trait Aid<R: Rules>: 'static {
         true
     }
 
-    /// Whether a plain move is listed all the same with one attacker move
-    /// left (`Rules::SHORTCUT`): where it could reach a win the game's
-    /// tables hold.
+    /// Whether the last attacker move can reach a tablebase win directly
+    /// or on the defender's reply, even when the move is plain.
     fn last_keeps(_: &Dfpn<'_, R>, _pos: &R::Board, _m: Move) -> bool {
         false
     }
@@ -287,6 +319,10 @@ pub trait Aid<R: Rules>: 'static {
     /// Forgets what a thread learnt of one search before another, when
     /// `Dfpn::clear` forgets the search's tables between solves.
     fn clear(_: &mut Self::State<'_>) {}
+
+    /// Tells the aid when `Dfpn::shorten` enters or leaves bounded shortening
+    /// passes (default no-op).
+    fn set_shortening(_: &mut Self::State<'_>, _active: bool) {}
 
     /// What `plays` remembers through the writing of one proof.
     type Memo: Default;
@@ -319,6 +355,8 @@ pub struct Start {
     /// Whether its parent said to rate it (`Aid::expands`), and it follows
     /// a defender's move.
     pub rated: bool,
+    /// The thread's perturbation seed (`0` leaves evaluations unperturbed).
+    pub seed: u64,
     pub numbers: Numbers,
 }
 
@@ -460,28 +498,86 @@ pub trait Rules: Sized + 'static {
     }
 }
 
-/// Standard chess, searched on provari's own board (`position`), and
-/// guided by varifish's network for it as `variant::Guided<Chess>`.
+/// Starting proof number of the delayed non-checking move group in Three-check
+/// and Crazyhouse, matching Atomic's quiet-move group (`dfpn::atomic::QUIET`).
+const QUIET: u32 = 9;
+
+/// Standard chess, searched on provari's own board (`position`), optionally
+/// guided by varifish's network for it (`dfpn::Networked`).
 impl Rules for variant::Chess {
     type Pos = shakmaty::Chess;
     type Board = position::Position;
-    type Aid = ();
+    type Aid = crate::dfpn::Networked<position::Standard>;
     const NAME: &'static str = "chess";
+    const HISTORY: bool = true;
+    const GROUP: Option<u32> = Some(3);
+    const SHORTCUT: bool = true;
+
+    fn scored(
+        search: &mut Dfpn<'_, Self>,
+        pos: &Self::Board,
+        attacking: bool,
+        fresh: bool,
+        remaining: u32,
+        children: &mut [Child],
+    ) {
+        if !attacking && fresh {
+            search.replay_chess_threat(pos, remaining, children);
+        }
+    }
+
+    fn defence_proven(
+        search: &mut Dfpn<'_, Self>,
+        pos: &Self::Board,
+        next: &Self::Board,
+        best: usize,
+        remaining: u32,
+        children: &mut [Child],
+    ) {
+        search.simulate_siblings(pos, next, best, remaining, children);
+    }
 }
 
 impl Networks for variant::Chess {
     type Kind = position::Standard;
 }
 
-/// Chess960: standard chess, its search and its network, but for castling,
-/// which goes from the king's and its rook's own squares
+/// Chess960: standard chess, its search and its shared network, but for
+/// castling, which goes from the king's and its rook's own squares
 /// (`position::Chess960`). Standard chess pays nothing for it.
 impl Rules for variant::Chess960 {
     type Pos = shakmaty::Chess;
     type Board = position::Position<position::Chess960>;
-    type Aid = ();
+    type Aid = crate::dfpn::Networked<position::Chess960>;
     const NAME: &'static str = "chess960";
     const CHESS960: bool = true;
+    const HISTORY: bool = true;
+    const GROUP: Option<u32> = Some(3);
+    const SHORTCUT: bool = true;
+
+    fn scored(
+        search: &mut Dfpn<'_, Self>,
+        pos: &Self::Board,
+        attacking: bool,
+        fresh: bool,
+        remaining: u32,
+        children: &mut [Child],
+    ) {
+        if !attacking && fresh {
+            search.replay_chess_threat(pos, remaining, children);
+        }
+    }
+
+    fn defence_proven(
+        search: &mut Dfpn<'_, Self>,
+        pos: &Self::Board,
+        next: &Self::Board,
+        best: usize,
+        remaining: u32,
+        children: &mut [Child],
+    ) {
+        search.simulate_siblings(pos, next, best, remaining, children);
+    }
 }
 
 impl Networks for variant::Chess960 {
@@ -490,12 +586,16 @@ impl Networks for variant::Chess960 {
 
 /// Three-check by Lichess's rules: the checks each side has given are part of
 /// a position, and of its key and its FEN. varifish's name for it. Searched
-/// on provari's own board (`position`).
+/// on provari's own board (`position`), holding non-checking moves in a group
+/// because checks advance directly toward the win.
 impl Rules for variant::ThreeCheck {
     type Pos = shakmaty::variant::ThreeCheck;
     type Board = position::Position<position::ThreeChecks>;
-    type Aid = ();
+    type Aid = crate::dfpn::Networked<position::ThreeChecks>;
     const NAME: &'static str = "3check";
+    const HISTORY: bool = true;
+    const GROUP: Option<u32> = Some(QUIET);
+    const SHORTCUT: bool = true;
 }
 
 impl Networks for variant::ThreeCheck {
@@ -504,12 +604,16 @@ impl Networks for variant::ThreeCheck {
 
 /// Crazyhouse by Lichess's rules: the pieces in hand, and which pieces on
 /// the board were promoted, are part of a position, and of its key and its
-/// FEN. Searched on provari's own board (`position`).
+/// FEN. Searched on provari's own board (`position`), holding non-checking
+/// moves and quiet drops in a group.
 impl Rules for variant::Crazyhouse {
     type Pos = shakmaty::variant::Crazyhouse;
     type Board = position::Position<position::Crazy>;
-    type Aid = ();
+    type Aid = crate::dfpn::Networked<position::Crazy>;
     const NAME: &'static str = "crazyhouse";
+    const HISTORY: bool = true;
+    const GROUP: Option<u32> = Some(QUIET);
+    const SHORTCUT: bool = true;
 }
 
 impl Networks for variant::Crazyhouse {
@@ -517,37 +621,18 @@ impl Networks for variant::Crazyhouse {
 }
 
 /// A game of the layer that varifish has a network for, read whole by the
-/// network of its kind (`nnue::Inputs`), and whose rules keep the layer's
-/// defaults: the same game guided by it is `variant::Guided` of it.
-pub trait Networks: Rules<Aid = ()> {
-    type Kind: crate::nnue::Inputs<Shakmaty = Self::Pos>;
-}
-
-/// A game guided by its network: its rules, with the guide as its aid
-/// (`dfpn::Networked`). Every function of the rules is the layer's default,
-/// as the game's are.
-impl<G: Networks> Rules for variant::Guided<G> {
-    type Pos = G::Pos;
-    type Board = position::Position<G::Kind>;
-    type Aid = crate::dfpn::Networked<G::Kind>;
-    const NAME: &'static str = G::NAME;
-    const EPSILON: u32 = G::EPSILON;
-    const DROPS_SHORT: bool = G::DROPS_SHORT;
-    const HISTORY: bool = G::HISTORY;
-    const GROUP: Option<u32> = G::GROUP;
-    const SHORTCUT: bool = G::SHORTCUT;
-    const CHESS960: bool = G::CHESS960;
-
-    fn status(root: &Self::Pos, attacker: Color) -> Status {
-        G::status(root, attacker)
-    }
+/// network of its kind (`nnue::Evaluated`).
+pub trait Networks:
+    Rules<Board = position::Position<Self::Kind>, Aid = crate::dfpn::Networked<Self::Kind>>
+{
+    type Kind: crate::nnue::Evaluated<Shakmaty = Self::Pos>;
 }
 
 /// Antichess by Lichess's rules (`Game`'s notes on its position). Searched
 /// on provari's own board (`position`), guided by varifish's network for it
 /// and settled by tolius's tables where the search is given them
 /// (`antichess::aid`).
-impl Rules for variant::AntichessLayer {
+impl Rules for variant::Antichess {
     type Pos = shakmaty::variant::Antichess;
     type Board = position::Position<position::Anti>;
     type Aid = crate::antichess::aid::Aids;
@@ -669,144 +754,6 @@ pub fn parse_uci<P: Position>(pos: &P, text: &str) -> Result<shakmaty::Move, Str
         .map_err(|_| format!("{text} is not legal in {}", fen(pos)))
 }
 
-/// A position as the search plays it: shakmaty's, with its key (`key`), which
-/// each move updates (`child_key`).
-#[derive(Clone)]
-pub struct Board<P> {
-    pub pos: P,
-    pub key: u64,
-}
-
-impl<P: Position + Clone> Board<P> {
-    pub fn new(pos: P) -> Board<P> {
-        let key = key(&pos);
-        Board { pos, key }
-    }
-
-    /// The shakmaty move a 16-bit one stands for, legal or not.
-    pub fn to_shakmaty(&self, m: Move) -> shakmaty::Move {
-        let (from, to) = (m.from(), m.to());
-        if let Some(role) = m.dropped() {
-            return shakmaty::Move::Put { role, to };
-        }
-        if m.is_en_passant() {
-            return shakmaty::Move::EnPassant { from, to };
-        }
-        if m.is_castle() {
-            return shakmaty::Move::Castle {
-                king: from,
-                rook: to,
-            };
-        }
-        let board = self.pos.board();
-        shakmaty::Move::Normal {
-            role: board.role_at(from).unwrap_or(Role::Pawn),
-            from,
-            capture: board.role_at(to),
-            to,
-            promotion: m.promotion(),
-        }
-    }
-
-    /// The position after a shakmaty move, legal here, with its key.
-    pub fn after(&self, m: shakmaty::Move) -> Board<P> {
-        let key = child_key(&self.pos, self.key, m);
-        let mut pos = self.pos.clone();
-        pos.play_unchecked(m);
-        Board { pos, key }
-    }
-}
-
-impl<P: Game> crate::dfpn::Board for Board<P> {
-    fn hash(&self) -> u64 {
-        self.key
-    }
-
-    fn halfmoves(&self) -> u32 {
-        counter(&self.pos)
-    }
-
-    fn turn(&self) -> Color {
-        self.pos.turn()
-    }
-
-    fn play(&self, m: Move) -> Board<P> {
-        self.after(self.to_shakmaty(m))
-    }
-
-    fn play_known(&self, m: Move, key: u64) -> Board<P> {
-        let mut pos = self.pos.clone();
-        pos.play_unchecked(self.to_shakmaty(m));
-        Board { pos, key }
-    }
-
-    fn pieces(&self) -> u32 {
-        self.pos.board().occupied().count() as u32
-    }
-
-    fn uci(&self, m: Move) -> String {
-        uci(self.to_shakmaty(m))
-    }
-
-    fn piece_to(&self, m: Move) -> usize {
-        let role = m
-            .dropped()
-            .or_else(|| self.pos.board().role_at(m.from()))
-            .map_or(0, |role| role as usize);
-        role * 64 + m.to() as usize
-    }
-}
-
-impl<P: Game> Play<P> for Board<P> {
-    type Move = shakmaty::Move;
-    type Mover<'a> = ();
-
-    fn of(root: &P) -> Board<P> {
-        Board::new(root.clone())
-    }
-
-    fn mover(&self) {}
-
-    fn each_move(
-        &self,
-        _: &(),
-        mut take: impl FnMut(Move) -> Take,
-        mut each: impl FnMut(shakmaty::Move, u64, bool),
-    ) -> u32 {
-        let mut counted = 0;
-        for &m in &self.pos.legal_moves() {
-            match take(packed(m)) {
-                Take::List => each(m, child_key(&self.pos, self.key, m), m.is_zeroing()),
-                Take::Count => counted += 1,
-                Take::Skip => {}
-            }
-        }
-        counted
-    }
-
-    fn packed(m: shakmaty::Move) -> Move {
-        packed(m)
-    }
-
-    fn after(&self, m: shakmaty::Move, key: u64) -> Board<P> {
-        let mut pos = self.pos.clone();
-        pos.play_unchecked(m);
-        Board { pos, key }
-    }
-
-    fn moves(&self) -> usize {
-        self.pos.legal_moves().len()
-    }
-
-    fn ending(&self, moves: usize) -> Ending {
-        ending(&self.pos, moves)
-    }
-
-    fn cannot_win(&self, color: Color) -> bool {
-        self.pos.cannot_win(color)
-    }
-}
-
 impl<K: position::Kind> Play<K::Shakmaty> for position::Position<K> {
     type Move = position::Listed<K>;
     type Mover<'a> = K::Mover<'a>;
@@ -818,6 +765,11 @@ impl<K: position::Kind> Play<K::Shakmaty> for position::Position<K> {
     #[inline(always)]
     fn mover(&self) -> K::Mover<'_> {
         position::Movers::of(self)
+    }
+
+    #[inline(always)]
+    fn mover_for(&self, attacking: bool, need_plain: bool) -> K::Mover<'_> {
+        position::Movers::of_for(self, attacking, need_plain)
     }
 
     #[inline(always)]
@@ -889,7 +841,10 @@ mod tests {
     use shakmaty::variant::{Antichess, Crazyhouse, ThreeCheck};
     use shakmaty::{Chess, Color, FromSetup, Position, Role, Square};
 
-    use super::{Board, Ending, Game, child_key, counter, ending, fen, key, packed, parse_fen};
+    use super::{
+        Ending, Game, child_key, counter, ending, fen, key, packed, parse_fen,
+        position::{Anti, Crazy, Position as FastPosition, Standard, ThreeChecks},
+    };
     use crate::board::Move;
 
     /// A position's moves, picked by a seed from one playout to the next.
@@ -940,12 +895,14 @@ mod tests {
         for start in [START, BUSY] {
             for seed in 1..=40 {
                 playout(start, seed, 120, |pos: &Chess| {
-                    let board = Board::new(pos.clone());
+                    let fast = FastPosition::<Standard>::of(pos);
                     for &m in &pos.legal_moves() {
                         let short = packed(m);
-                        assert_eq!(board.to_shakmaty(short), m, "{}", fen(pos));
-                        let after = crate::dfpn::Board::play(&board, short);
-                        assert_eq!(after.key, key(&after.pos));
+                        assert_eq!(fast.to_shakmaty(short), m, "{}", fen(pos));
+                        let after = fast.play(short);
+                        let mut expected = pos.clone();
+                        expected.play_unchecked(m);
+                        assert_eq!(after.key(), key(&expected));
                         kinds[0] |= short.is_castle();
                         kinds[1] |= short.is_en_passant();
                         kinds[2] |= short.promotion().is_some();
@@ -1001,12 +958,14 @@ mod tests {
         for start in [START, BUSY] {
             for seed in 1..=40 {
                 playout(start, seed, 120, |pos: &ThreeCheck| {
-                    let board = Board::new(pos.clone());
+                    let parent = key(pos);
+                    let fast = FastPosition::<ThreeChecks>::of(pos);
                     for &m in &pos.legal_moves() {
-                        let after = board.after(m);
-                        assert_eq!(after.key, key(&after.pos), "{}", fen(pos));
-                        assert_eq!(board.to_shakmaty(packed(m)), m, "{}", fen(pos));
-                        given += u32::from(after.pos.is_check());
+                        let mut after = pos.clone();
+                        after.play_unchecked(m);
+                        assert_eq!(child_key(pos, parent, m), key(&after), "{}", fen(pos));
+                        assert_eq!(fast.to_shakmaty(packed(m)), m, "{}", fen(pos));
+                        given += u32::from(after.is_check());
                     }
                 });
             }
@@ -1014,8 +973,9 @@ mod tests {
         assert!(given > 100, "{given}");
         // The check Ra8 is White's third from one position and not the other.
         let stands = |pos: &ThreeCheck| {
-            let after = Board::new(pos.clone()).after(super::parse_uci(pos, "a1a8").unwrap());
-            ending(&after.pos, after.pos.legal_moves().len())
+            let mut after = pos.clone();
+            after.play_unchecked(super::parse_uci(pos, "a1a8").unwrap());
+            ending(&after, after.legal_moves().len())
         };
         assert_eq!(stands(&one), Ending::Won(Color::White));
         assert_eq!(stands(&two), Ending::Open);
@@ -1065,14 +1025,17 @@ mod tests {
         for (start, seeds) in [(START, 60), (BUSY, 60)] {
             for seed in 1..=seeds {
                 playout(start, seed, 160, |pos: &Crazyhouse| {
-                    let board = Board::new(pos.clone());
+                    let parent = key(pos);
+                    let fast = FastPosition::<Crazy>::of(pos);
                     for &m in &pos.legal_moves() {
                         let short = packed(m);
-                        assert_eq!(board.to_shakmaty(short), m, "{}", fen(pos));
+                        assert_eq!(fast.to_shakmaty(short), m, "{}", fen(pos));
                         assert!(short.bits() != 0 && short.bits() < 1 << 15);
-                        let after = crate::dfpn::Board::play(&board, short);
-                        assert_eq!(after.key, key(&after.pos), "{}", fen(pos));
-                        assert_eq!(after.key, child_key(pos, board.key, m));
+                        let after = fast.play(short);
+                        let mut expected = pos.clone();
+                        expected.play_unchecked(m);
+                        assert_eq!(after.key(), key(&expected), "{}", fen(pos));
+                        assert_eq!(after.key(), child_key(pos, parent, m));
                         if let shakmaty::Move::Put { role, .. } = m {
                             assert_eq!(short.dropped(), Some(role));
                             drops += 1;
@@ -1086,9 +1049,10 @@ mod tests {
         }
         assert!(drops > 1000 && roles == [true; 5], "{drops} {roles:?}");
         // A drop mates on the back rank.
-        let mated = Board::new(rook.clone()).after(super::parse_uci(&rook, "R@e8").unwrap());
+        let mut mated = rook.clone();
+        mated.play_unchecked(super::parse_uci(&rook, "R@e8").unwrap());
         assert_eq!(
-            ending(&mated.pos, mated.pos.legal_moves().len()),
+            ending(&mated, mated.legal_moves().len()),
             Ending::Won(Color::White)
         );
     }
@@ -1105,19 +1069,22 @@ mod tests {
         let (mut kings, mut passing, mut taken) = (0, 0, 0);
         for seed in 1..=60 {
             playout(START, seed, 300, |pos: &Antichess| {
-                let board = Board::new(pos.clone());
+                let parent = key(pos);
+                let fast = FastPosition::<Anti>::of(pos);
                 let legal = pos.legal_moves();
                 // A capture is forced.
                 let captures = legal.iter().filter(|m| m.is_capture()).count();
                 assert!(captures == 0 || captures == legal.len(), "{}", fen(pos));
                 for &m in &legal {
                     let short = packed(m);
-                    assert_eq!(board.to_shakmaty(short), m, "{}", fen(pos));
+                    assert_eq!(fast.to_shakmaty(short), m, "{}", fen(pos));
                     assert!(short.bits() != 0 && short.bits() < 1 << 15);
                     assert_eq!(short.dropped(), None);
-                    let after = crate::dfpn::Board::play(&board, short);
-                    assert_eq!(after.key, key(&after.pos), "{}", fen(pos));
-                    assert_eq!(after.key, child_key(pos, board.key, m));
+                    let after = fast.play(short);
+                    let mut expected = pos.clone();
+                    expected.play_unchecked(m);
+                    assert_eq!(after.key(), key(&expected), "{}", fen(pos));
+                    assert_eq!(after.key(), child_key(pos, parent, m));
                     kings += u32::from(m.promotion() == Some(Role::King));
                     passing += u32::from(m.is_en_passant());
                     taken += u32::from(m.is_capture());

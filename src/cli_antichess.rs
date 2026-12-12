@@ -1,38 +1,21 @@
-//! `--variant antichess`: provari's commands for Antichess under Lichess's
-//! rules, White's wins within a number of White moves
-//! (`provari::antichess`).
+//! Antichess's own commands (`--features antichess`): `serve` and
+//! `unpack-tables` under `--variant antichess` (`provari::antichess`).
 //!
-//! `prove FEN` searches one position and prints its result as a line of
-//! JSON; `bench POSITIONS.jsonl --out RESULTS.jsonl` searches each position
-//! of a JSON-lines file (its `id`, `fen` and optional `most`), `--workers` at
-//! a time, and appends a result line for each, skipping ids already there.
-//! Each worker keeps its memory, `--memory MB` (256 by default), of which
-//! `--table MB` is the table (a quarter by default) and the rest the proofs,
-//! and forgets what a search learned before the next, unless `--share` keeps
-//! it until the proofs fill half their room. `--threads N` searches each
-//! position with N threads that share that memory: they find the same wins
-//! and refutations as one thread, by other trees, so their nodes, the win's
-//! length within `--most` and its proof may differ from run to run.
-//! `--most N` (100 by default, a bench line's own `most` first), `--nodes N`
-//! and `--seconds S` bound each search; with neither budget a search runs
-//! until it ends or its memory fills. `--network FILE` guides the search by
-//! varifish's Antichess network, or Fairy-Stockfish's, and `--tablebases DIR` settles
-//! positions of four pieces or fewer from tolius's tables, the whole set of
-//! `.an0` files in `DIR`, whose unpacked blocks take at most
-//! `--tablebase-memory MB` (2048 by default). `--proofs PATH` writes proofs
-//! in the format every game shares (`chess::format`, `FORMAT.md`): a file
-//! for `prove`, a folder for `bench`, one `ID.pvr` a position, which
-//! `provari check` checks as any game's.
-//!
-//! `serve` keeps one search's memory and answers each JSON line of its
-//! standard input with one on its standard output, so that a driver can
-//! choose each position as the last ones come back: a line
-//! has the `id`, `fen` and `most` of a bench line, and may give `nodes` and
-//! `seconds` for its budget and `proof` for the file of its proof.
+//! `serve` keeps one search's memory (`--memory MB`, 256 by default; `--table
+//! MB` is the table, a quarter by default, and the rest the proofs) and
+//! answers each JSON line of its standard input with one on its standard
+//! output, so that a driver can choose each position as the last ones come
+//! back: a line has `id`, `fen` and optional `most` (100 by default), and may
+//! give `nodes` and `seconds` for its budget and `proof` for the file of its
+//! proof. Each search forgets what earlier searches learned unless `--share`
+//! keeps it until the proofs fill half their room. `--threads N` searches each
+//! position with N threads sharing that memory. `--network FILE` guides the
+//! search by varifish's Antichess network or Fairy-Stockfish's, and
+//! `--tablebases DIR[:DIR]` opens tolius's `.an0` tables (`--tablebase-memory
+//! MB`, 2048 by default) and/or Lichess's Antichess Syzygy WDL/DTZ tables.
 //! `unpack-tables PACKED PLAIN` writes the tables of `PACKED` unpacked into
 //! the new folder `PLAIN`, which `--tablebases` then reads in place.
 
-use std::fs;
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::time::Instant;
@@ -44,17 +27,20 @@ use provari::antichess::aid::Guide as Network;
 use provari::antichess::search::{
     DEFAULT_MEMORY_MB, DEFAULT_MOST, Dfpn, limits, most, root, search_next,
 };
-use provari::antichess::tablebases::{self, Tablebases, WHOLE_SET};
-use provari::variant::AntichessLayer;
+use provari::antichess::tablebases::{self, Tablebases};
 
 use super::Options;
+use super::cli_chess::antichess::Opened;
 
 /// What a search takes from the options, once for the whole run.
 struct Inputs {
     network: Option<&'static Network>,
-    tablebases: Option<Tablebases>,
+    tablebases: Opened,
+    tablebase_wins: bool,
+    tablebase_playout: Option<u32>,
     /// The table's and the proofs' MB.
     memory: (usize, usize),
+    seed: u64,
 }
 
 impl Inputs {
@@ -65,26 +51,7 @@ impl Inputs {
             Some(path) => Some(&*Box::leak(Box::new(Network::load(path)?))),
             None => None,
         };
-        let tablebases = match &options.tablebases {
-            Some(dir) => {
-                let tables = Tablebases::open(dir)?;
-                if tables.count < WHOLE_SET {
-                    return Err(format!(
-                        "{} holds {} of the {WHOLE_SET} tablebases",
-                        dir.display(),
-                        tables.count
-                    ));
-                }
-                if let Some(mb) = options.tablebase_memory {
-                    tables.keep(mb.saturating_mul(1 << 20));
-                }
-                Some(tables)
-            }
-            None if options.tablebase_memory.is_some() => {
-                return Err("--tablebase-memory needs --tablebases".into());
-            }
-            None => None,
-        };
+        let tablebases = super::cli_chess::antichess::open_tablebases(options)?;
         let total = options.memory.unwrap_or(DEFAULT_MEMORY_MB);
         let table = options.table.unwrap_or(total / 4);
         if table == 0 || table >= total {
@@ -96,20 +63,30 @@ impl Inputs {
         Ok(Inputs {
             network,
             tablebases,
+            tablebase_wins: options.tablebase_wins,
+            tablebase_playout: options.tablebase_playout,
             memory: (table, total - table),
+            seed: options.seed,
         })
     }
 
     /// A worker's search.
-    fn dfpn(&self, threads: usize) -> Dfpn {
+    fn dfpn(self, threads: usize) -> Dfpn {
         let (table, proofs) = self.memory;
-        let mut dfpn = Dfpn::with_threads::<AntichessLayer>(table, proofs, threads);
+        let mut dfpn = Dfpn::with_threads(table, proofs, threads);
         if let Some(network) = self.network {
             dfpn.set_network(network);
         }
-        if let Some(tables) = self.tablebases {
+        if let Some(tables) = self.tablebases.dtw {
             dfpn.set_tablebases(tables);
         }
+        if let Some(syzygy) = self.tablebases.syzygy {
+            // Only `serve` keeps one search for the entire process.
+            dfpn.set_syzygy(Box::leak(Box::new(syzygy)));
+        }
+        dfpn.set_tablebase_wins(self.tablebase_wins);
+        dfpn.set_tablebase_playout(self.tablebase_playout);
+        dfpn.set_seed(self.seed);
         dfpn
     }
 
@@ -123,9 +100,9 @@ impl Inputs {
 fn refuse_atomic_options(options: &Options) -> Result<(), String> {
     let given = [
         ("--attacker", options.attacker.is_some()),
-        ("--seed", options.seed != 0),
         ("--model", options.model.is_some()),
         ("--guide", options.guide.is_some()),
+        ("--objective", options.objective.is_some()),
         ("--shorten", options.shorten),
         ("--progress", options.progress.is_some()),
         ("--drop-mates-at", options.drop_mates_at.is_some()),
@@ -148,78 +125,6 @@ fn bound(own: &Value, options: &Options) -> Result<u32, String> {
             .ok_or_else(|| format!("most {raw} is not a number of moves"))
             .and_then(most),
     }
-}
-
-/// `provari prove FEN --variant antichess`: whether it printed a result.
-pub fn prove(fen: &str, options: &Options) -> Result<bool, String> {
-    if options.workers > 1 || options.out.is_some() {
-        return Err("--workers and --out are for bench".into());
-    }
-    if options.share {
-        return Err("--share is for bench".into());
-    }
-    let inputs = Inputs::open(options)?;
-    options.check_memory_mb(inputs.total_mb(), 1)?;
-    let pos = root(fen)?;
-    let most = bound(&Value::Null, options)?;
-    let result = std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .stack_size(STACK)
-            .spawn_scoped(scope, || -> Result<Value, String> {
-                let mut dfpn = inputs.dfpn(options.threads);
-                let (result, proof) = search_next(&mut dfpn, &pos, most, false, || {
-                    limits(options.nodes, options.seconds)
-                });
-                if let (Some(path), Some(proof)) = (&options.proofs, &proof) {
-                    provari::chess::format::save(path, &proof.bytes)?;
-                }
-                Ok(result)
-            })
-            .expect("cannot start the search")
-            .join()
-            .expect("the search failed")
-    })?;
-    println!("{result}");
-    Ok(result.get("error").is_none())
-}
-
-/// `provari bench POSITIONS.jsonl --variant antichess --out RESULTS.jsonl`.
-pub fn bench(free: &[String], options: &Options) -> Result<(), String> {
-    let inputs = Inputs::open(options)?;
-    options.check_memory_mb(inputs.total_mb(), options.workers)?;
-    if let Some(dir) = &options.proofs {
-        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    // Each worker's search, its memory had once.
-    let start = || None;
-    super::each_with(
-        free,
-        options,
-        "id",
-        start,
-        |kept: &mut Option<Dfpn>, position| {
-            let id = position["id"].as_str().unwrap_or_default();
-            let searched = (|| -> Result<Value, String> {
-                let fen = position["fen"].as_str().ok_or("no fen")?;
-                let pos = root(fen)?;
-                let most = bound(&position["most"], options)?;
-                let dfpn = kept.get_or_insert_with(|| inputs.dfpn(options.threads));
-                let (mut result, proof) = search_next(dfpn, &pos, most, options.share, || {
-                    limits(options.nodes, options.seconds)
-                });
-                if let (Some(dir), Some(proof)) = (&options.proofs, &proof) {
-                    let path = dir.join(format!("{id}.{}", provari::chess::format::EXTENSION));
-                    provari::chess::format::save(&path, &proof.bytes)?;
-                    result["proof"] = json!(path.display().to_string());
-                }
-                Ok(result)
-            })();
-            let mut result = searched.unwrap_or_else(|error| json!({ "error": error }));
-            result["id"] = json!(id);
-            result["variant"] = json!("antichess");
-            vec![result]
-        },
-    )
 }
 
 /// `provari serve --variant antichess`: answers each line of the standard

@@ -24,19 +24,18 @@
 //! their work. A proof records its length in attacker moves and the highest
 //! counter it holds at, and only a proof that is shorter or holds further
 //! joins it, so lengths shrink along every line of a proof and none can repeat
-//! a position. A position may so keep a short proof up to a low counter and a
-//! longer one, with another move, up to a higher one; a proof's walk that
-//! would write both writes the one that holds furthest instead (`kept_proof`),
-//! as the format lets no two moves of a position link positions in a circle.
-//! Proofs that come out the same whenever worked out again are not kept; when
+//! a position. Proofs that come out the same whenever worked out again are not
+//! kept; when
 //! the kept ones fill their memory, the mates in one go too, and each time
 //! they fill after that, every proof of at most two moves (`drop_short`): the
 //! search then works one out again where it needs it, and stops only once the
 //! longer proofs alone fill the memory. Repeating a position of the current
 //! line, the 50-move limit, and stalemate count as draws. A refutation that
-//! relies on a repetition applies only while the repeated position is on the
-//! line, and one that relies on the 50-move limit only from the same counter
-//! upward.
+//! relies on a single repeated ancestor applies while that ancestor is on the
+//! line; one that relies on more than one distinct ancestor is never cached in
+//! the table until unwinding clears its cycle dependency (avoiding Graph
+//! History Interaction false refutations), and one that relies on the 50-move
+//! limit applies only from the same counter upward.
 //!
 //! A search may be limited to wins in at most so many attacker moves. Proofs
 //! know their lengths, so one counts wherever it fits the moves left; the
@@ -127,10 +126,11 @@ const REFRESH_AFTER: u64 = 16;
 
 mod atomic;
 pub mod chess;
-mod guide;
+pub(crate) mod guide;
 mod network;
 
 pub use atomic::Guide;
+pub use guide::GuideStep;
 pub use network::Networked;
 
 /// What the search needs of a variant's board: its own board, built for
@@ -266,18 +266,26 @@ pub struct Value {
     /// For a refutation: the depth on the line of the earliest repeated
     /// position it relies on, or `ANY_LINE`.
     cycle: u32,
+    /// For a refutation: whether it relies on more than one distinct ancestor
+    /// on the line (such refutations are never cached in the table).
+    multi_cycle: bool,
     /// For a refutation: whether it relies on the 50-move limit.
     fifty: bool,
 }
 
 impl Value {
-    const WON: Value = Value::open(WON);
-    const DRAWN: Value = Value::open(LOST);
+    pub(crate) const WON: Value = Value::open(WON);
+    pub(crate) const DRAWN: Value = Value::open(LOST);
+    pub(crate) const DRAWN_FIFTY: Value = Value {
+        fifty: true,
+        ..Value::DRAWN
+    };
 
     const fn open(numbers: Numbers) -> Value {
         Value {
             numbers,
             cycle: ANY_LINE,
+            multi_cycle: false,
             fifty: false,
         }
     }
@@ -389,18 +397,32 @@ struct Settings<'a, V: Rules> {
     limit: u64,
     drop_mates_at: usize,
     most: Option<u32>,
+    /// Whether tablebase wins are played out (`true` by default: distance to
+    /// mate; `false` under `--tablebase-wins`).
     exact: bool,
+    /// Optional piece-count cap for DTZ-guided mate playout (`None` = all
+    /// loaded DTZ pieces, `Some(0)` = disabled).
+    playout_pieces: Option<u32>,
     root_attacking: bool,
 }
 
-// By hand, as a derive would ask the variant itself to be `Copy`.
+// By hand, as a derive would ask the variant itself to be `Clone`.
 impl<V: Rules> Clone for Settings<'_, V> {
     fn clone(&self) -> Self {
-        *self
+        Settings {
+            attacker: self.attacker,
+            variant: self.variant.clone(),
+            deadline: self.deadline,
+            stop: self.stop,
+            limit: self.limit,
+            drop_mates_at: self.drop_mates_at,
+            most: self.most,
+            exact: self.exact,
+            playout_pieces: self.playout_pieces,
+            root_attacking: self.root_attacking,
+        }
     }
 }
-
-impl<V: Rules> Copy for Settings<'_, V> {}
 
 pub struct Dfpn<'a, V: Rules = variant::Atomic> {
     attacker: Color,
@@ -455,9 +477,13 @@ pub struct Dfpn<'a, V: Rules = variant::Atomic> {
     /// The perturbation's seed, spread over all bits; 0 for none.
     seed: u64,
     /// The most attacker moves a win may take, if limited.
-    most: Option<u32>,
-    /// Whether tablebase wins are played out (`set_exact`).
+    pub(crate) most: Option<u32>,
+    /// Whether tablebase wins are played out (`true` by default: distance to
+    /// mate; `false` under `--tablebase-wins`).
     exact: bool,
+    /// Optional piece-count cap for DTZ-guided mate playout (`None` = all
+    /// loaded DTZ pieces, `Some(0)` = disabled).
+    playout_pieces: Option<u32>,
     /// Whether the attacker is to move at the root, which tells the line's
     /// attacker moves from its plies.
     root_attacking: bool,
@@ -498,7 +524,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         let store = Store {
             table: Table::new(table_mb, shared)?,
             proofs: Proofs::new(proofs_mb, shared)?,
-            mates_kept: AtomicBool::new(true),
+            mates_kept: AtomicBool::new(V::DROPS_SHORT),
             threads,
             nodes: AtomicU64::new(0),
             stop: AtomicBool::new(false),
@@ -517,7 +543,8 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             limit: u64::MAX,
             drop_mates_at: usize::MAX,
             most: None,
-            exact: false,
+            exact: true,
+            playout_pieces: None,
             root_attacking: true,
         };
         Ok(Dfpn::with_store(Arc::new(store), settings))
@@ -554,6 +581,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             seed: 0,
             most: settings.most,
             exact: settings.exact,
+            playout_pieces: settings.playout_pieces,
             root_attacking: settings.root_attacking,
             nodes: 0,
             stopped: false,
@@ -580,6 +608,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             drop_mates_at: self.drop_mates_at,
             most: self.most,
             exact: self.exact,
+            playout_pieces: self.playout_pieces,
             root_attacking: self.root_attacking,
         }
     }
@@ -592,6 +621,18 @@ impl<'a, V: Rules> Dfpn<'a, V> {
     /// The side whose win the search looks for.
     pub fn attacker(&self) -> Color {
         self.attacker
+    }
+
+    /// The current depth in plies below the root.
+    #[inline(always)]
+    pub(crate) fn depth(&self) -> usize {
+        self.path.len()
+    }
+
+    /// The spread perturbation seed, or 0 for none.
+    #[inline(always)]
+    pub(crate) fn seed(&self) -> u64 {
+        self.seed
     }
 
     /// Perturbs the search: each position's step moves by up to 1% either
@@ -624,10 +665,33 @@ impl<'a, V: Rules> Dfpn<'a, V> {
     }
 
     /// Plays tablebase wins out rather than count them as won where they are
-    /// reached, so that every line of a win ends in a mate or an explosion
-    /// and its length is exact, as `go mate` asks; the tables still refute.
+    /// reached, so that every line of a win ends in a mate or variant win and
+    /// proofs check without tablebases (the default).
     pub fn set_exact(&mut self) {
         self.exact = true;
+    }
+
+    /// Controls whether verified tablebase wins at zeroing boundaries
+    /// (`halfmoves == 0`) stop the search immediately as terminal leaves
+    /// (`--tablebase-wins`). Off by default (distance to mate).
+    pub fn set_tablebase_wins(&mut self, enable: bool) {
+        self.exact = !enable;
+    }
+
+    /// Whether verified tablebase wins stop the search immediately.
+    pub fn tablebase_wins(&self) -> bool {
+        !self.exact
+    }
+
+    /// Caps DTZ-guided mate playout at `max_pieces` (`None` = all loaded DTZ
+    /// piece counts, `Some(0)` = disabled).
+    pub fn set_tablebase_playout(&mut self, max_pieces: Option<u32>) {
+        self.playout_pieces = max_pieces;
+    }
+
+    /// The piece-count cap for DTZ-guided mate playout (`None` = all loaded).
+    pub fn tablebase_playout(&self) -> Option<u32> {
+        self.playout_pieces
     }
 
     /// Prints a progress line every `every` (see `report`), keeping the
@@ -720,7 +784,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             let mut helpers = Vec::new();
             for thread in 1..store.threads {
                 let part = Part::new(&store);
-                let (shared, seed) = (Arc::clone(&store), self.seed);
+                let (shared, seed, settings) = (Arc::clone(&store), self.seed, settings.clone());
                 let helper = std::thread::Builder::new().stack_size(crate::STACK);
                 // A thread that cannot start drops its part: the others search
                 // without it.
@@ -797,7 +861,16 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         mut improved: impl FnMut(&Self, u32),
     ) -> Shortening {
         let mut passes = 0;
-        while length > 1 {
+        <V::Aid as crate::chess::Aid<V>>::set_shortening(&mut self.var.aid, true);
+        let outcome = loop {
+            if length <= 1 {
+                // No win is shorter than one move.
+                break Shortening {
+                    length,
+                    passes,
+                    shortest: true,
+                };
+            }
             self.set_most(length - 1);
             passes += 1;
             match self.solve(root) {
@@ -809,43 +882,16 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                     let shortest = !self.stopped
                         && !self.full
                         && self.root_numbers.is_some_and(|(_, disproof)| disproof == 0);
-                    return Shortening {
+                    break Shortening {
                         length,
                         passes,
                         shortest,
                     };
                 }
             }
-        }
-        // No win is shorter than one move.
-        Shortening {
-            length,
-            passes,
-            shortest: true,
-        }
-    }
-
-    /// A position's kept proof for a walk at this counter: the shortest that
-    /// holds there, or with `furthest` the one that holds at the highest
-    /// counter. A position proven at a low counter and again, by a longer
-    /// proof with another move, at a higher one keeps both, and a walk that
-    /// meets it at both counters writes both moves when it takes the shortest
-    /// each time: every line it walks then shrinks, but the two moves of one
-    /// position with the two of another can link them in a circle, which the
-    /// format forbids, as it compares positions without their counters
-    /// (FORMAT.md). The proof that holds furthest is the same at every
-    /// counter, so a walk that takes it writes one move a position; and the
-    /// positions its defences reach hold further still, or come after a
-    /// capture or pawn move, so its lines end.
-    fn kept_proof(&self, hash: u64, counter: u32, furthest: bool) -> Option<Proof> {
-        let mut proof = self.proof_at(hash, counter)?;
-        while furthest
-            && proof.limit < LAST
-            && let Some(further) = self.proofs().get(hash, proof.limit + 1)
-        {
-            proof = further;
-        }
-        Some(proof)
+        };
+        <V::Aid as crate::chess::Aid<V>>::set_shortening(&mut self.var.aid, false);
+        outcome
     }
 
     /// Forgets everything the search has learned, its table and its proofs,
@@ -855,7 +901,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         let store = Arc::get_mut(&mut self.store).expect("no thread searches between solves");
         store.table.clear();
         store.proofs.clear();
-        *store.mates_kept.get_mut() = true;
+        *store.mates_kept.get_mut() = V::DROPS_SHORT;
         *store.full.get_mut() = false;
         *store.short_drops.get_mut() = 0;
         *lock(&store.mates_dropped) = None;
@@ -875,6 +921,9 @@ impl<'a, V: Rules> Dfpn<'a, V> {
     /// Has the proofs drop their mates in one once they hold this share of
     /// their room, rather than when they fill: for tests of the search after.
     pub fn set_drop_mates_at(&mut self, share: f64) {
+        if !V::DROPS_SHORT {
+            return;
+        }
         self.drop_mates_at = (self.proofs().room() as f64 * share) as usize;
         if self.drop_mates_at == 0 {
             self.drop_mates();
@@ -892,6 +941,25 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         self.store.short_drops.load(Relaxed)
     }
 
+    /// Checks wall-clock deadline, node limit, and external stop flag right
+    /// away (used inside DTZ playouts where each node is heavier than a normal
+    /// df-pn expansion).
+    #[inline]
+    pub(crate) fn check_deadline(&mut self) -> bool {
+        if self.stopped {
+            return true;
+        }
+        if self.nodes >= self.limit
+            || self.stop.is_some_and(|stop| stop.load(Relaxed))
+            || self.store.stop.load(Relaxed)
+            || Instant::now() >= self.deadline
+        {
+            self.stopped = true;
+            return true;
+        }
+        false
+    }
+
     fn mid(&mut self, pos: &V::Board, proof_limit: u32, disproof_limit: u32) -> Value {
         let start = self.nodes;
         let hash = pos.hash();
@@ -901,12 +969,6 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         // limits, since its parent looked.
         if self.proof_within(hash, counter, remaining).is_some() {
             return Value::WON;
-        }
-        // Out of attacker moves, the attacker to move has lost to the limit.
-        // The defender to move may still lose at once, as an Antichess
-        // defence can; Atomic's are settled where they are scored.
-        if remaining == 0 && pos.turn() == self.attacker {
-            return Value::DRAWN;
         }
         let key = self.key(hash, remaining);
         let known = self.lookup(key, counter, |m| V::mates_with(self, pos, m));
@@ -924,6 +986,19 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         self.tick();
         let attacking = pos.turn() == self.attacker;
         let level = self.path.len();
+        if known.is_none()
+            && <V::Aid as crate::chess::Aid<V>>::SETTLES
+            && let Some(value) = <V::Aid as crate::chess::Aid<V>>::settle(
+                self, pos, hash, attacking, remaining, level,
+            )
+        {
+            return self.settle(key, counter, value, 1);
+        }
+        // A tablebase win at the root costs no moves. Only after probing
+        // it does the attacker need a move. A defender can still play.
+        if remaining == 0 && attacking {
+            return Value::DRAWN;
+        }
         if self.buffers.len() <= level {
             self.buffers.resize_with(level + 1, Vec::new);
         }
@@ -952,9 +1027,9 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         let mut read = self.nodes;
         let (value, best) = loop {
             let (value, best, second) = if !self.together {
-                combine(&children, attacking, |_, deciding| deciding)
+                combine(&children, attacking, depth, |_, deciding| deciding)
             } else {
-                combine(&children, attacking, |child, deciding| {
+                combine(&children, attacking, depth, |child, deciding| {
                     self.crowded(child, deciding)
                 })
             };
@@ -1022,15 +1097,9 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         if V::HISTORY && !attacking && value.numbers.disproof == 0 {
             self.credit(pos, children[best].m, false);
         }
-        // Repeating this position, or one after it, refutes it on any line.
-        let value = if value.cycle >= depth {
-            Value {
-                cycle: ANY_LINE,
-                ..value
-            }
-        } else {
-            value
-        };
+        // `combine` already clears cycle dependencies at or below `depth`.
+        debug_assert!(value.cycle == ANY_LINE || value.cycle < depth);
+        debug_assert!(value.cycle != ANY_LINE || !value.multi_cycle);
         if let Some(first) = opened
             && value.numbers.proof != 0
             && !self.stopped
@@ -1066,7 +1135,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                     || V::recomputed(self, pos).is_some(),
                 "a win without a proof"
             );
-        } else if !self.stopped {
+        } else if !self.stopped && !(value.numbers.disproof == 0 && value.multi_cycle) {
             self.store(key, counter, value, self.nodes - start);
         }
         self.buffers[level] = children;
@@ -1243,15 +1312,22 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                 }
                 let cycle = match cycle {
                     None => ANY_LINE,
-                    Some(repeated) => self
-                        .path
-                        .iter()
-                        .position(|&on_line| table::check(on_line) == repeated)?
-                        as u32,
+                    Some(repeated) => {
+                        let start = if <V::Pos as crate::chess::Game>::FIFTY {
+                            self.path.len().saturating_sub(counter as usize)
+                        } else {
+                            0
+                        };
+                        self.path[start..]
+                            .iter()
+                            .position(|&on_line| table::check(on_line) == repeated)
+                            .map(|offset| (start + offset) as u32)?
+                    }
                 };
                 Some(Value {
                     numbers: LOST,
                     cycle,
+                    multi_cycle: false,
                     fifty: from > 0,
                 })
             }
@@ -1269,10 +1345,19 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                 disproof: value.numbers.disproof,
             }
         } else {
+            debug_assert!(
+                !value.multi_cycle,
+                "multi-cycle refutations must not be cached in the table"
+            );
             Known::Refuted {
                 cycle: (value.cycle != ANY_LINE)
                     .then(|| table::check(self.path[value.cycle as usize])),
-                from: if value.fifty { counter } else { 0 },
+                // At zero the very same board can end the proof immediately.
+                from: if value.fifty {
+                    counter
+                } else {
+                    u32::from(!self.exact && counter > 0)
+                },
             }
         };
         self.filtering = self.table().put(hash, known, work, self.filtering);
@@ -1320,9 +1405,10 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         &self.store.proofs
     }
 
-    /// Whether the proofs keep mates in one (`drop_mates`).
+    /// Whether the proofs keep mates in one (`drop_mates`): only in a game
+    /// that marks and recomputes them (`Rules::DROPS_SHORT`).
     fn mates_kept(&self) -> bool {
-        self.store.mates_kept.load(Relaxed)
+        V::DROPS_SHORT && self.store.mates_kept.load(Relaxed)
     }
 
     /// The shortest proof of a position that holds at this counter.
@@ -1337,7 +1423,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
     /// mates in one (`drop_mates`), and each time after that their short
     /// proofs (`drop_short`), until that no longer lets the search go on,
     /// which then stops.
-    fn add_proof(&mut self, hash: u64, proof: Proof) {
+    pub(crate) fn add_proof(&mut self, hash: u64, proof: Proof) {
         self.filtering = self.table().note(hash, self.filtering);
         if self.proofs().add(hash, proof) {
             if self.mates_kept() && self.proofs().taken() >= self.drop_mates_at {
@@ -1751,7 +1837,7 @@ impl Proof {
         limit: u32::MAX,
     };
     /// A tablebase win, trusted only right after a capture or pawn move.
-    const TABLEBASE: Proof = Proof {
+    pub(crate) const TABLEBASE: Proof = Proof {
         m: None,
         length: 0,
         limit: 0,
@@ -1805,6 +1891,7 @@ const MOST_ONE: usize = isize::MAX as usize >> 20;
 fn combine(
     children: &[Child],
     attacking: bool,
+    depth: u32,
     mut seen: impl FnMut(&Child, u32) -> u32,
 ) -> (Value, usize, u32) {
     let mut best_score = 0;
@@ -1812,11 +1899,15 @@ fn combine(
     let mut first = u32::MAX;
     let mut second = u32::MAX;
     let mut sum = 0u32;
-    // With every child refuted, a refutation relies on what any of them does.
+    let mut has_inf = false;
+    // With every child refuted, a refutation relies on what any of them does;
+    // dependencies at or below `depth` are internal to this subtree and unwind
+    // to `ANY_LINE`.
     let mut cycle = ANY_LINE;
+    let mut multi_cycle = false;
     let mut fifty = false;
     // With one refuted, it relies only on what the sturdiest one does.
-    let mut sturdiest: Option<(u32, bool)> = None;
+    let mut sturdiest: Option<(u32, bool, bool)> = None;
     for (index, child) in children.iter().enumerate() {
         let numbers = child.value.numbers;
         // Attacking, a child is best when cheapest to prove; defending, when
@@ -1826,6 +1917,7 @@ fn combine(
         } else {
             (numbers.disproof, numbers.proof)
         };
+        has_inf |= summed >= INFINITY;
         sum = sum.saturating_add(summed);
         // A child seen no cheaper than it is, already dearer than the second
         // best, can be neither: it needs no look.
@@ -1844,9 +1936,24 @@ fn combine(
             second = deciding;
         }
         if numbers.disproof == 0 {
-            cycle = cycle.min(child.value.cycle);
+            let (child_cycle, child_multi) = if child.value.cycle >= depth {
+                (ANY_LINE, false)
+            } else {
+                (child.value.cycle, child.value.multi_cycle)
+            };
+            if child_cycle != ANY_LINE {
+                if cycle == ANY_LINE {
+                    cycle = child_cycle;
+                    multi_cycle = child_multi;
+                } else if child_cycle == cycle {
+                    multi_cycle |= child_multi;
+                } else {
+                    cycle = cycle.min(child_cycle);
+                    multi_cycle = true;
+                }
+            }
             fifty |= child.value.fifty;
-            let sturdiness = (child.value.cycle, !child.value.fifty);
+            let sturdiness = (child_cycle, !child_multi, !child.value.fifty);
             if sturdiest.is_none_or(|known| sturdiness > known) {
                 sturdiest = Some(sturdiness);
             }
@@ -1855,15 +1962,7 @@ fn combine(
     let (first, second) = (first.min(INFINITY), second.min(INFINITY));
     // Only a settled child makes a sum infinite: sums over many open ones
     // grow fast, and one that reached infinity would read as settled.
-    let sum = if sum >= INFINITY
-        && !children.iter().any(|child| {
-            let numbers = child.value.numbers;
-            (if attacking {
-                numbers.disproof
-            } else {
-                numbers.proof
-            }) >= INFINITY
-        }) {
+    let sum = if sum >= INFINITY && !has_inf {
         INFINITY - 1
     } else {
         sum.min(INFINITY)
@@ -1885,13 +1984,15 @@ fn combine(
         Value {
             numbers,
             cycle,
+            multi_cycle,
             fifty,
         }
     } else {
-        let (cycle, sturdy) = sturdiest.unwrap_or((ANY_LINE, true));
+        let (cycle, single, sturdy) = sturdiest.unwrap_or((ANY_LINE, true, true));
         Value {
             numbers,
             cycle,
+            multi_cycle: !single,
             fifty: !sturdy,
         }
     };
@@ -1972,7 +2073,7 @@ mod tests {
     /// The length of a search's win as `provari prove` writes its proof, in
     /// the proof format, which the checker confirms.
     fn checked_length(search: &Dfpn, root: &Atomic) -> u32 {
-        checked_length_with(search, root, None)
+        checked_length_with(search, root, crate::format::MOST, None)
     }
 
     /// `checked_length` with tablebases: the prover's, and the same as the
@@ -1980,18 +2081,18 @@ mod tests {
     fn checked_length_with(
         search: &Dfpn,
         root: &Atomic,
+        most: u32,
         tables: Option<(&Tablebase, &shakmaty_syzygy::Tablebase<Atomic>)>,
     ) -> u32 {
         let prover = tables.map(|(prover, _)| prover);
-        let write =
-            |winning_move: &mut dyn FnMut(&Atomic, &Key, bool) -> Option<shakmaty::Move>| {
-                crate::format::write(root, root.turn(), crate::format::MOST, prover, |pos| {
-                    let board = Position::of(pos);
-                    winning_move(pos, &(board.hash(), board.halfmoves()), false)
-                })
-                .unwrap()
-            };
-        let proof = write(&mut |pos, key, furthest| search.winning_move(pos, key, furthest));
+        let write = |winning_move: &mut dyn FnMut(&Atomic, &Key) -> Option<shakmaty::Move>| {
+            crate::format::write(root, root.turn(), most, prover, |pos| {
+                let board = Position::of(pos);
+                winning_move(pos, &(board.hash(), board.halfmoves()))
+            })
+            .unwrap()
+        };
+        let proof = write(&mut |pos, key| search.winning_move(pos, key));
         // Short wins worked out ahead by other threads give the same proof.
         if search.short_drops() > 0 {
             let ahead = search.with_moves_ahead(4, write);
@@ -2152,8 +2253,8 @@ mod tests {
             scale(&mut children, true, Some(step));
             children[0].value.numbers
         };
-        let native = scaled(step);
-        let changed = scaled(perturb_model_step(step, unit));
+        let native = scaled(super::GuideStep::Model(step));
+        let changed = scaled(super::GuideStep::Model(perturb_model_step(step, unit)));
         assert_eq!((native.proof, native.disproof), (1, 263));
         assert_eq!((changed.proof, changed.disproof), (1, 264));
     }
@@ -2335,6 +2436,22 @@ mod tests {
         }
     }
 
+    /// Every Black move leaves an immediate explosion, which still costs
+    /// White one move.
+    #[test]
+    fn an_explosion_after_a_defence_costs_a_move() {
+        let root = from_fen("7k/6pp/8/8/8/8/8/K5RR b - - 1 1")
+            .unwrap()
+            .to_atomic();
+        let mut search =
+            Dfpn::<crate::variant::Atomic>::for_rules(shakmaty::Color::White, (4, 2), 1).unwrap();
+        search.set_limit(500);
+        search.set_most(0);
+        assert_eq!(search.solve(&root), None);
+        search.set_most(1);
+        assert_eq!(search.solve(&root), Some(1));
+    }
+
     /// With the tablebases, a win counts as won where it reaches one: under a
     /// limit the search agrees with the exhaustive baseline, which counts
     /// them the same way, on whether a win exists within one, two and three
@@ -2355,11 +2472,27 @@ mod tests {
         for directory in std::env::split_paths(&path) {
             checker.add_directory(directory).unwrap();
         }
+        // A refutation with a running clock must not hide a tablebase
+        // stop on the same board after a zeroing move.
+        let at = |clock| {
+            from_fen(&format!("7k/8/p7/8/8/8/5Q2/K7 w - - {clock} 1"))
+                .unwrap()
+                .to_atomic()
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut reused = Dfpn::new(&at(1), Some(&tables), Guide::Hand, deadline, split(4, 0));
+        reused.set_tablebase_wins(true);
+        reused.set_most(0);
+        assert_eq!(reused.solve(&at(1)), None);
+        assert_eq!(reused.solve(&at(0)), Some(0));
+
         for fen in [
             // A pawn takes the knight, which leaves the queen.
             "7k/8/8/3n4/4P3/8/8/K5Q1 w - - 3 1",
             // A pawn takes the rook.
             "8/8/5k2/8/2r5/3P4/8/K3Q3 w - - 3 1",
+            // Qf7 forces a pawn reply into the tables.
+            "7k/p7/8/8/8/8/5Q2/K7 w - - 1 1",
             // Quiet pawn moves reach the tables.
             "k7/1n6/8/8/8/8/6P1/K2Q4 w - - 3 1",
         ] {
@@ -2372,20 +2505,23 @@ mod tests {
                         .solve(&root, most);
                     let mut search =
                         Dfpn::new(&root, Some(&tables), Guide::Hand, deadline, split(16, 0));
-                    if exact {
-                        search.set_exact();
-                    }
+                    search.set_tablebase_wins(!exact);
                     search.set_most(most);
                     let found = search.solve(&root);
                     let case = format!("{fen} within {most}, exact {exact}");
                     assert_eq!(found.is_some(), baseline.is_some(), "{case}");
-                    if found.is_some() {
+                    if let Some(length) = found {
                         let read = seen.map(|tables| (tables, &checker));
-                        assert!(checked_length_with(&search, &root, read) <= most, "{case}");
+                        assert!(length <= most, "{case}");
+                        assert!(
+                            checked_length_with(&search, &root, length, read) <= length,
+                            "{case}"
+                        );
                     }
                 }
             }
             let mut search = Dfpn::new(&root, Some(&tables), Guide::Hand, deadline, split(16, 0));
+            search.set_tablebase_wins(true);
             let first = search.solve(&root).unwrap();
             let shortening = search.shorten(&root, first, |_, _| {});
             let fewest = crate::search::Search::new(&root, Some(&tables), deadline, 1 << 20)
@@ -2397,7 +2533,11 @@ mod tests {
                 "{fen}"
             );
             let read = Some((&tables, &checker));
-            assert_eq!(checked_length_with(&search, &root, read), fewest, "{fen}");
+            assert_eq!(
+                checked_length_with(&search, &root, shortening.length, read),
+                fewest,
+                "{fen}"
+            );
         }
     }
 
@@ -2461,11 +2601,9 @@ mod tests {
 
     /// A position that keeps a short proof up to a low counter and a longer
     /// one, with another move, up to a higher one gives a walk the shortest
-    /// that holds at its counter, or when asked the one that holds furthest,
-    /// the same move at every counter (`kept_proof`): `format::CIRCLE`'s
-    /// first rook position, with its two moves.
+    /// proof that holds at its counter.
     #[test]
-    fn gives_the_proof_that_holds_furthest() {
+    fn gives_the_shortest_proof_at_each_counter() {
         let pos = from_fen("2N1kN2/2R5/3PP3/7p/7P/8/7K/8 w - - 2 2").unwrap();
         let root = pos.to_atomic();
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -2474,7 +2612,9 @@ mod tests {
             |m: Option<Move>| m.map(|m| UciMove::from_standard(pos.to_shakmaty(m)).to_string());
         let m = |uci: &str| {
             let m = uci.parse::<UciMove>().unwrap().to_move(&root).unwrap();
-            crate::format::board_move(&pos, &m)
+            crate::format::replies(&pos)
+                .into_iter()
+                .find(|&legal| pos.to_shakmaty(legal) == m)
         };
         for (uci, length, limit) in [("c7f7", 3, 4), ("c7e7", 5, 40)] {
             let proof = Proof {
@@ -2484,23 +2624,18 @@ mod tests {
             };
             search.add_proof(pos.hash(), proof);
         }
-        for (counter, shortest, furthest) in [
-            (2, Some("c7f7"), Some("c7e7")),
-            (4, Some("c7f7"), Some("c7e7")),
-            (5, Some("c7e7"), Some("c7e7")),
-            (40, Some("c7e7"), Some("c7e7")),
-            (41, None, None),
+        for (counter, shortest) in [
+            (2, Some("c7f7")),
+            (4, Some("c7f7")),
+            (5, Some("c7e7")),
+            (40, Some("c7e7")),
+            (41, None),
         ] {
             let at = pos.at_counter(counter);
-            let moves = [false, true].map(|furthest| uci(search.proof_move(&at, furthest)));
-            assert_eq!(
-                moves,
-                [shortest, furthest].map(|m| m.map(str::to_owned)),
-                "{counter}"
-            );
+            let m = search.proof_move(&at);
+            assert_eq!(uci(m).as_deref(), shortest, "{counter}");
             let key = (at.hash(), counter);
-            let (atomic, m) = (at.to_atomic(), search.proof_move(&at, true));
-            let written = search.winning_move(&atomic, &key, true);
+            let written = search.winning_move(&at.to_atomic(), &key);
             assert_eq!(written, m.map(|m| at.to_shakmaty(m)), "{counter}");
         }
     }
@@ -2544,15 +2679,20 @@ mod tests {
             let mut search = Dfpn::new(&root, Some(&tables), Guide::Hand, deadline, split(64, 0));
             Arc::get_mut(&mut search.store).unwrap().proofs = Proofs::sized(places, false);
             search.checking = true;
-            if exact {
-                search.set_exact();
-            }
+            search.set_tablebase_wins(!exact);
             let found = search.solve(&root);
-            assert!(found.is_some() && search.short_drops() > 0, "{fen}");
+            assert!(
+                found.is_some() && search.short_drops() > 0,
+                "{fen}: found={found:?} short_drops={} kept={:?} full={}",
+                search.short_drops(),
+                search.proofs_kept(),
+                search.proofs_full(),
+            );
             assert!(search.checked > 0, "{fen}");
             let read = (!exact).then_some((&tables, &checker));
+            let length = found.unwrap();
             assert!(
-                Some(checked_length_with(&search, &root, read)) <= found,
+                checked_length_with(&search, &root, length, read) <= length,
                 "{fen}"
             );
         }
@@ -2840,12 +2980,12 @@ mod tests {
             group: false,
         };
         let children = [child(10, 5), child(11, 7), child(30, 1)];
-        let (value, best, second) = combine(&children, true, |_, deciding| deciding);
+        let (value, best, second) = combine(&children, true, 0, |_, deciding| deciding);
         assert_eq!((value.numbers.proof, value.numbers.disproof), (10, 13));
         assert_eq!((best, second), (0, 11));
         // Two threads below the first child: 10 is seen as 12.
         let mut looked = Vec::new();
-        let (value, best, second) = combine(&children, true, |child, deciding| {
+        let (value, best, second) = combine(&children, true, 0, |child, deciding| {
             looked.push(deciding);
             crowd(deciding, if child.hash == 10 { 2 } else { 0 })
         });
@@ -2853,11 +2993,57 @@ mod tests {
         assert_eq!((best, second), (1, 12));
         assert_eq!(looked, [10, 11]);
         // Defending, the disproof numbers decide.
-        let (value, best, second) = combine(&children, false, |child, deciding| {
+        let (value, best, second) = combine(&children, false, 0, |child, deciding| {
             crowd(deciding, u16::from(child.hash == 30))
         });
         assert_eq!((value.numbers.proof, value.numbers.disproof), (51, 2));
         assert_eq!((best, second), (2, 5));
+    }
+
+    /// `combine` keeps single-ancestor cycle refutations cacheable, flags
+    /// multi-ancestor combinations as `multi_cycle`, and clears internal
+    /// cycles at or below `depth`.
+    #[test]
+    fn combine_tracks_single_and_multi_ancestor_cycles() {
+        let refuted = |cycle, multi_cycle, fifty| Child {
+            m: Default::default(),
+            hash: 0,
+            counter: 0,
+            value: Value {
+                numbers: super::LOST,
+                cycle,
+                multi_cycle,
+                fifty,
+            },
+            exploded: false,
+            winning: false,
+            score: 0,
+            simulated: false,
+            fresh: false,
+            group: false,
+        };
+        // Same ancestor plus an internal cycle (>= depth 6) stays single-ancestor.
+        let same = [
+            refuted(2, false, false),
+            refuted(2, false, false),
+            refuted(6, false, false),
+        ];
+        let (val, _, _) = combine(&same, true, 6, |_, d| d);
+        assert_eq!((val.cycle, val.multi_cycle), (2, false));
+
+        // Two distinct external ancestors (2 and 4 < depth 6) become multi_cycle.
+        let mixed = [refuted(2, false, false), refuted(4, false, false)];
+        let (val, _, _) = combine(&mixed, true, 6, |_, d| d);
+        assert_eq!((val.cycle, val.multi_cycle), (2, true));
+
+        // Unwinding to depth <= 2 clears multi_cycle back to ANY_LINE.
+        let (val, _, _) = combine(&[refuted(2, true, false)], true, 2, |_, d| d);
+        assert_eq!((val.cycle, val.multi_cycle), (super::ANY_LINE, false));
+
+        // Defending prefers single-cycle over multi-cycle at the same depth.
+        let def = [refuted(3, true, false), refuted(3, false, true)];
+        let (val, _, _) = combine(&def, false, 6, |_, d| d);
+        assert_eq!((val.cycle, val.multi_cycle, val.fifty), (3, false, true));
     }
 
     /// The root's numbers rebuilt from the line combine each level's other

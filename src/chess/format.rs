@@ -6,8 +6,8 @@
 //! A file is a header line of JSON, then the attacker's moves in one zstd
 //! frame. The header holds the format's version under `provari`, the
 //! proof's `variant`, its `root` as a FEN, the `attacker` (`white` or
-//! `black`) where it is not the side to move, the most pieces of a tablebase verdict that ends a line under
-//! `tablebases` (Atomic's alone), the proof's length in attacker moves under
+//! `black`) where it is not the side to move, the piece limit for tablebase
+//! wins under `tablebases` (0 for none), the length in attacker moves under
 //! `moves`, and how many moves are written under `positions`. Each move is
 //! its index among the position's legal moves in the format's order
 //! (`attacking`: the checks first, each group by square number), as a
@@ -26,7 +26,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use serde_json::json;
@@ -38,8 +38,13 @@ use crate::dfpn::Dfpn;
 /// The format's version.
 const VERSION: u64 = 2;
 /// The zstd level proofs are written at: smaller than the fast levels, and
-/// still quick.
+/// still quick. In WebAssembly, where every allocation shares one 4 GB memory
+/// with the search's tables and thread stacks, level 6 keeps zstd's workspace
+/// to a few megabytes instead of tens of megabytes.
+#[cfg(not(target_arch = "wasm32"))]
 const LEVEL: i32 = 19;
+#[cfg(target_arch = "wasm32")]
+const LEVEL: i32 = 6;
 /// The file extension of a proof in this format.
 pub const EXTENSION: &str = "pvr";
 
@@ -159,6 +164,13 @@ struct Walk<'t, P, F> {
 /// tables win it.
 pub type Moves<P> = HashMap<u64, (P, Vec<(u32, u32, Option<Move>)>)>;
 
+/// Outcome of checking whether an attacker position settles without a written
+/// move.
+enum Settled {
+    Won(u32, Option<Move>),
+    Open(Vec<Move>),
+}
+
 impl<P, F> Walk<'_, P, F>
 where
     P: Game,
@@ -187,9 +199,6 @@ where
         if counter > LAST_COUNTER {
             return Err(format!("{}: past the 50-move limit", fen(pos)));
         }
-        if budget == 0 {
-            return Err(format!("{}: its line has no move left", fen(pos)));
-        }
         let key = key(pos);
         if let Some(length) = self.known(key, counter, budget) {
             return Ok(length);
@@ -197,9 +206,9 @@ where
         if !self.line.insert(key) {
             return Err(format!("{}: a line repeats it", fen(pos)));
         }
-        let (length, played) = match self.settled(pos, &legal, budget) {
-            Ok(settled) => settled,
-            Err(moves) => {
+        let (length, played) = match self.settled(pos, &legal, budget)? {
+            Settled::Won(length, played) => (length, played),
+            Settled::Open(moves) => {
                 let m = if let [only] = moves[..] {
                     only
                 } else {
@@ -238,15 +247,13 @@ where
     /// written: won by the tables, with a move that wins at once, or with a
     /// check that wins in two within `budget`; else its legal moves in the
     /// format's order.
-    fn settled(
-        &mut self,
-        pos: &P,
-        legal: &MoveList,
-        budget: u32,
-    ) -> Result<(u32, Option<Move>), Vec<Move>> {
+    fn settled(&mut self, pos: &P, legal: &MoveList, budget: u32) -> Result<Settled, String> {
         if let Some((true, pieces)) = self.verdict(pos) {
             self.pieces = self.pieces.max(pieces);
-            return Ok((0, None));
+            return Ok(Settled::Won(0, None));
+        }
+        if budget == 0 {
+            return Err(format!("{}: its line has no move left", fen(pos)));
         }
         let mut moves = Vec::with_capacity(legal.len());
         for &m in legal {
@@ -254,7 +261,7 @@ where
             let check = after.is_check();
             let moves_after = if check { after.legal_moves().len() } else { 1 };
             if ending(&after, moves_after) == Ending::Won(self.attacker) {
-                return Ok((1, Some(m)));
+                return Ok(Settled::Won(1, Some(m)));
             }
             moves.push((m, after, check));
         }
@@ -270,10 +277,10 @@ where
                 if self.record.is_some() {
                     self.note_two(after);
                 }
-                return Ok((length, Some(*m)));
+                return Ok(Settled::Won(length, Some(*m)));
             }
         }
-        Err(moves.into_iter().map(|(m, ..)| m).collect())
+        Ok(Settled::Open(moves.into_iter().map(|(m, ..)| m).collect()))
     }
 
     /// Whether a check, reaching `pos`, leaves the defender lost at once
@@ -392,35 +399,42 @@ pub fn write<P: Game>(
     tables: Option<Tables<'_, P>>,
     source: impl FnMut(&P, u64, u32, &[Move]) -> Option<Move>,
 ) -> Result<Written, String> {
-    let mut walk = Walk {
-        attacker,
-        tables,
-        pieces: 0,
-        source,
-        indices: Vec::new(),
-        proven: HashMap::new(),
-        line: HashSet::new(),
-        walked: 0,
-        record: None,
-    };
-    // The root's length, within the bound it is written within.
-    let moves = if root.turn() == attacker {
-        walk.attacks(root, most)?
-    } else {
-        walk.defends(root, most)?
+    // Drop the walk's `proven` map and `line` set before compressing so they
+    // do not overlap in memory with zstd's workspace.
+    let (pieces, indices, walked, moves) = {
+        let mut walk = Walk {
+            attacker,
+            tables,
+            pieces: 0,
+            source,
+            indices: Vec::new(),
+            proven: HashMap::new(),
+            line: HashSet::new(),
+            walked: 0,
+            record: None,
+        };
+        // The root's length, within the bound it is written within.
+        let moves = if root.turn() == attacker {
+            walk.attacks(root, most)?
+        } else {
+            walk.defends(root, most)?
+        };
+        (walk.pieces, walk.indices, walk.walked, moves)
     };
     let header = Header {
         variant,
         root: fen(root),
         attacker,
-        tablebases: walk.pieces,
+        tablebases: pieces,
         moves,
-        positions: walk.indices.len() as u64,
+        positions: indices.len() as u64,
     };
-    let bytes = encode(&header, &walk.indices)?;
+    let body = pack_indices(&indices);
+    drop(indices);
+    let bytes = encode_body(&header, &body)?;
     Ok(Written {
         header,
-        walked: walk.walked,
+        walked,
         bytes,
     })
 }
@@ -468,14 +482,40 @@ pub fn decode(bytes: &[u8]) -> Result<(Header, Vec<u32>), String> {
         moves: u32::try_from(number("moves")?).map_err(|_| "a bad moves")?,
         positions: number("positions")?,
     };
-    let body = zstd::stream::decode_all(&bytes[end + 1..])
-        .map_err(|error| format!("a damaged proof: {error}"))?;
-    let mut indices = Vec::with_capacity(header.positions as usize);
-    let (mut value, mut shift) = (0u32, 0);
+    let indices = decode_moves(&bytes[end + 1..], header.positions)?;
+    Ok((header, indices))
+}
+
+/// Decodes `positions` canonical base-128 move indices from a single zstd
+/// frame, bounding allocation by the frame's output so a header cannot claim
+/// more moves than memory holds.
+pub(crate) fn decode_moves(compressed: &[u8], positions: u64) -> Result<Vec<u32>, String> {
+    let count = usize::try_from(positions).map_err(|_| "a bad positions")?;
+    // Read as a stream, so that memory follows the data rather than the
+    // header: a move takes at most five bytes, and anything longer is not a
+    // proof.
+    let damaged = |error: std::io::Error| format!("a damaged proof: {error}");
+    let mut frame = zstd::stream::read::Decoder::with_buffer(compressed)
+        .map_err(damaged)?
+        .single_frame();
+    let mut body = Vec::new();
+    (&mut frame)
+        .take(positions.saturating_mul(5).saturating_add(1))
+        .read_to_end(&mut body)
+        .map_err(damaged)?;
+    if !frame.finish().is_empty() {
+        return Err("a damaged proof: not one whole zstd frame".into());
+    }
+    let mut indices = Vec::with_capacity(count.min(body.len()));
+    let mut value = 0u64;
+    let mut shift = 0;
     for byte in body {
-        value |= u32::from(byte & 127) << shift;
+        if byte == 0 && shift > 0 {
+            return Err("a damaged proof: a move not in its shortest form".into());
+        }
+        value |= u64::from(byte & 127) << shift;
         if byte < 128 {
-            indices.push(value);
+            indices.push(u32::try_from(value).map_err(|_| "a damaged proof: a move too large")?);
             (value, shift) = (0, 0);
         } else {
             shift += 7;
@@ -484,10 +524,10 @@ pub fn decode(bytes: &[u8]) -> Result<(Header, Vec<u32>), String> {
             }
         }
     }
-    if shift > 0 || indices.len() as u64 != header.positions {
+    if shift > 0 || indices.len() != count {
         return Err("a damaged proof: its moves do not match its header".into());
     }
-    Ok((header, indices))
+    Ok(indices)
 }
 
 /// Reads a proof of a game played on `P` back with the prover's own code:
@@ -543,13 +583,24 @@ pub fn from_search<R: Rules>(
     root: &R::Pos,
     most: u32,
 ) -> Result<Written, String> {
+    from_search_with_tables(search, root, most, None)
+}
+
+/// Like [`from_search`], optionally letting verified zeroing-boundary
+/// tablebase verdicts end lines (`--tablebase-wins`).
+pub fn from_search_with_tables<R: Rules>(
+    search: &Dfpn<'_, R>,
+    root: &R::Pos,
+    most: u32,
+    tables: Option<Tables<'_, R::Pos>>,
+) -> Result<Written, String> {
     let mut memo = Default::default();
     write(
         R::NAME,
         root,
         search.attacker(),
         most,
-        None,
+        tables,
         |pos, key, budget, ordered| {
             if let Some(m) = search.plays(&mut memo, pos, budget, ordered) {
                 return Some(m);
@@ -569,8 +620,8 @@ fn to_move(root: &str) -> Result<Color, String> {
     }
 }
 
-/// A proof's file: its header line, then its moves in a zstd frame.
-pub fn encode(header: &Header, indices: &[u32]) -> Result<Vec<u8>, String> {
+/// Packs move indices in their canonical little-endian base-128 encoding.
+fn pack_indices(indices: &[u32]) -> Vec<u8> {
     let mut body = Vec::with_capacity(indices.len());
     for &index in indices {
         let mut value = index;
@@ -580,11 +631,21 @@ pub fn encode(header: &Header, indices: &[u32]) -> Result<Vec<u8>, String> {
         }
         body.push(value as u8);
     }
+    body
+}
+
+/// A proof's file: its header line, then its moves in a zstd frame.
+pub fn encode(header: &Header, indices: &[u32]) -> Result<Vec<u8>, String> {
+    encode_body(header, &pack_indices(indices))
+}
+
+/// Compresses packed move bytes and prepends the JSON header line.
+fn encode_body(header: &Header, body: &[u8]) -> Result<Vec<u8>, String> {
     // With zstd's checksum, so that a damaged file shows as damaged.
     let body = zstd::bulk::Compressor::new(LEVEL)
         .and_then(|mut compressor| {
             compressor.include_checksum(true)?;
-            compressor.compress(&body)
+            compressor.compress(body)
         })
         .map_err(|error| format!("cannot compress: {error}"))?;
     // The attacker is named only where it is not the side to move.

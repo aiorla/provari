@@ -1,0 +1,86 @@
+{
+  "suite_id": "antichess-e3-v1",
+  "variant": "antichess",
+  "created_utc": "2026-12-09T20:06:57.844189+00:00",
+  "source": "Tolius 1. e3 solution positions (plain FENs stripped of private metadata; all <= 10m wins independently verified by provari)",
+  "seed": 20261208,
+  "floor_seconds": 10.0,
+  "band_edges_seconds": [
+    60.0,
+    180.0,
+    600.0
+  ],
+  "max_per_family": 3,
+  "notes": [
+    "Unbounded equal-Syzygy panel (Lichess 2-5p giveaway WDL+DTZ, 600s, 4GB, 1T, Ryzen 7 7700 SMT=off): provari dev (2026-12) + varifish dev (2026-12) + Fairy-Stockfish (47794413)"
+  ],
+  "public": {
+    "path": "antichess-e3-v1.jsonl",
+    "sha256": "16c0ac2972b4fad838c79c0c475446593942b9790dfaa23cb32abd630b3b0787",
+    "count": 100,
+    "families": 91,
+    "by_band": {
+      "10s-1m": 25,
+      "1m-3m": 25,
+      "3m-10m": 25,
+      "open": 25
+    },
+    "by_reply": {
+      "b5": 26,
+      "b6": 27,
+      "c5": 27,
+      "e6": 20
+    }
+  },
+  "panel_runs": {
+    "floor": [
+      {
+        "path": "provari-10.jsonl",
+        "sha256": "fd083d9a0cb16deb9fea6643b102723eec47d3a679ea928ee2769fe27353856e"
+      },
+      {
+        "path": "varifish-10.jsonl",
+        "sha256": "ea1e0c5ff94f7c6173407acfe21538ee0f0c7d972d0baae07f92f3665d973446"
+      },
+      {
+        "path": "fsf-10.jsonl",
+        "sha256": "8e2c9a80b5180ec5493befbf4810afb1fe1b5a6d47e63d7c6dc3f71875d08f04"
+      },
+      {
+        "path": "provari-10.jsonl",
+        "sha256": "80c35557abad9464cd58512004651ceca598c1ee852e60bc28e5f8301b48f41c"
+      },
+      {
+        "path": "varifish-10.jsonl",
+        "sha256": "5ba6c9aa4a13a2fe292918a69a46a68e9e9bf05239ab6df63f5d66561af00b80"
+      },
+      {
+        "path": "fsf-10.jsonl",
+        "sha256": "b12a01829538dfa5da5922ef477202e3752ff4cea59267ab4225de146c863a43"
+      }
+    ],
+    "band": [
+      {
+        "path": "provari-600.jsonl",
+        "sha256": "359bf7dbb050952a8f4ce64f98503edde418e378ffdf18a901a3ca572394920a"
+      },
+      {
+        "path": "varifish-600.jsonl",
+        "sha256": "6761371d103274790e613eb0875f4f93e7580b3828e62c74dad01abeaf052f2a"
+      },
+      {
+        "path": "fsf-600.jsonl",
+        "sha256": "c6e1d5d56a4761d50550506bef5d4ecd6d0fa91d79fc253d446f1443a9a0ad3e"
+      }
+    ]
+  },
+  "selection_stats": {
+    "candidates": 353,
+    "survivors": 326,
+    "dropped": {
+      "band_floor_solved": 26,
+      "floor_solved": 1
+    },
+    "warnings": []
+  }
+}

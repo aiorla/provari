@@ -17,7 +17,10 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
-      - run: rustup update --no-self-update stable
+      - name: The pinned toolchain
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" \
+            --profile minimal --component clippy,rustfmt
       - run: sh data/fetch.sh data atomic atomic-model
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings

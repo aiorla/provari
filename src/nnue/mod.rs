@@ -10,13 +10,16 @@ mod layer;
 mod sfnnv20;
 
 pub use layer::Transformed;
-pub use sfnnv20::{Accumulator, Inputs, KEPT, Network, RefreshCache, WHOLE, prune};
-pub(crate) use sfnnv20::{Dense, List, change_rows, pairs, squares, transform_whole};
+pub use sfnnv20::{Accumulator, Evaluated, Inputs, KEPT, Network, RefreshCache, WHOLE, prune};
+pub(crate) use sfnnv20::{
+    Dense, List, PRUNED, VERSION, change_and_transform, change_rows, changed_squares, file_with,
+    pairs, squares, transform_single,
+};
 
 #[cfg(test)]
 pub(crate) mod tests {
     pub(crate) use super::layer::tests::Random;
-    pub(crate) use super::sfnnv20::tests::{file_of, file_with, walks};
+    pub(crate) use super::sfnnv20::tests::{file_of, walks};
 
     /// A network in varifish's format, of generated weights.
     pub(crate) fn sfnnv20() -> super::Network {

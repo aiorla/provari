@@ -348,9 +348,7 @@ mod tests {
     fn moves_of(search: &Dfpn, root: &Atomic, attacker: Color, length: u32) -> Moves {
         let proof = crate::format::write(root, attacker, length, None, |pos| {
             let board = crate::board::Position::of(pos);
-            search
-                .proof_move(&board, false)
-                .map(|m| board.to_shakmaty(m))
+            search.proof_move(&board).map(|m| board.to_shakmaty(m))
         })
         .unwrap();
         let (header, indices) = crate::chess::format::decode(&proof.bytes).unwrap();
@@ -426,7 +424,7 @@ mod tests {
         let mut search = Dfpn::new(&root, None, Guide::None, deadline, (16, 8));
         assert!(search.solve(&root).is_some());
         let m = search
-            .winning_move(&root, &crate::search::key(&root), false)
+            .winning_move(&root, &crate::search::key(&root))
             .unwrap();
         let mut after = root.clone();
         after.play_unchecked(m);

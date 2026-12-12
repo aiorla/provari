@@ -18,15 +18,14 @@ use crate::clock::Instant;
 use serde_json::{Value as Json, json};
 use shakmaty::{CastlingMode, Color, EnPassantMode, FromSetup, Position, variant::Antichess};
 
-use crate::antichess::aid;
-use crate::antichess::aid::Guide;
+use crate::antichess::aid::{Guide, PIECE_COUNTS};
 use crate::antichess::rules;
+use crate::antichess::syzygy::Syzygy;
 use crate::antichess::tablebases::{self, Tablebases};
-use crate::chess::Rules;
 use crate::chess::format::Written;
 use crate::dfpn::Dfpn as Search;
 use crate::proofs::Proof;
-use crate::variant;
+use crate::variant::Antichess as AntichessRules;
 
 pub use crate::antichess::aid::{Settled, settle};
 
@@ -57,150 +56,103 @@ pub struct Limits {
     pub deadline: Option<Instant>,
 }
 
-/// Rules that chess's search searches with Antichess's network and tables
-/// (`aid`): Antichess's on provari's board (`variant::AntichessLayer`). A
-/// prover is made for the rules named (`Dfpn::new`), so that a program
-/// compiles the search for them once, where its other commands use it, and
-/// this library holds no second copy of it.
-pub trait Aided: Rules<Pos = Antichess> {
-    /// The network and tables of a search, to set them.
-    fn aids<'s>(search: &'s mut Search<'static, Self>) -> &'s mut aid::State<'static>;
-
-    /// The same, to read what they counted.
-    fn aids_kept<'s>(search: &'s Search<'static, Self>) -> &'s aid::State<'static>;
-}
-
-impl Aided for variant::AntichessLayer {
-    fn aids<'s>(search: &'s mut Search<'static, Self>) -> &'s mut aid::State<'static> {
-        search.aid()
-    }
-
-    fn aids_kept<'s>(search: &'s Search<'static, Self>) -> &'s aid::State<'static> {
-        search.aid_kept()
-    }
-}
-
-/// What a prover asks of the search underneath it.
-trait Engine {
-    fn aids(&mut self) -> &mut aid::State<'static>;
-    fn aids_kept(&self) -> &aid::State<'static>;
-    fn proofs_kept(&self) -> (usize, usize);
-    fn clear(&mut self);
-    fn proof(&self, key: u64, counter: u32) -> Option<Proof>;
-    /// Searches `root` for a win within `most` White moves, with at most
-    /// `nodes` nodes more and until `deadline`.
-    fn run(&mut self, root: &Antichess, most: u32, nodes: Option<u64>, deadline: Instant) -> Run;
-}
-
-impl<R: Aided> Engine for Search<'static, R> {
-    fn aids(&mut self) -> &mut aid::State<'static> {
-        R::aids(self)
-    }
-
-    fn aids_kept(&self) -> &aid::State<'static> {
-        R::aids_kept(self)
-    }
-
-    fn proofs_kept(&self) -> (usize, usize) {
-        Search::proofs_kept(self)
-    }
-
-    fn clear(&mut self) {
-        Search::clear(self);
-    }
-
-    fn proof(&self, key: u64, counter: u32) -> Option<Proof> {
-        Search::<'static, R>::proof(self, key, counter)
-    }
-
-    fn run(&mut self, root: &Antichess, most: u32, nodes: Option<u64>, deadline: Instant) -> Run {
-        self.set_most(most);
-        let limit = nodes.map_or(u64::MAX, |nodes| self.nodes.saturating_add(nodes));
-        self.set_limit(limit);
-        self.stopped = false;
-        self.set_deadline(deadline);
-        let found = self.solve(root);
-        Run {
-            found,
-            nodes: self.nodes,
-            limit,
-            stopped: self.stopped,
-            full: self.proofs_full(),
-        }
-    }
-}
-
-/// How one search ended.
-struct Run {
-    /// The White moves the win found takes.
-    found: Option<u32>,
-    /// The search's nodes when it stopped, over every search before it too.
-    nodes: u64,
-    /// The node it had to stop at.
-    limit: u64,
-    /// Whether it stopped before its end.
-    stopped: bool,
-    /// Whether its proofs are full.
-    full: bool,
-}
-
 pub struct Dfpn {
-    search: Box<dyn Engine>,
+    search: Search<'static, AntichessRules>,
     /// The threads that search together.
     pub threads: usize,
     /// Positions expanded, over every search and thread.
     pub nodes: u64,
     /// Positions expanded by their count of pieces, over every search and
     /// thread.
-    pub by_pieces: [u64; 33],
+    pub by_pieces: [u64; PIECE_COUNTS],
 }
 
 impl Dfpn {
-    /// A search by the rules `R` (`variant::AntichessLayer`) with a table of
-    /// `table_mb` and proofs of `proofs_mb`, which later searches share until
-    /// `clear`. Panics if the memory cannot be had.
-    pub fn new<R: Aided>(table_mb: usize, proofs_mb: usize) -> Dfpn {
-        Dfpn::with_threads::<R>(table_mb, proofs_mb, 1)
+    /// A search with a table of `table_mb` and proofs of `proofs_mb`, which
+    /// later searches share until `clear`. Panics if the memory cannot be had.
+    pub fn new(table_mb: usize, proofs_mb: usize) -> Dfpn {
+        Dfpn::with_threads(table_mb, proofs_mb, 1)
     }
 
     /// `new`'s search, run by `threads` threads that share its table and
     /// proofs (`crate::dfpn`'s threads): one is `new`'s, node for node.
-    pub fn with_threads<R: Aided>(table_mb: usize, proofs_mb: usize, threads: usize) -> Dfpn {
-        let search = Search::<R>::for_rules(Color::White, (table_mb, proofs_mb), threads)
-            .unwrap_or_else(|error| panic!("no memory for the search: {error}"));
+    pub fn with_threads(table_mb: usize, proofs_mb: usize, threads: usize) -> Dfpn {
+        let search =
+            Search::<AntichessRules>::for_rules(Color::White, (table_mb, proofs_mb), threads)
+                .unwrap_or_else(|error| panic!("no memory for the search: {error}"));
         Dfpn {
-            search: Box::new(search),
+            search,
             threads: threads.max(1),
             nodes: 0,
-            by_pieces: [0; 33],
+            by_pieces: [0; PIECE_COUNTS],
         }
     }
 
     /// Guides later searches by an Antichess network (`aid::Guide`), loaded
     /// for the whole process.
     pub fn set_network(&mut self, network: &'static Guide) {
-        self.search.aids().set_network(network);
+        self.search.aid().set_network(network);
     }
 
     /// The fewest White moves left at which the network guides the search.
     pub fn set_guide_from(&mut self, moves: u32) {
-        self.search.aids().set_guide_from(moves);
+        self.search.aid().set_guide_from(moves);
+    }
+
+    /// Perturbs guided starting numbers deterministically by `seed` (`0` leaves
+    /// evaluations unperturbed).
+    pub fn set_seed(&mut self, seed: u64) {
+        self.search.set_seed(seed);
     }
 
     /// Settles later searches' positions of four pieces or fewer from
     /// tolius's tables where they can (`settle`).
     pub fn set_tablebases(&mut self, tables: Tablebases) {
-        self.search.aids().set_tablebases(tables);
+        self.search.aid().set_tablebases(tables);
     }
 
     /// The tables the search reads, if any.
     pub fn tablebases(&self) -> Option<Tablebases> {
-        self.search.aids_kept().tablebases()
+        self.search.aid_kept().tablebases()
+    }
+
+    /// Refutes newly expanded quiet positions using Lichess's Antichess Syzygy
+    /// WDL tables (`.gtbw`/`.stbw`), loaded for the whole process.
+    pub fn set_syzygy(&mut self, syzygy: &'static Syzygy) {
+        self.search.aid().set_syzygy(syzygy);
+    }
+
+    /// The fewest attacker moves left at which Syzygy WDL tables are probed on
+    /// expansion.
+    pub fn set_syzygy_from(&mut self, moves: u32) {
+        self.search.aid().set_syzygy_from(moves);
+    }
+
+    /// The Syzygy WDL tables the search reads, if any.
+    pub fn syzygy(&self) -> Option<&'static Syzygy> {
+        self.search.aid_kept().syzygy()
+    }
+
+    /// Controls whether verified Syzygy WDL wins at zeroing boundaries stop
+    /// the search immediately (`--tablebase-wins`). Off by default.
+    pub fn set_tablebase_wins(&mut self, enable: bool) {
+        self.search.set_tablebase_wins(enable);
+    }
+
+    /// Whether verified Syzygy WDL wins stop the search immediately.
+    pub fn tablebase_wins(&self) -> bool {
+        self.search.tablebase_wins()
+    }
+
+    /// Caps DTZ-guided mate playout at `max_pieces` (`None` = all loaded DTZ
+    /// piece counts, `Some(0)` = disabled).
+    pub fn set_tablebase_playout(&mut self, max_pieces: Option<u32>) {
+        self.search.set_tablebase_playout(max_pieces);
     }
 
     /// The positions the tables have settled, over every search and thread.
     pub fn tablebase_hits(&self) -> u64 {
-        self.search.aids_kept().hits
+        self.search.aid_kept().hits
     }
 
     /// The proofs kept.
@@ -234,17 +186,24 @@ impl Dfpn {
         // A deadline far off stands for none.
         let far = Instant::now() + Duration::from_secs(100 * 365 * 86_400);
         let deadline = limits.deadline.unwrap_or(far);
-        let ran = self.search.run(root, most, limits.nodes, deadline);
-        self.nodes = ran.nodes;
-        self.by_pieces = self.search.aids_kept().by_pieces;
-        if let Some(need) = ran.found {
+        self.search.set_most(most);
+        let limit = limits
+            .nodes
+            .map_or(u64::MAX, |nodes| self.search.nodes.saturating_add(nodes));
+        self.search.set_limit(limit);
+        self.search.stopped = false;
+        self.search.set_deadline(deadline);
+        let found = self.search.solve(root);
+        self.nodes = self.search.nodes;
+        self.by_pieces = self.search.aid_kept().by_pieces;
+        if let Some(need) = found {
             return Outcome::Won { need };
         }
-        if ran.full {
+        if self.search.proofs_full() {
             Outcome::Unknown(Stop::Memory)
-        } else if !ran.stopped {
+        } else if !self.search.stopped {
             Outcome::NotWithin
-        } else if ran.nodes >= ran.limit {
+        } else if self.search.nodes >= limit {
             Outcome::Unknown(Stop::Nodes)
         } else {
             Outcome::Unknown(Stop::Time)
@@ -314,8 +273,10 @@ pub fn search(
     if dfpn.threads > 1 {
         result["threads"] = json!(dfpn.threads);
     }
-    if let Some(tables) = dfpn.tablebases() {
+    if dfpn.tablebases().is_some() || dfpn.syzygy().is_some() {
         result["tablebase_hits"] = json!(dfpn.tablebase_hits() - hits);
+    }
+    if let Some(tables) = dfpn.tablebases() {
         // For the whole process, over its searches so far.
         result["tablebase_memory_mb"] = json!(tables.kept() >> 20);
     }
@@ -374,12 +335,16 @@ pub fn write(search: &Dfpn, root: &Antichess, most: u32) -> Result<Written, Stri
         None => (root.clone(), 0),
     };
     let mut answers = std::collections::HashMap::new();
+    let syzygy = search.syzygy().filter(|_| search.tablebase_wins());
+    let decides = |pos: &Antichess| syzygy?.proof_verdict(pos);
+    let tb_leaves: Option<crate::chess::format::Tables<'_, Antichess>> =
+        syzygy.is_some().then_some(&decides);
     crate::chess::format::write(
         "antichess",
         &top,
         Color::White,
         need,
-        None,
+        tb_leaves,
         |pos, _, budget, ordered| {
             if let Some(tables) = tables
                 && let Some(m) = tablebases::quickest(tables, &mut answers, pos, budget, ordered)
@@ -392,7 +357,7 @@ pub fn write(search: &Dfpn, root: &Antichess, most: u32) -> Result<Written, Stri
             ordered
                 .iter()
                 .copied()
-                .find(|&legal| crate::antichess::packed(legal) == m)
+                .find(|&legal| crate::chess::packed(legal) == m)
         },
     )
 }
@@ -432,10 +397,18 @@ pub fn search_next(
 #[cfg(test)]
 mod tests {
     use super::{Dfpn, Limits, Outcome, root, search};
-    use crate::variant::AntichessLayer;
 
     /// After 1. e3 d6, which White wins in 14 moves and not in 8.
     const D6: &str = "rnbqkbnr/ppp1pppp/3p4/8/8/4P3/PPPP1PPP/RNBQKBNR w - - 0 2";
+
+    #[test]
+    fn counts_expansions_with_extra_material() {
+        let pos = root("rnbqkbnr/pppppppp/8/8/8/N7/PPPPPPPP/RNBQKBNR w - - 0 1").unwrap();
+        let mut dfpn = Dfpn::new(4, 4);
+        let (result, _) = search(&mut dfpn, &pos, 14, super::limits(Some(1), None));
+        assert_eq!(result["nodes_by_pieces"].as_array().unwrap().len(), 34);
+        assert_eq!(result["nodes_by_pieces"][33], 1);
+    }
 
     /// Threads that search together win and refute where one thread does,
     /// write proofs that read back, and count every thread's nodes.
@@ -443,7 +416,7 @@ mod tests {
     fn threads_prove_and_refute_what_one_does() {
         let pos = root(D6).unwrap();
         for threads in [1, 2, 4] {
-            let mut dfpn = Dfpn::with_threads::<AntichessLayer>(4, 12, threads);
+            let mut dfpn = Dfpn::with_threads(4, 12, threads);
             let (result, proof) = search(&mut dfpn, &pos, 14, Limits::default());
             assert_eq!(result["found"], true, "{threads} threads");
             let proof = proof.unwrap();
@@ -466,8 +439,9 @@ mod tests {
 
     /// varifish's network guides the search, one of generated weights
     /// steering it from the last move on: it proves and refutes what the
-    /// unguided search does, through other nodes, on one thread and on
-    /// two, and its proofs check. A network file of chess's guides nothing.
+    /// unguided search does, through other nodes, on one thread, under a seed,
+    /// and on two, and its proofs check. A network file of chess's guides
+    /// nothing.
     #[test]
     fn varifish_network_guides_without_changing_what_is_won() {
         use crate::antichess::aid::Guide;
@@ -477,10 +451,10 @@ mod tests {
         let chess = crate::nnue::tests::file_of::<crate::chess::position::Standard>();
         assert!(Guide::from_bytes(&chess).is_err());
         let pos = root(D6).unwrap();
-        let mut plain = Dfpn::with_threads::<AntichessLayer>(4, 12, 1);
+        let mut plain = Dfpn::with_threads(4, 12, 1);
         let (unguided, _) = search(&mut plain, &pos, 14, Limits::default());
         for threads in [1, 2] {
-            let mut dfpn = Dfpn::with_threads::<AntichessLayer>(4, 12, threads);
+            let mut dfpn = Dfpn::with_threads(4, 12, threads);
             dfpn.set_network(network);
             dfpn.set_guide_from(1);
             let (result, proof) = search(&mut dfpn, &pos, 14, Limits::default());
@@ -490,6 +464,19 @@ mod tests {
             assert_eq!(line["valid"], true, "{threads} threads: {line}");
             if threads == 1 {
                 assert_ne!(result["nodes"], unguided["nodes"]);
+                let mut seeded = Dfpn::with_threads(4, 12, 1);
+                seeded.set_network(network);
+                seeded.set_guide_from(1);
+                seeded.set_seed(1);
+                let (seeded_res, seeded_proof) = search(&mut seeded, &pos, 14, Limits::default());
+                assert_eq!(seeded_res["found"], true, "seed=1");
+                assert_ne!(
+                    seeded_res["nodes"], result["nodes"],
+                    "seed=1 left guided Antichess search unchanged"
+                );
+                let line =
+                    crate::chess::check::check_proof("proof", &seeded_proof.unwrap().bytes, None);
+                assert_eq!(line["valid"], true, "seed=1: {line}");
             }
             dfpn.clear();
             assert_eq!(dfpn.solve(&pos, 8, Limits::default()), Outcome::NotWithin);
@@ -516,7 +503,7 @@ mod tests {
         ];
         for (fen, most) in roots {
             let pos = root(fen).unwrap();
-            let mut dfpn = Dfpn::with_threads::<AntichessLayer>(4, 12, 1);
+            let mut dfpn = Dfpn::with_threads(4, 12, 1);
             let (result, proof) = search(&mut dfpn, &pos, most, Limits::default());
             assert_eq!(result["found"], true, "{fen}");
             let written = proof.unwrap();

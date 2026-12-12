@@ -33,6 +33,9 @@ fn proves_a_long_win_from_the_tables() {
             "--variant",
             "antichess",
             ROOK_AND_PAWN,
+            "--json",
+            "--guide",
+            "hand",
             "--most",
             "30",
             "--memory",
@@ -51,11 +54,7 @@ fn proves_a_long_win_from_the_tables() {
     );
     let result: Value = serde_json::from_slice(&output.stdout).expect("a JSON line");
     assert_eq!(result["found"], true);
-    assert_eq!(result["need"], 25);
-    // Its 50 plies end before the 50-move rule could draw from counter 50,
-    // or from higher if its first move is the pawn's.
-    let limit = result["limit"].as_u64().expect("a limit");
-    assert!((50..=99).contains(&limit), "{limit}");
+    assert_eq!(result["mate"], 25);
     assert!(
         result["tablebase_hits"]
             .as_u64()
@@ -66,13 +65,19 @@ fn proves_a_long_win_from_the_tables() {
     let bytes = std::fs::read(&proof).expect("the proof file");
     let (header, _) = provari::chess::format::decode(&bytes).expect("a proof");
     assert_eq!(header.moves, 25);
-    assert_eq!(
-        header.root,
-        format!("7k/8/5K2/8/8/1R6/P7/8 w - - {limit} 1")
-    );
-    // Its lines play the tables' wins out: the checker needs no tables.
+    assert_eq!(header.root, ROOK_AND_PAWN);
+    assert_eq!(result["proof_moves"].as_u64(), Some(header.positions));
+    // Its lines play the tables' wins out: the checker needs no tables, and
+    // its 50 plies end before the 50-move rule could draw from counter 50,
+    // or from higher if its first move is the pawn's.
     let line = provari::chess::check::check_proof("proof", &bytes, None);
     assert_eq!(line["valid"], true, "{line}");
-    assert_eq!(line["won_positions"], result["proof_positions"]);
+    let limit = line["highest_counter"].as_u64().expect("a limit");
+    assert!((50..=99).contains(&limit), "{limit}");
+    assert!(
+        line["won_positions"]
+            .as_u64()
+            .is_some_and(|won| won >= header.positions)
+    );
     std::fs::remove_dir_all(&scratch).expect("the scratch directory goes");
 }

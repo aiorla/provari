@@ -53,50 +53,115 @@ fn exp10(x: f32) -> f32 {
     10f32.powf(x)
 }
 
+/// How a guide's evaluation of an expanded position scales its new children's
+/// starting numbers: linearly across the `[0, 2]` EF-PN bands, or exponentially
+/// via odds for a provability model.
+#[derive(Clone, Copy)]
+pub enum GuideStep {
+    Band(f32),
+    Model(f32),
+}
+
 /// Scales the new children's starting numbers by their parent's evaluation,
 /// as EF-PN does (Winands and Schadd): `attacking` when the parent is the
-/// attacker's, `step` from 0 (the defender clearly ahead) to 2. Between those,
-/// a model's step scales both numbers, uncapped and alike: proof numbers
-/// grow by 10^(-MAGNITUDE logit) and disproof numbers by 10^(MAGNITUDE
-/// logit) from EF-PN's at an average position.
-pub(super) fn scale(children: &mut [Child], attacking: bool, step: Option<f32>) {
+/// attacker's, `step` from 0 (the defender clearly ahead) to 2. A model's step
+/// scales both numbers through its odds: proof numbers grow by
+/// 10^(-MAGNITUDE logit) and disproof numbers by 10^(MAGNITUDE logit) from
+/// EF-PN's at an average position.
+pub(super) fn scale(children: &mut [Child], attacking: bool, step: Option<GuideStep>) {
     let Some(step) = step else {
         return;
     };
     let (a, b) = (EF_A as f32, EF_B as f32);
     let times = |number: u32, factor: f32| (round(number as f32 * factor) as u32).min(1 << 24);
-    let logit = (step > 0.0 && step < 2.0).then(|| (step / (2.0 - step)).ln());
-    let effort = logit.map(|logit| exp10(-MAGNITUDE * logit));
-    let refute = logit.map(|logit| exp10(MAGNITUDE * logit));
-    for child in children.iter_mut().filter(|child| child.fresh) {
-        let numbers = &mut child.value.numbers;
-        if attacking {
-            numbers.proof = match effort {
-                Some(effort) => times(numbers.proof, ((1.0 + b) * effort).max(1.0)),
-                None => times(numbers.proof, 1.0 + b * (2.0 - step)),
-            };
-            numbers.disproof = match refute {
-                Some(refute) => times(numbers.disproof, ((1.0 + a) * refute).max(1.0)),
-                None => times(numbers.disproof, 1.0 + a * step),
-            };
-        } else {
-            // A defence's new children start at proof number 1.
-            numbers.proof = match effort {
-                Some(effort) => times(numbers.proof, ((1.0 + a) * effort).max(1.0)),
-                None => times(numbers.proof, 1.0) + round(a * (2.0 - step)) as u32,
-            };
-            numbers.disproof = match refute {
-                Some(refute) => times(numbers.disproof, ((1.0 + b) * refute).max(1.0)),
-                None => times(numbers.disproof, 1.0 + b * step),
-            };
+    match step {
+        GuideStep::Band(step) => {
+            if attacking {
+                let proof_factor = 1.0 + b * (2.0 - step);
+                let disproof_factor = 1.0 + a * step;
+                for child in children.iter_mut().filter(|child| child.fresh) {
+                    let numbers = &mut child.value.numbers;
+                    numbers.proof = times(numbers.proof, proof_factor);
+                    numbers.disproof = times(numbers.disproof, disproof_factor);
+                }
+            } else {
+                // A defence's new children start at proof number 1.
+                let bonus = round(a * (2.0 - step)) as u32;
+                let disproof_factor = 1.0 + b * step;
+                for child in children.iter_mut().filter(|child| child.fresh) {
+                    let numbers = &mut child.value.numbers;
+                    numbers.proof = times(numbers.proof, 1.0) + bonus;
+                    numbers.disproof = times(numbers.disproof, disproof_factor);
+                }
+            }
+        }
+        GuideStep::Model(step) => {
+            let logit = (step > 0.0 && step < 2.0).then(|| (step / (2.0 - step)).ln());
+            let effort = logit.map(|logit| exp10(-MAGNITUDE * logit));
+            let refute = logit.map(|logit| exp10(MAGNITUDE * logit));
+            if attacking {
+                let proof_factor = match effort {
+                    Some(effort) => ((1.0 + b) * effort).max(1.0),
+                    None => 1.0 + b * (2.0 - step),
+                };
+                let disproof_factor = match refute {
+                    Some(refute) => ((1.0 + a) * refute).max(1.0),
+                    None => 1.0 + a * step,
+                };
+                for child in children.iter_mut().filter(|child| child.fresh) {
+                    let numbers = &mut child.value.numbers;
+                    numbers.proof = times(numbers.proof, proof_factor);
+                    numbers.disproof = times(numbers.disproof, disproof_factor);
+                }
+            } else {
+                let disproof_factor = match refute {
+                    Some(refute) => ((1.0 + b) * refute).max(1.0),
+                    None => 1.0 + b * step,
+                };
+                match effort {
+                    Some(effort) => {
+                        let proof_factor = ((1.0 + a) * effort).max(1.0);
+                        for child in children.iter_mut().filter(|child| child.fresh) {
+                            let numbers = &mut child.value.numbers;
+                            numbers.proof = times(numbers.proof, proof_factor);
+                            numbers.disproof = times(numbers.disproof, disproof_factor);
+                        }
+                    }
+                    None => {
+                        // A defence's new children start at proof number 1.
+                        let bonus = round(a * (2.0 - step)) as u32;
+                        for child in children.iter_mut().filter(|child| child.fresh) {
+                            let numbers = &mut child.value.numbers;
+                            numbers.proof = times(numbers.proof, 1.0) + bonus;
+                            numbers.disproof = times(numbers.disproof, disproof_factor);
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+/// Deterministic perturbation in `[-1.0, 1.0)` from a position hash and seed.
+#[inline(always)]
+pub(crate) fn seed_unit(hash: u64, seed: u64) -> f32 {
+    let mixed = (hash ^ seed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> 40) as f32 / (1 << 23) as f32 - 1.0
+}
+
+/// Perturbs a band step in `[0.0, 2.0]` by up to 1% of the range when `seed != 0`.
+#[inline(always)]
+pub(crate) fn perturb_band(hash: u64, seed: u64, step: f32) -> f32 {
+    if seed == 0 {
+        return step;
+    }
+    (step + 0.02 * seed_unit(hash, seed)).clamp(0.0, 2.0)
 }
 
 /// A model's step, between 0 and 2, with its odds, step / (2 - step), moved
 /// by `unit` percent: computed in f64 and kept off the endpoints, which
 /// `scale` treats apart.
-pub(super) fn perturb_model_step(step: f32, unit: f32) -> f32 {
+pub(crate) fn perturb_model_step(step: f32, unit: f32) -> f32 {
     debug_assert!((0.0..=2.0).contains(&step));
     debug_assert!((-1.0..=1.0).contains(&unit));
     if step == 0.0 || step == 2.0 {

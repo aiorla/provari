@@ -214,12 +214,46 @@ impl Kind for Atom {
         {
             return 0;
         }
-        let mover = Mover::new(pos);
+        let mover = Mover::for_legality(pos);
         pos.pseudo_legal()
             .as_slice()
             .iter()
             .filter(|&&m| mover.legal(m))
             .count()
+    }
+
+    fn legal_moves(pos: &Position) -> position::Moves {
+        let mut out = position::Moves::new();
+        if Color::ALL
+            .into_iter()
+            .any(|color| pos.king(color).is_none())
+        {
+            return out;
+        }
+        let mover = Mover::for_legality(pos);
+        for &m in pos.pseudo_legal().as_slice() {
+            if mover.legal(m) {
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    fn legal_captures(pos: &Position) -> position::Moves {
+        let mut out = position::Moves::new();
+        if Color::ALL
+            .into_iter()
+            .any(|color| pos.king(color).is_none())
+        {
+            return out;
+        }
+        let mover = Mover::for_legality(pos);
+        for &m in pos.pseudo_legal().as_slice() {
+            if pos.is_capture(m) && mover.legal(m) {
+                out.push(m);
+            }
+        }
+        out
     }
 
     fn legal(pos: &Position, m: Move) -> bool {
@@ -277,6 +311,22 @@ impl Position {
         self.key
     }
 
+    /// Packs a legal `shakmaty::Move` of this position into a board `Move`.
+    pub fn pack_move(&self, m: shakmaty::Move) -> Option<Move> {
+        match m {
+            shakmaty::Move::Normal {
+                from,
+                to,
+                promotion: Some(role),
+                ..
+            } => Some(Move::promote(from, to, role)),
+            shakmaty::Move::Normal { from, to, .. } => Some(Move::normal(from, to)),
+            shakmaty::Move::EnPassant { from, to } => Some(Move::en_passant(from, to)),
+            shakmaty::Move::Castle { king, rook } => Some(Move::castle(king, rook)),
+            shakmaty::Move::Put { .. } => None,
+        }
+    }
+
     pub fn king(&self, color: Color) -> Option<Square> {
         (self.roles[Role::King as usize] & self.colors[side(color)]).first()
     }
@@ -296,6 +346,34 @@ impl Position {
             | (attacks::pawn_attacks(Color::Black, square) & pawns & self.colors[1])
     }
 
+    /// Whether any non-king piece in `pieces` (all of color `attacker`) attacks
+    /// `square`, with sliders seeing through `occupied`. Short-circuits on
+    /// knights/pawns and skips slider magic lookups when no matching slider is
+    /// present in `pieces`.
+    #[inline(always)]
+    pub fn attacked_by_non_king(
+        &self,
+        square: Square,
+        attacker: Color,
+        pieces: Bitboard,
+        occupied: Bitboard,
+    ) -> bool {
+        let roles = &self.roles;
+        if (attacks::knight_attacks(square) & pieces & roles[Role::Knight as usize]).any()
+            || (attacks::pawn_attacks(!attacker, square) & pieces & roles[Role::Pawn as usize])
+                .any()
+        {
+            return true;
+        }
+        let queens = roles[Role::Queen as usize];
+        let diagonal = pieces & (roles[Role::Bishop as usize] | queens);
+        if diagonal.any() && (attacks::bishop_attacks(square, occupied) & diagonal).any() {
+            return true;
+        }
+        let straight = pieces & (roles[Role::Rook as usize] | queens);
+        straight.any() && (attacks::rook_attacks(square, occupied) & straight).any()
+    }
+
     /// Whether `attacker` checks the king on `king`, given what is left on the
     /// board after a move: `occupied`, with every piece outside it gone.
     /// Touching kings are never in check.
@@ -304,7 +382,7 @@ impl Position {
         let their_kings = theirs & self.roles[Role::King as usize];
         their_kings.any()
             && (attacks::king_attacks(king) & their_kings).is_empty()
-            && (self.attackers_to(king, occupied) & theirs & !self.roles[Role::King as usize]).any()
+            && self.attacked_by_non_king(king, attacker, theirs, occupied)
     }
 
     /// The squares a capture on `to` empties: the capturer, the captured piece,
@@ -467,7 +545,9 @@ impl Position {
         for from in self.by_piece(us.king()) {
             push_all(&mut moves, from, attacks::king_attacks(from) & !occupied);
         }
-        if let Some(king) = self.king(us) {
+        if self.castling != 0
+            && let Some(king) = self.king(us)
+        {
             for castling_side in [CastlingSide::KingSide, CastlingSide::QueenSide] {
                 self.castling_move(king, castling_side, &mut moves);
             }
@@ -533,10 +613,11 @@ impl Position {
     /// shakmaty's Atomic `king_attackers` test: no attack counts beside the
     /// attacker's king.
     fn king_attacked(&self, square: Square, attacker: Color, occupied: Bitboard) -> bool {
-        let kings = self.by_piece(attacker.king());
+        let theirs = self.by_color(attacker);
+        let kings = theirs & self.roles[Role::King as usize];
         kings.any()
             && (attacks::king_attacks(square) & kings).is_empty()
-            && (self.attackers_to(square, occupied) & self.by_color(attacker)).any()
+            && self.attacked_by_non_king(square, attacker, theirs, occupied)
     }
 
     /// The position with the other side to move, as if the side to move had
@@ -590,10 +671,12 @@ impl Position {
             (occupied, false)
         } else {
             hash ^= piece_hash(from, moved);
-            if moved.role == Role::King {
-                rights &= !color_rights(us);
-            } else if moved.role == Role::Rook {
-                rights &= !corner_right(from);
+            if rights != 0 {
+                if moved.role == Role::King {
+                    rights &= !color_rights(us);
+                } else if moved.role == Role::Rook {
+                    rights &= !corner_right(from);
+                }
             }
             let taken = if m.is_en_passant() {
                 Some(Square::from_coords(to.file(), from.rank()))
@@ -615,19 +698,23 @@ impl Position {
                 Some(square) => {
                     let captured = self.piece_at(square).expect("a piece to take");
                     hash ^= piece_hash(square, captured);
-                    if captured.role == Role::Rook {
-                        rights &= !corner_right(to);
-                    }
                     let left = self.occupied.without(from).without(square);
                     let blast = attacks::king_attacks(to) & left & !self.roles[Role::Pawn as usize];
-                    if (blast & self.by_piece((!us).king())).any() {
-                        rights &= !color_rights(!us);
+                    if rights != 0 {
+                        if captured.role == Role::Rook {
+                            rights &= !corner_right(to);
+                        }
+                        if (blast & self.by_piece((!us).king())).any() {
+                            rights &= !color_rights(!us);
+                        }
                     }
                     for exploded in blast {
                         if let Some(piece) = self.piece_at(exploded) {
                             hash ^= piece_hash(exploded, piece);
                         }
-                        rights &= !corner_right(exploded);
+                        if rights != 0 {
+                            rights &= !corner_right(exploded);
+                        }
                     }
                     (left & !blast, true)
                 }
@@ -777,6 +864,7 @@ impl Position {
     }
 }
 
+#[inline(always)]
 fn push_all(moves: &mut Moves, from: Square, targets: Bitboard) {
     for to in targets {
         moves.push(Move::new(from, to, NORMAL));
@@ -784,14 +872,21 @@ fn push_all(moves: &mut Moves, from: Square, targets: Bitboard) {
 }
 
 /// Pawn moves by one offset: the plain ones, then the promotions, queen first.
+#[inline(always)]
 fn pawn_moves_to(targets: Bitboard, offset: i32, moves: &mut Moves) {
+    if targets.is_empty() {
+        return;
+    }
     let from = |to: Square| Square::new((to as i32 - offset) as u32);
     for to in targets & !Bitboard::BACKRANKS {
         moves.push(Move::new(from(to), to, NORMAL));
     }
-    for to in targets & Bitboard::BACKRANKS {
-        for role in [Role::Queen, Role::Rook, Role::Bishop, Role::Knight] {
-            moves.push(Move::promoting(from(to), to, role));
+    let promos = targets & Bitboard::BACKRANKS;
+    if promos.any() {
+        for to in promos {
+            for role in [Role::Queen, Role::Rook, Role::Bishop, Role::Knight] {
+                moves.push(Move::promoting(from(to), to, role));
+            }
         }
     }
 }

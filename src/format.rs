@@ -5,17 +5,18 @@
 //! Atomic's tablebase verdicts, and read back as one move a board for
 //! `line`, `refine`, `uci` and the browser.
 
-use std::path::Path;
-
 use shakmaty::{CastlingSide, Color, Role, variant::Atomic};
 
 use crate::board::{Move, Position};
-use crate::chess::format::{self as common, Header, Written};
+#[cfg(test)]
+use crate::chess::format::Header;
+use crate::chess::format::{self as common, Written};
 use crate::moves::{self, Mover};
 use crate::proofs::SHORT;
 #[cfg(test)]
 use crate::search::hash;
 use crate::tablebase::{Tablebase, Verdict};
+#[cfg(test)]
 use crate::walk;
 
 /// The file extension of a proof.
@@ -108,13 +109,6 @@ pub fn replies(pos: &Position) -> Vec<Move> {
     let mut replies = legal_moves(pos);
     replies.sort_unstable_by_key(|&m| number(pos, m));
     replies
-}
-
-/// The prover's move for a shakmaty one, if legal here.
-pub fn board_move(pos: &Position, m: &shakmaty::Move) -> Option<Move> {
-    legal_moves(pos)
-        .into_iter()
-        .find(|&legal| pos.to_shakmaty(legal) == *m)
 }
 
 /// A win of at most `SHORT` attacker moves in an open position, worked out
@@ -332,15 +326,10 @@ pub fn write(
     })
 }
 
-/// A proof's header and moves from its file.
-pub fn read(path: &Path) -> Result<(Header, Vec<u32>), String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    common::decode(&bytes)
-}
-
 /// The root, attacker and moves of an Atomic proof, one move a position as
 /// `walk` keeps them (`walk::strategy`).
-pub fn strategy(
+#[cfg(test)]
+fn strategy(
     header: &Header,
     indices: &[u32],
     tablebase: Option<&Tablebase>,

@@ -1,8 +1,8 @@
 # The proof format
 
-Version 2, for every game provari proves wins in: chess, Three-check,
-Crazyhouse, Antichess and Atomic, by Lichess's rules. Files in it end in
-`.pvr`. Version 1, Atomic's alone, is read no longer.
+Version 2, for every game provari proves wins in: chess, Chess960,
+Three-check, Crazyhouse, Antichess and Atomic, by Lichess's rules. Files in it
+end in `.pvr`. Version 1, Atomic's alone, is read no longer.
 
 A proof shows that one side, the attacker, can force a win from its root:
 the side to move, unless the header names the other side.
@@ -33,11 +33,14 @@ Proofs follow Lichess's rules for their game, with these conditions:
   square, the last only when an en passant capture is legal, in Three-check
   the checks each side has left to give, and in Crazyhouse the pieces in
   hand and which pieces were promoted, but not by their counters.
-- **Tablebases**, in Atomic alone: if the header allows them, a position
-  with at most that many pieces, its counter at 0 (as after a capture or
-  pawn move) and without castling rights, is decided by the Atomic Syzygy
-  tables: a win for the attacker to move, or a loss for the defender to
-  move, ends the line as won. Any other value decides nothing.
+- **Tablebases**, in standard chess, Chess960, Atomic and Antichess: if the
+  header allows them (`tablebases > 0`), a position with at most that many
+  pieces, its counter at 0 (as after a capture or pawn move) and without
+  castling rights is decided by the game's Syzygy WDL tables (`.rtbw` for
+  chess/Chess960, `.atbw` for Atomic, `.gtbw`/`.stbw` for Antichess,
+  excluding Antichess positions that could reach Lichess's locked
+  bishop-and-pawn draw): a win for the attacker to move, or a loss for the
+  defender to move, ends the line as won. Any other value decides nothing.
 
 A line is won when the game ends in the attacker's win: by mate, in Atomic
 by the defender's king exploding, in Three-check by the third check, and in
@@ -88,10 +91,10 @@ with zstd's checksum, so that a damaged file shows as damaged):
   proof wins for, is not the side to move at the root; the walk then
   starts with the defender's moves.
 - `tablebases`: the most pieces a tablebase verdict may have, 0 for none,
-  and 0 in every game but Atomic (`provari` writes the most pieces of a
+  and 0 in Three-check and Crazyhouse (`provari` writes the most pieces of a
   position whose verdict ends a line, whatever tables it had, so 0 where
-  none does). A checker without the tables up to that many pieces cannot
-  check the proof.
+  none does — including default mate mode without `--tablebase-wins`). A
+  checker without the tables up to that many pieces cannot check the proof.
 - `moves`: the proof's length, the most attacker moves any line takes.
 - `positions`: the number of moves written.
 
@@ -115,10 +118,11 @@ check(root):
 
 attacker(X, budget):                  # the attacker to move
     if the attacker has won (Antichess): length 0
-    X must not be over otherwise, its counter at most 99, and budget 1 or more
+    X must not be over otherwise, and its counter at most 99
     if X was proven before at a counter at least X's, with a length within
         budget: the least such length
     if the tablebases win X: length 0
+    budget must be 1 or more
     if a move wins at once (the game ends in the attacker's win): length 1
     if a check wins in two (below) within budget: its length
     else:

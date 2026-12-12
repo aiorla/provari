@@ -38,6 +38,8 @@ let memory = null;
 // What the module wrote to standard error during the request, as a panic's
 // message, for the error that follows.
 let complaints = [];
+// Whether an exception escaped an imported call and unwound the module.
+let unwound = false;
 // The page's word that stops a search, and the module's stop flag.
 let asked = null;
 let stopFlag = null;
@@ -56,7 +58,7 @@ const FREED = 4 * SLOTS + 1;
 let pool = null;
 
 function put(bytes) {
-  const ptr = provari.alloc(bytes.length);
+  const ptr = provari.alloc(bytes.length) >>> 0;
   new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
   return [ptr, bytes.length];
 }
@@ -64,7 +66,7 @@ function put(bytes) {
 /** A reply's bytes, copied out of the shared memory, which decoders and transfers refuse. */
 function take(packed) {
   const ptr = Number(packed & 0xffffffffn);
-  const len = Number(packed >> 32n);
+  const len = Number((packed >> 32n) & 0xffffffffn);
   const bytes = new Uint8Array(memory.buffer, ptr, len).slice();
   provari.release(ptr, len);
   return bytes;
@@ -205,14 +207,17 @@ function leastPages(bytes) {
 
 /**
  * The memory the module and its threads share, from the pages it takes up to
- * as much as the browser gives, of 4, 2 and 1 GB and 512 MB.
+ * as much as the browser gives: up to 4 GB for a search worker (4, 2 and 1 GB
+ * and 512 MB), and up to 1 GB for a board worker that only opens and checks
+ * proofs, so two workers never reserve two 4 GB cages at once.
  */
-function sharedMemory(initial) {
+function sharedMemory(initial, search) {
   if (!globalThis.crossOriginIsolated) {
     throw new Error("provari needs a cross-origin isolated page, for the memory its threads share");
   }
+  const sizes = search ? [4096, 2048, 1024, 512] : [1024, 512];
   let error;
-  for (const mb of [4096, 2048, 1024, 512]) {
+  for (const mb of sizes) {
     try {
       return new WebAssembly.Memory({ initial, maximum: mb * 16, shared: true });
     } catch (e) {
@@ -258,14 +263,28 @@ function write(fd, bytes) {
  */
 function imports(module, handlers) {
   const view = () => new DataView(memory.buffer);
+  // Any exception escaping an import unwinds out of WebAssembly without
+  // running destructors, leaving the module's state untrustworthy.
+  const guard =
+    (fn) =>
+    (...args) => {
+      try {
+        return fn(...args);
+      } catch (error) {
+        unwound = true;
+        throw error;
+      }
+    };
   const wasi = {
     environ_sizes_get(count, size) {
-      view().setUint32(count, 0, true);
-      view().setUint32(size, 0, true);
+      view().setUint32(count >>> 0, 0, true);
+      view().setUint32(size >>> 0, 0, true);
       return 0;
     },
     environ_get: () => 0,
     random_get(ptr, len) {
+      ptr >>>= 0;
+      len >>>= 0;
       // getRandomValues takes no view of shared memory: a copy.
       const random = new Uint8Array(len);
       for (let i = 0; i < len; i += 65536) crypto.getRandomValues(random.subarray(i, i + 65536));
@@ -274,11 +293,14 @@ function imports(module, handlers) {
     },
     clock_time_get(id, _precision, out) {
       const ms = id === 0 ? Date.now() : now();
-      view().setBigUint64(out, BigInt(Math.round(ms * 1e6)), true);
+      view().setBigUint64(out >>> 0, BigInt(Math.round(ms * 1e6)), true);
       return 0;
     },
     fd_write(fd, iovs, count, written) {
       if (fd !== 1 && fd !== 2) return 8; // EBADF
+      iovs >>>= 0;
+      count >>>= 0;
+      written >>>= 0;
       let total = 0;
       for (let i = 0; i < count; i++) {
         const ptr = view().getUint32(iovs + 8 * i, true);
@@ -294,9 +316,12 @@ function imports(module, handlers) {
     },
     sched_yield: () => 0,
   };
+  const guardedHandlers = Object.fromEntries(
+    Object.entries(handlers).map(([name, fn]) => [name, guard(fn)]),
+  );
   const imported = {
     env: { memory },
-    provari: { now_ms: clock, ...handlers },
+    provari: { now_ms: clock, ...guardedHandlers },
     wasi: { "thread-spawn": spawn },
     wasi_snapshot_preview1: {},
   };
@@ -304,7 +329,7 @@ function imports(module, handlers) {
   // ENOSYS, rather than the module's instantiation.
   for (const { module: from, name, kind } of WebAssembly.Module.imports(module)) {
     if (from === "wasi_snapshot_preview1" && kind === "function") {
-      imported[from][name] = wasi[name] ?? (() => 52);
+      imported[from][name] = wasi[name] !== undefined ? guard(wasi[name]) : () => 52;
     }
   }
   return imported;
@@ -497,23 +522,23 @@ async function load({ base, manifest, game = "atomic", search, stop }) {
   postMessage({ loading: "provari" });
   const build = chosen(manifest);
   const { module, bytes } = await compiled(base + build);
-  memory = sharedMemory(leastPages(bytes));
+  memory = sharedMemory(leastPages(bytes), search);
   const instance = await WebAssembly.instantiate(
     module,
     imports(module, {
       progress: (ptr, len) => {
-        const line = decoder.decode(new Uint8Array(memory.buffer, ptr, len).slice());
+        const line = decoder.decode(new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0).slice());
         postMessage({ progress: JSON.parse(line) });
       },
       found: (ptr, len) => {
-        const proof = new Uint8Array(memory.buffer, ptr, len).slice();
+        const proof = new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0).slice();
         postMessage({ found: proof }, [proof.buffer]);
       },
     }),
   );
   provari = instance.exports;
   if (stop !== undefined) asked = new Int32Array(stop);
-  stopFlag = new Uint8Array(memory.buffer, provari.stop_flag(), 1);
+  stopFlag = new Uint8Array(memory.buffer, provari.stop_flag() >>> 0, 1);
   // The C library's start, once, in the first thread: it knows its threads from it.
   provari._initialize();
   const channel = `provari-${crypto.randomUUID()}`;
@@ -550,6 +575,9 @@ const handlers = {
       if (result.found === undefined) throw new Error(result.error);
       const proof = result.found ? take(provari.take_proof()) : null;
       return { result: { ...result, proof }, transfer: proof ? [proof.buffer] : [] };
+    } catch (error) {
+      if (stopFlag !== null) Atomics.store(stopFlag, 0, 1);
+      throw error;
     } finally {
       closeThreads();
     }
@@ -583,14 +611,16 @@ const handlers = {
 async function answer(data) {
   const { id, type } = data;
   complaints = [];
+  unwound = false;
   try {
     const handler = handlers[type];
     if (handler === undefined) throw new Error(`no request ${type}`);
     const { result, transfer = [] } = await handler(data);
     postMessage({ id, result }, transfer);
   } catch (error) {
-    // A trap leaves the module's state unknown: the page starts another.
-    const fatal = error instanceof WebAssembly.RuntimeError;
+    // A trap or exception unwinding out of WebAssembly leaves the module's
+    // state unknown: the page starts another.
+    const fatal = unwound || error instanceof WebAssembly.RuntimeError;
     postMessage({ id, error: fatal ? said(error) : String(error?.message ?? error), fatal });
   }
 }

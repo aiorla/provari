@@ -1,6 +1,6 @@
 //! Checks proofs of every game provari proves wins in, without the prover's
-//! code: the rules come from shakmaty alone and Atomic's tablebase verdicts
-//! from shakmaty-syzygy.
+//! code. The rules come from shakmaty and tablebase verdicts from
+//! shakmaty-syzygy.
 //!
 //! This module shares no code with the rest of provari, in either direction,
 //! so that a mistake in the prover's board, search or proofs cannot also hide
@@ -16,7 +16,7 @@
 //! every legal defence is followed. Every line must end in the attacker's
 //! win: by mate, in Three-check by its third check too, in Atomic by the
 //! defender's king exploded, in Antichess by the attacker having no piece or
-//! move left, or by Atomic's tablebases right after a capture or pawn move.
+//! move left, or by a Syzygy win where the proof header and rules allow it.
 //! The 50-move limit, a draw, a repetition or a line with no attacker move
 //! left makes the proof invalid. Where the attacker wins at once, with a
 //! check that wins in two, or has one legal move, nothing is written.
@@ -180,25 +180,63 @@ pub fn run(args: &[String]) -> Result<bool, String> {
     Ok(every)
 }
 
-/// Atomic's tables in a directory, or in several listed as `PATH` lists
-/// them, which only native builds can read. A directory without any is an
+/// Syzygy WDL tables opened for independent checking across standard chess,
+/// Atomic, and Antichess.
+#[derive(Default)]
+struct CheckTables {
+    atomic: Option<Tablebase<Atomic>>,
+    chess: Option<Tablebase<Chess>>,
+    antichess: Option<Tablebase<Antichess>>,
+}
+
+/// Keep the checker's lazy tables open without retaining a descriptor for
+/// every material it has ever probed. Small address spaces use ordinary I/O.
+#[cfg(any(unix, windows))]
+fn checker_files() -> std::sync::Arc<dyn shakmaty_syzygy::filesystem::Filesystem> {
+    #[cfg(target_pointer_width = "64")]
+    // SAFETY: As for native search, the user supplies immutable table files
+    // on reliable storage for the duration of the command (see USAGE.md).
+    let files = unsafe { shakmaty_syzygy::filesystem::MmapFilesystem::new() };
+    #[cfg(not(target_pointer_width = "64"))]
+    let files = shakmaty_syzygy::filesystem::OsFilesystem::new();
+    std::sync::Arc::new(files)
+}
+
+/// Opens Syzygy tables in a directory, or in several listed as `PATH` lists
+/// them, across standard chess (`.rtbw`), Atomic (`.atbw`), and Antichess
+/// (`.gtbw`/`.stbw`). A listed directory without any recognized tables is an
 /// error.
 #[cfg(any(unix, windows))]
-fn open_tables(directories: &Path) -> Result<Tablebase<Atomic>, String> {
-    let mut tables = Tablebase::new();
+fn open_tables(directories: &Path) -> Result<CheckTables, String> {
+    let files = checker_files();
+    let mut atomic = Tablebase::<Atomic>::with_filesystem(files.clone());
+    let mut chess = Tablebase::<Chess>::with_filesystem(files.clone());
+    let mut antichess = Tablebase::<Antichess>::with_filesystem(files);
+    let (mut has_atomic, mut has_chess, mut has_antichess) = (false, false, false);
     for directory in std::env::split_paths(directories) {
-        let added = tables
-            .add_directory(&directory)
-            .map_err(|error| format!("cannot open {}: {error}", directory.display()))?;
-        if added == 0 {
-            return Err(format!("no Atomic tables in {}", directory.display()));
+        if directory.as_os_str().is_empty() {
+            continue;
         }
+        let err = |error: std::io::Error| format!("cannot open {}: {error}", directory.display());
+        let a = atomic.add_directory(&directory).map_err(err)?;
+        let c = chess.add_directory(&directory).map_err(err)?;
+        let g = antichess.add_directory(&directory).map_err(err)?;
+        if a == 0 && c == 0 && g == 0 {
+            return Err(format!("no Syzygy tables in {}", directory.display()));
+        }
+        has_atomic |= a > 0;
+        has_chess |= c > 0;
+        has_antichess |= g > 0;
     }
-    Ok(tables)
+    Ok(CheckTables {
+        atomic: has_atomic.then_some(atomic),
+        chess: has_chess.then_some(chess),
+        antichess: has_antichess.then_some(antichess),
+    })
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_tables(directories: &Path) -> Result<Tablebase<Atomic>, String> {
+fn open_tables(directories: &Path) -> Result<CheckTables, String> {
     Err(format!(
         "cannot open {}: this build reads no directories",
         directories.display()
@@ -210,7 +248,29 @@ fn open_tables(directories: &Path) -> Result<Tablebase<Atomic>, String> {
 /// tables where given. The walk recurses as deep as the proof's lines are
 /// long, so a caller with a small stack runs it on a thread of its own.
 pub fn check_proof(name: &str, bytes: &[u8], tables: Option<&Tablebase<Atomic>>) -> Value {
-    verdict(name, check_bytes(bytes, tables, Limits::default()))
+    let refs = TableRefs {
+        atomic: tables,
+        chess: None,
+        antichess: None,
+    };
+    verdict(name, check_bytes(bytes, refs, Limits::default()))
+}
+
+#[derive(Clone, Copy, Default)]
+struct TableRefs<'a> {
+    atomic: Option<&'a Tablebase<Atomic>>,
+    chess: Option<&'a Tablebase<Chess>>,
+    antichess: Option<&'a Tablebase<Antichess>>,
+}
+
+impl CheckTables {
+    fn as_refs(&self) -> TableRefs<'_> {
+        TableRefs {
+            atomic: self.atomic.as_ref(),
+            chess: self.chess.as_ref(),
+            antichess: self.antichess.as_ref(),
+        }
+    }
 }
 
 /// What a valid proof shows.
@@ -258,11 +318,7 @@ fn side(color: Color) -> &'static str {
     }
 }
 
-fn check_file(
-    path: &Path,
-    tables: Option<&Tablebase<Atomic>>,
-    limits: Limits,
-) -> Result<Shown, String> {
+fn check_file(path: &Path, tables: Option<&CheckTables>, limits: Limits) -> Result<Shown, String> {
     let size = fs::metadata(path)
         .map_err(|error| format!("cannot read it: {error}"))?
         .len();
@@ -270,7 +326,8 @@ fn check_file(
         return Err(format!("cannot check: more than {MOST_BYTES} bytes"));
     }
     let bytes = fs::read(path).map_err(|error| format!("cannot read it: {error}"))?;
-    check_bytes(&bytes, tables, limits)
+    let refs = tables.map(CheckTables::as_refs).unwrap_or_default();
+    check_bytes(&bytes, refs, limits)
 }
 
 /// A proof's header.
@@ -283,11 +340,7 @@ struct Header {
     positions: u64,
 }
 
-fn check_bytes(
-    bytes: &[u8],
-    tables: Option<&Tablebase<Atomic>>,
-    limits: Limits,
-) -> Result<Shown, String> {
+fn check_bytes(bytes: &[u8], tables: TableRefs<'_>, limits: Limits) -> Result<Shown, String> {
     let (header, indices) = decode(bytes, limits.places)?;
     if header.moves > MOST_MOVES {
         return Err(format!(
@@ -303,28 +356,82 @@ fn check_bytes(
         deadline,
         most: limits.places,
     };
-    if header.tablebases > 0 && header.variant != "atomic" {
+    if header.tablebases > 0
+        && !matches!(
+            header.variant.as_str(),
+            "atomic" | "chess" | "chess960" | "antichess"
+        )
+    {
         return Err(format!(
             "a bad tablebases: {} proofs have no tables",
             header.variant
         ));
     }
     let (won, highest) = match header.variant.as_str() {
-        "chess" => walk.run::<Chess>(None, true, false, false)?,
-        "chess960" => walk.run::<Chess>(None, true, false, true)?,
-        "3check" => walk.run::<ThreeCheck>(None, true, false, false)?,
-        "crazyhouse" => walk.run::<Crazyhouse>(None, false, false, false)?,
-        "antichess" => walk.run::<Antichess>(None, true, true, false)?,
-        "atomic" => {
-            let probe = |pos: &Atomic| {
-                tables.map(|tables| {
+        "chess" | "chess960" => {
+            let chess960 = header.variant == "chess960";
+            let probe = |pos: &Chess| {
+                tables.chess.map(|tables| {
                     tables
                         .probe_wdl_after_zeroing(pos)
                         .map_err(|error| error.to_string())
                 })
             };
             if header.tablebases > 0 {
-                if tables.is_none_or(|tables| tables.max_pieces() < header.tablebases) {
+                if tables
+                    .chess
+                    .is_none_or(|tables| tables.max_pieces() < header.tablebases)
+                {
+                    return Err(format!(
+                        "cannot check: it needs chess's tablebases of up to {} pieces \
+                         (--tablebases DIR)",
+                        header.tablebases
+                    ));
+                }
+                walk.run::<Chess>(Some(&probe), true, false, chess960)?
+            } else {
+                walk.run::<Chess>(None, true, false, chess960)?
+            }
+        }
+        "3check" => walk.run::<ThreeCheck>(None, true, false, false)?,
+        "crazyhouse" => walk.run::<Crazyhouse>(None, false, false, false)?,
+        "antichess" => {
+            let probe = |pos: &Antichess| {
+                tables.antichess.map(|tables| {
+                    tables
+                        .probe_wdl_after_zeroing(pos)
+                        .map_err(|error| error.to_string())
+                })
+            };
+            if header.tablebases > 0 {
+                if tables
+                    .antichess
+                    .is_none_or(|tables| tables.max_pieces() < header.tablebases)
+                {
+                    return Err(format!(
+                        "cannot check: it needs Antichess's tablebases of up to {} pieces \
+                         (--tablebases DIR)",
+                        header.tablebases
+                    ));
+                }
+                walk.run::<Antichess>(Some(&probe), true, true, false)?
+            } else {
+                walk.run::<Antichess>(None, true, true, false)?
+            }
+        }
+        "atomic" => {
+            let probe = |pos: &Atomic| {
+                tables.atomic.map(|tables| {
+                    tables
+                        .probe_wdl_after_zeroing(pos)
+                        .map_err(|error| error.to_string())
+                })
+            };
+            if header.tablebases > 0 {
+                if tables
+                    .atomic
+                    .is_none_or(|tables| tables.max_pieces() < header.tablebases)
+                {
                     return Err(format!(
                         "cannot check: it needs Atomic's tablebases of up to {} pieces \
                          (--tablebases DIR)",
@@ -527,6 +634,34 @@ fn locked<P: Position>(pos: &P) -> bool {
         square.is_light() == own && ahead == Some(Role::Pawn)
     });
     stuck && pos.ep_square(EnPassantMode::Legal).is_none()
+}
+
+/// Whether an Antichess position could reach Lichess's `locked` draw (where
+/// Giveaway Syzygy plays on and may score a corner-trapped bishop as a win).
+/// Kept independent of the prover so `check` shares no code with it.
+fn may_reach_locked<P: Position>(pos: &P) -> bool {
+    let board = pos.board();
+    let occupied = board.occupied();
+    let count = occupied.count();
+    let white = board.white();
+    let black = board.black();
+    if count < 4 || white.count() < 2 || black.count() < 2 {
+        return false;
+    }
+    let pawns = board.pawns();
+    let wp = pawns & white;
+    let bp = pawns & black;
+    if wp.is_empty() || bp.is_empty() {
+        return false;
+    }
+    if count == 4 {
+        return occupied == (board.bishops() | pawns)
+            && wp.into_iter().any(|w| {
+                bp.into_iter()
+                    .any(|b| b.file() == w.file() && b.rank() > w.rank())
+            });
+    }
+    true
 }
 
 /// A position without its move counters, which is what repeats: the en
@@ -806,6 +941,7 @@ impl<P: Position + Clone> Walker<'_, P> {
         if pos.halfmoves() != 0
             || pos.castles().any()
             || pos.board().occupied().count() > self.pieces
+            || (self.antichess && may_reach_locked(pos))
         {
             return Ok(None);
         }
@@ -843,9 +979,6 @@ impl<P: Position + Clone> Walker<'_, P> {
         let counter = self.counter(pos);
         if counter > LAST_COUNTER {
             return Err(format!("{}: past the 50-move limit", show(pos)));
-        }
-        if budget == 0 {
-            return Err(format!("{}: its line has no move left", show(pos)));
         }
         let place = place(pos);
         let known = self.proven.get(&place).and_then(|(first, more)| {
@@ -888,6 +1021,9 @@ impl<P: Position + Clone> Walker<'_, P> {
     fn proves(&mut self, pos: &P, legal: MoveList, budget: u32) -> Result<Found, String> {
         if self.verdict(pos)? == Some(Wdl::Win) {
             return Ok((0, 0));
+        }
+        if budget == 0 {
+            return Err(format!("{}: its line has no move left", show(pos)));
         }
         let mut moves = Vec::with_capacity(legal.len());
         for m in legal {
@@ -1107,8 +1243,9 @@ mod tests {
         assert_eq!(rook["highest_counter"], 97, "{rook}");
     }
 
-    /// Only Atomic's proofs may name tablebases, and a checker without them
-    /// cannot check one that does.
+    /// Standard chess, Chess960, Atomic, and Antichess proofs may name
+    /// tablebases (and report null when checked without them); Three-check and
+    /// Crazyhouse proofs may not.
     #[test]
     fn tablebases_are_atomic_s() {
         let written = proof(TWO, Color::White, 2, &TWO_LINE);
@@ -1116,7 +1253,23 @@ mod tests {
         let chess = checked(&rewritten(&written.bytes, &indices, |header| {
             header["tablebases"] = 3.into()
         }));
-        assert_eq!(chess["valid"], false, "{chess}");
+        assert_eq!(chess["valid"], serde_json::Value::Null, "{chess}");
+        let three_check: shakmaty::variant::ThreeCheck =
+            parse_fen("4k3/8/8/8/8/8/8/R3K3 w - - 2+3 0 1").unwrap();
+        let tc = write(
+            "3check",
+            &three_check,
+            Color::White,
+            2,
+            None,
+            |_, _, _, _| None,
+        )
+        .unwrap();
+        let (_, tc_idx) = decode(&tc.bytes).unwrap();
+        let tc_tb = checked(&rewritten(&tc.bytes, &tc_idx, |header| {
+            header["tablebases"] = 3.into()
+        }));
+        assert_eq!(tc_tb["valid"], false, "{tc_tb}");
         // Rxe7 blows up the black king.
         let root: shakmaty::variant::Atomic =
             parse_fen("4k3/4q3/8/8/8/8/8/4RK2 w - - 0 1").unwrap();
@@ -1451,6 +1604,21 @@ mod tests {
         assert!(seen > 10_000, "{seen}");
     }
 
+    // Also run in a process with a low open-file limit. Hold every view
+    // at once, as the Syzygy reader does across a batch of proofs.
+    #[cfg(all(any(unix, windows), target_pointer_width = "64"))]
+    #[test]
+    fn checker_maps_more_tables_than_the_descriptor_budget() {
+        use shakmaty_syzygy::filesystem::ReadHint;
+
+        let files = super::checker_files();
+        let path = std::path::Path::new(file!());
+        let views: Vec<_> = (0..128).map(|_| files.open(path).unwrap()).collect();
+        for view in views {
+            assert_eq!(view.read_u8_at(0, ReadHint::Header).unwrap(), b'/');
+        }
+    }
+
     /// The module's code, before its tests, names no path into the rest of
     /// the crate.
     #[test]
@@ -1678,5 +1846,19 @@ mod tests {
         let passing: Antichess = parse_fen("8/8/8/8/3pP3/3P1b2/8/2B5 b - e3 0 1").unwrap();
         assert!(passing.ep_square(shakmaty::EnPassantMode::Legal).is_some());
         assert!(!super::locked(&passing) && !passing.dead());
+        for fen in [
+            "8/7b/8/8/5p2/5P2/8/B7 w - - 0 1",
+            "8/7b/8/8/4p3/5P2/8/B7 w - - 0 1",
+            "8/7b/8/8/8/3b4/8/B2B1R2 w - - 0 1",
+            "8/7b/8/8/5P2/5P2/8/B6b w - - 0 1",
+            "8/7b/8/8/5p2/5P2/8/B6N w - - 0 1",
+        ] {
+            let pos: Antichess = parse_fen(fen).unwrap();
+            assert_eq!(
+                super::may_reach_locked(&pos),
+                crate::antichess::tablebases::may_reach_locked(pos.board()),
+                "{fen}"
+            );
+        }
     }
 }

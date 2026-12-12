@@ -9,12 +9,8 @@
 //! never repeat a position, since every line's remaining length shrinks.
 
 use shakmaty::{
-    Bitboard, CastlingMode, Color, EnPassantMode, File, Move, MoveList, Position, PositionError,
-    Rank, attacks,
-    fen::Fen,
-    uci::UciMove,
-    variant::Antichess,
-    zobrist::{Zobrist64, Zobrist128},
+    Bitboard, Color, EnPassantMode, File, Move, MoveList, Position, Rank, attacks,
+    variant::Antichess, zobrist::Zobrist128,
 };
 
 /// The highest 50-move counter at which a game that has not ended goes on.
@@ -89,7 +85,7 @@ pub fn insufficient_material(pos: &Antichess) -> bool {
 /// A position's key: its pieces, side to move and a capturable en passant
 /// square, without the move counters.
 pub fn key(pos: &Antichess) -> u64 {
-    pos.zobrist_hash::<Zobrist64>(EnPassantMode::Legal).0
+    crate::chess::key(pos)
 }
 
 /// A position's key in 128 bits, for tables too large for `key` to keep
@@ -181,20 +177,16 @@ impl Packed {
 }
 
 pub fn uci(m: Move) -> String {
-    m.to_uci(CastlingMode::Standard).to_string()
+    crate::chess::uci(m)
 }
 
 /// The legal move written in UCI.
 pub fn parse_uci(pos: &Antichess, text: &str) -> Result<Move, String> {
-    let uci: UciMove = text
-        .parse()
-        .map_err(|_| format!("{text:?} is not a UCI move"))?;
-    uci.to_move(pos)
-        .map_err(|_| format!("{text} is not legal in {}", fen(pos)))
+    crate::chess::parse_uci(pos, text)
 }
 
 pub fn fen(pos: &Antichess) -> String {
-    Fen::from_position(pos, EnPassantMode::Legal).to_string()
+    crate::chess::fen(pos)
 }
 
 /// The position part of a FEN, without the move counters.
@@ -205,10 +197,5 @@ pub fn short_fen(pos: &Antichess) -> String {
 /// The position a FEN describes. Antichess has no castling, so castling
 /// rights a FEN claims are dropped.
 pub fn parse_fen(text: &str) -> Result<Antichess, String> {
-    let fen: Fen = text
-        .parse()
-        .map_err(|err| format!("bad FEN {text:?}: {err}"))?;
-    fen.into_position(CastlingMode::Standard)
-        .or_else(PositionError::ignore_invalid_castling_rights)
-        .map_err(|err| format!("illegal Antichess position {text:?}: {err}"))
+    crate::chess::parse_fen(text)
 }

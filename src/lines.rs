@@ -48,6 +48,31 @@ impl Verdicts<shakmaty::variant::Atomic> for crate::tablebase::Tablebase {
     }
 }
 
+impl Verdicts<shakmaty::Chess> for crate::tablebase::Syzygy<shakmaty::Chess> {
+    fn verdict(&self, pos: &shakmaty::Chess) -> Option<bool> {
+        match self.probe(pos)? {
+            crate::tablebase::Verdict::Win => Some(true),
+            crate::tablebase::Verdict::Loss => Some(false),
+            crate::tablebase::Verdict::Other => None,
+        }
+    }
+}
+
+impl Verdicts<shakmaty::variant::Antichess>
+    for crate::tablebase::Syzygy<shakmaty::variant::Antichess>
+{
+    fn verdict(&self, pos: &shakmaty::variant::Antichess) -> Option<bool> {
+        if crate::antichess::tablebases::may_reach_locked(pos.board()) {
+            return None;
+        }
+        match self.probe(pos)? {
+            crate::tablebase::Verdict::Win => Some(true),
+            crate::tablebase::Verdict::Loss => Some(false),
+            crate::tablebase::Verdict::Other => None,
+        }
+    }
+}
+
 /// A subproof's tree size and length in attacker moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Measure {
@@ -94,10 +119,6 @@ pub fn of<P: Game>(
 impl<P: Game> Proof<P> {
     pub fn attacker(&self) -> Color {
         self.attacker
-    }
-
-    pub fn variant(&self) -> &'static str {
-        self.variant
     }
 
     /// How the game stands, for the attacker.
@@ -689,6 +710,5 @@ mod tests {
         );
         let pgn = pgn.unwrap();
         assert!(!pgn.contains("[Variant"), "{pgn}");
-        let _ = proof.variant();
     }
 }

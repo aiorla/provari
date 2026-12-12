@@ -1,7 +1,8 @@
 # Using provari
 
 This guide explains every command and option of provari. For what provari
-is and a quick start, see the [README](README.md).
+is and a quick start, see the [README](../README.md); for benchmark results and
+how they were run, see [BENCHMARKS.md](BENCHMARKS.md).
 
 - [Games](#games)
 - [Proving a position](#proving-a-position)
@@ -13,22 +14,30 @@ is and a quick start, see the [README](README.md).
 - [Evaluating positions](#evaluating-positions)
 - [Proof files](#proof-files)
 - [The browser build](#the-browser-build)
-- [The benchmark](#the-benchmark)
 
 ## Games
 
 provari searches Atomic by default. `--variant chess`, `chess960`,
-`3check` (Three-check) or `crazyhouse` names another game for `prove`, `bench`,
-`check` and `eval`; `line` and `refine` read the game from the proof, and
-`uci` from `UCI_Variant`. Every game follows Lichess's rules. The
-tablebases and the provability model are Atomic's alone. Each game's
-search is guided by its network: Atomic's by provari's network and model,
-chess, Three-check, Crazyhouse and Antichess by varifish's network for the
-game, and Chess960 by chess's, each taken by its name from the working
-directory or next to the program, where `fetch.sh` puts them (`--network
-FILE` names another); `--guide hand` searches without. Antichess is played
-by `uci`; its other commands need a build with
-`--features antichess-tablebases`.
+`3check` (Three-check), `crazyhouse` or `antichess` names another game for
+`prove`, `bench`, `check` and `eval`; `line` and `refine` read the game from
+the proof, and `uci` from `UCI_Variant`. Every game follows Lichess's rules.
+The provability model is Atomic's alone. Standard chess, Chess960, Atomic and
+Antichess accept Syzygy endgame tablebases via `--tablebases DIR[:DIR]` (WDL
+and optional DTZ: `.rtbw`/`.rtbz` for chess and Chess960, `.atbw`/`.atbz` for
+Atomic, `.gtbw`/`.stbw` and `.gtbz`/`.stbz` for Antichess). By default every
+variant proves exact mates (or variant wins), using tablebases to refute
+non-winning lines, enforce DTZ distance/50-move bounds, and play out winning
+DTZ endgames into self-contained proofs (`"tablebases": 0`) that check without
+tablebases; `--tablebase-wins` lets proofs end at tablebase wins instead. Each
+game's search is guided by its network: Atomic's by provari's network and
+model, chess, Three-check, Crazyhouse and Antichess by varifish's network for
+the game, and Chess960 by chess's, each taken by its name from the working
+directory or next to the program, where `fetch.sh` puts them (`fetch.sh [DIR
+[WHAT...]]` also accepts individual names: `atomic`, `atomic-model`, `chess`,
+`3check`, `crazyhouse`, `antichess`; `--network FILE` names another);
+`--guide hand` searches without. Building with `--features antichess-tablebases`
+adds support for Tolius's 2–4 piece depth-to-win `.an0` tables via
+`--tablebases` (and the `serve` / `unpack-tables` commands).
 
 Chess960 is chess but for castling, from the king's and its rook's own
 squares: its FEN writes the rights as X-FEN or Shredder-FEN does (`HAha`
@@ -38,12 +47,15 @@ in the corners, and drop any other rights a FEN gives.
 
 ## Proving a position
 
-In a win, every line ends as the game does for the defender: in Atomic, its
-king exploded or mated, or a position that the tablebases score as won; in
-Three-check, mated or checked a third time; in Antichess, with no piece or
-move left. provari follows Lichess's rules with the 50-move rule, and one
-rule of its own: no line of a proof may repeat a position. Any win counts;
-`--shorten` looks for shorter ones.
+Each line must win for the attacker. In Antichess the attacker wins when
+it is their turn and they have no pieces or no legal moves. In the other
+games the attacker wins by checkmate, by exploding the defender's king in
+Atomic or by giving a third check in Three-check. With `--tablebase-wins`,
+a line may also end at a proven tablebase win for the attacker.
+
+The 50-move rule applies in every game except Crazyhouse. No line of a
+proof may repeat a position. Any win counts. Use `--shorten` to look for
+a shorter one.
 
 `provari prove` says what it found: a win with its length and a longest line,
 or that there is none, or, when its budget runs out first, the line the search
@@ -76,23 +88,26 @@ without `--progress` a search keeps none.
 
 | Option | Default | What it does |
 |---|---|---|
-| `--variant V` | `atomic` | The game: `atomic`, `chess`, `chess960`, `3check` or `crazyhouse`. |
+| `--variant V` | `atomic` | The game: `atomic`, `chess`, `chess960`, `3check`, `crazyhouse` or `antichess`. |
 | `--seconds S` | 10 | The time budget. |
 | `--nodes N` | none | A node budget; with `--seconds`, whichever comes first. |
 | `--memory MB` | from the budget | Each search's memory: 192 MB for 10 s, 1.5 GB for 60 s. |
 | `--threads N` | 1 | Each search's threads, which share its memory; its default memory grows with them. |
 | `--max-memory MB` | half the machine's memory | The most memory the searches may take together. |
 | `--attacker white\|black` | the side to move | Whose win to prove. |
-| `--most N` | none | Only wins in at most N moves, a tablebase win counting where it is reached. |
+| `--most N` | none | Only wins in at most N moves (with `--tablebase-wins`, a tablebase win counts where reached). |
 | `--shorten` | off | After a win, looks for shorter ones within the budget. |
-| `--tablebases DIR` | none | The tablebases' folders, separated by `:` (`;` on Windows). |
+| `--tablebases DIR` | none | Syzygy WDL/DTZ tables (`.rtbw`/`.rtbz`, `.atbw`/`.atbz`, `.gtbw`/`.stbw`/`.gtbz`/`.stbz`, plus Tolius `.an0` with `--features antichess-tablebases`), separated by `:` (`;` on Windows). |
+| `--tablebase-wins` | off | Allow lines to end at tablebase wins. A proof that uses such an ending needs the tables to check it. |
+| `--tablebase-playout M` | `auto` | For searches without a move bound, `auto` tries DTZ-guided play at the root and in selected small endings. Set a piece-count cap `N` or use `0` to disable playout while keeping refutations and bounds. |
 | `--proofs PATH` | none | Where to write the proof (for `bench`, a folder). |
 | `--out PATH` | | Where `bench` writes. |
-| `--workers N` | 1 | Searches, checks or conversions at a time. |
+| `--through N` | all | Run through position N of the same input, counting completed positions. |
+| `--workers N` | 1 | Searches or checks at a time. |
 | `--progress S` | 1 for the status line, else none | How often a search reports its progress, in seconds; 0 for never. |
 | `--json` | off | Prints the result, and the progress, as JSON. |
 | `--guide model\|network\|hand\|none` | the strongest available | What guides the search. |
-| `--model FILE`, `--network FILE` | the game's own, by name in the working directory or next to the program | Another model or network. Atomic's network is one of varifish's (SFNNv20) pruned for provari, from provari's `networks` release, and a model is fitted to one network; another game's network is varifish's for it, from varifish's `networks` release. `data/networks.txt` names each game's, and `fetch.sh` downloads them; a search without its own says where to download it and goes with the hand-crafted guide. |
+| `--model FILE`, `--network FILE` | the game's own, by name in the working directory or next to the program | Another model or network. Atomic's network is one of varifish's (SFNNv20) pruned for provari, from provari's `networks` release, and a model is fitted to one network; another game's network is varifish's for it, from varifish's `networks` release. `data/networks.txt` names each game's, and `fetch.sh` downloads them; a search without its own says where to download it and searches without it (with the hand-crafted guide in Atomic). |
 | `--seed S` | 0 | Varies the search, deterministically. |
 
 ## Searching many positions
@@ -103,9 +118,24 @@ without `--progress` a search keeps none.
 {"id": "q1", "fen": "r1b1kbnr/ppp3pp/n4q2/3pppN1/1P1PP3/8/P1P2PPP/RNBQKB1R w KQkq - 0 1"}
 ```
 
-with an optional `attacker`, and appends a result for each position to
-`--out`. Positions already there are skipped, so an interrupted run picks up
-where it stopped.
+with an optional `attacker` and `most`. Use a unique string ID for each
+position. With `--proofs DIR`, use a single filename per ID. Avoid `.`,
+`..` and IDs containing `/`, `\`, `:` or a null character. The `ID.pvr`
+names must be distinct on that filesystem. For example, `Q1` and `q1`
+conflict on a case-insensitive disk. Provari checks every ID before the
+first search, even with `--through` or on resume.
+
+With `--out results.jsonl`, keep `results.jsonl.run.json` beside
+the results. It records SHA-256 hashes of the input, executable, network,
+model and settings. Each new result carries the run's `run_sha256`. When the
+whole suite finishes, the manifest also records the results' SHA-256.
+
+Repeat the command to resume. For batches, keep the input file unchanged
+and increase `--through`, for example from 100 to 200. A changed run,
+damaged results or older output without a manifest needs a new `--out`
+and a fresh proof directory. Only one writer may use an output at a time.
+Keep tablebase files fixed throughout a run. The manifest records the
+configured tablebase paths without reading the entire collection.
 
 ## Checking proofs
 
@@ -115,18 +145,28 @@ search's code. It prints a JSON line for each proof with `valid`: true,
 false, or null when it cannot check it (tablebases missing, or past its
 limits, such as `--seconds S` per proof). It exits with 1 unless every proof
 is valid. It reads every game's proofs, and `--variant V` also refuses one
-of another game; `--tablebases DIR` gives it Atomic's tables, for the
-proofs whose lines end at them. A valid proof's line gives the 50-move
-counter its root may go up to and still be won (`highest_counter`). A check
-walks at most 20 million positions, some 10 GB; for larger proofs, `--memory MB` sets
-the memory its walks may take, 2,000 positions a MB, shared among
-`--workers`.
+of another game; `--tablebases DIR` gives it Syzygy WDL tables (`.rtbw`,
+`.atbw`, `.gtbw`/`.stbw`), for proofs whose lines end at them (`--tablebase-wins`).
+On 64-bit systems the checker maps the files as it needs them. Keep the
+files on reliable storage and leave them unchanged during search and verification.
+
+Antichess can use partial Syzygy sets to guide search. With `--tablebase-wins`
+a proof can stop only up to the largest piece count with every WDL material
+from two pieces up, including both pawned and pawnless tables. For instance,
+complete 2–4 piece WDL plus partial 5-piece WDL allows stops through four pieces.
+DTZ files are optional.
+
+For a valid proof, `highest_counter` gives the largest halfmove counter
+at the root for which the proof still holds. It is `null` in Crazyhouse.
+A check walks at most 20 million positions, some 10 GB. For larger proofs,
+`--memory MB` sets the memory its walks may take, 2,000 positions a MB,
+shared among `--workers`.
 
 ## Exploring a proof
 
 `provari line PROOF [MOVES]` shows, after the moves given (SAN or UCI), the
 proof's move, every defence with the moves it lasts, and a longest line. It
-reads every game's proofs; `--tablebases DIR` gives it Atomic's tables.
+reads every game's proofs; `--tablebases DIR` gives it the proof's game's Syzygy tables.
 `--pgn FILE` writes the proof's tree for a PGN viewer, and `--until N` stops
 its lines once the proof wins within N moves, which keeps the tree small.
 
@@ -141,9 +181,13 @@ default, makes the proof's tree smaller, its positions counted along every
 line; `--objective positions` the distinct positions it lists. It reads
 every game's proofs, from either side's move, searches with the game's own
 search, writes them again, and prints what changed as a JSON line. The
-searches take the game's options as `prove` does: `--seed`, `--network`
-for every game but Antichess, and for Atomic also `--tablebases`, `--model`
-and `--guide`. Check the refined proof like any other.
+searches accept `--seed`, `--network` and `--guide` as in `prove`. Atomic
+also accepts `--model`.
+
+In chess, Chess960, Atomic and Antichess, use `--tablebases DIR` to guide
+the search. A self-contained proof stays self-contained unless you pass
+`--tablebase-wins`. If the input already ends lines at tablebase wins,
+supply those tables for refinement. Check the refined proof like any other.
 
 ## UCI
 
@@ -167,7 +211,9 @@ proof number and the line as `provari prove` shows them, in an
 |---|---|---|
 | `Hash` | 1024 | Each search's memory in MB. |
 | `Threads` | 1 | Each search's threads, which share its memory. |
-| `SyzygyPath` | empty | The tablebases' folders. |
+| `SyzygyPath` | empty | Syzygy tablebases' folders (chess, Atomic and/or Antichess), separated by `:` (`;` on Windows). |
+| `TablebaseWins` | false | Allow tablebase endings (`score cp`, 20000 minus the line's plies). A win played to the end gets `score mate N`. The command `go mate N` always requires a win played to the end. |
+| `TablebasePlayout` | `Auto` | DTZ-guided mate playout: `Auto`, `0` (off), or a piece-count cap (`3`–`7`). |
 | `Attacker` | `Mover` | Whose win to search for: `Mover`, `White` or `Black`. |
 | `Shorten` | false | After a win, looks for shorter ones and reports each. |
 | `UCI_ShowCurrLine` | false | Sends the line being searched (`currline`). |
@@ -177,9 +223,10 @@ proof number and the line as `provari prove` shows them, in an
 ## Evaluating positions
 
 `provari eval [--variant V] NETWORK < FENS` reads a FEN a line and prints the
-network's evaluation of each for the side to move. Atomic's network is read
-pruned for provari or whole; chess's, Three-check's and Crazyhouse's are
-varifish's, whole.
+network's evaluation of each for the side to move. Atomic and Antichess
+accept whole networks and networks pruned for provari. Chess, Chess960,
+Three-check and Crazyhouse use whole networks. Chess960 uses the chess
+network.
 
 ## Proof files
 
@@ -199,11 +246,11 @@ Atomic by default) and the files the build gives it:
 ```sh
 web/build.sh --network atomic=data/network-3d76258c556c.nnue \
     --model data/model-51be8f472304.json --tablebases DIR \
-    --network chess=data/chess-684d0e60e71d.nnue \
-    --network chess960=data/chess-684d0e60e71d.nnue \
+    --network chess=data/chess-6abd563d6cfa.nnue \
+    --network chess960=data/chess-6abd563d6cfa.nnue \
     --network 3check=data/3check-ae396b7e8123.nnue \
     --network crazyhouse=data/crazyhouse-b39a7a9b9831.nnue \
-    --network antichess=data/antichess-9dde4091383a.nnue \
+    --network antichess=data/antichess-f0223e0d8dbd.nnue \
     [--share DIR]... [OUT]
 ```
 
@@ -225,28 +272,3 @@ zstd's C code, `rustup target add wasm32-wasip1-threads` and
 `rustup component add llvm-tools`. `node web/compare.mjs` checks the browser
 build against the native one for every game it has, with the worker running
 in Node (`web/node.mjs`).
-
-## The benchmark
-
-The [README](README.md#benchmark)'s table compares provari with the
-strongest public Atomic engines on the 200 positions of
-[bench/high200.jsonl](bench/high200.jsonl): positions with White to move that
-Atomic-Stockfish rates as won (+15 or more after at least 100 million nodes)
-without finding a mate. Each program searched each position once at each time
-limit, on one thread of a Mac mini (M2) with 1 GB of memory and the
-tablebases up to 5 pieces. A win counts for provari once `provari check`
-verifies its proof, and for an engine when its last score is a mate or a
-tablebase win. provari's row comes from:
-
-```sh
-for seconds in 1 10 60; do
-    provari bench bench/high200.jsonl --seconds $seconds --memory 1024 \
-        --shorten --workers 4 --tablebases DIR --proofs proofs-$seconds \
-        --out results-$seconds.jsonl
-    provari check proofs-$seconds/*.pvr --tablebases DIR
-done
-```
-
-The engines ran with `go movetime`, `Threads` 1, `Hash` 1024 and the same
-tablebases, and varifish and Atomic-Stockfish used the network provari
-carried then, Atomic-Stockfish's `atomic_run3b_e202_l05`.

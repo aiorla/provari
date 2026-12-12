@@ -18,9 +18,10 @@
 //! status line shows them (`text`); and where the GUI turns UCI_ShowCurrLine
 //! on, the line as `currline`.
 
+use std::any::{Any, TypeId};
 use std::io::Write;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -29,7 +30,12 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use shakmaty::{Color, Move, Position as _, uci::UciMove};
 
-use provari::{STACK, dfpn::Dfpn, tablebase::Tablebase, variant, walk};
+use provari::{
+    STACK,
+    dfpn::Dfpn,
+    tablebase::{self, Syzygy, Tablebase},
+    variant, walk,
+};
 
 use super::{Commanded, Inputs, Options, cli_chess, parse, physical_mb, text, warn, with_defaults};
 
@@ -79,9 +85,9 @@ type Out = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// `provari uci [OPTIONS]`: the options choose the guide, and give
 /// `UCI_Variant` (`--variant`, whose game alone `--network` guides), `Hash`
-/// (`--memory`), `Threads` (`--threads`), `SyzygyPath` (`--tablebases`,
-/// Atomic's tables), `Attacker` (`--attacker`) and `Shorten` (`--shorten`)
-/// their defaults;
+/// (`--memory`), `Threads` (`--threads`), `SyzygyPath` (`--tablebases`),
+/// `TablebaseWins` (`--tablebase-wins`), `Attacker` (`--attacker`) and
+/// `Shorten` (`--shorten`) their defaults.
 /// `--progress S` is how often a search prints its progress, every second by
 /// default, 0 for never. Each search's budget comes from its `go`.
 pub fn run(args: &[String]) -> Result<(), String> {
@@ -95,13 +101,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if options.proofs.is_some() || options.out.is_some() {
         return Err("provari uci writes no files".into());
     }
+    if options.table.is_some() {
+        return Err("--table is for serve --variant antichess".into());
+    }
+    if options.share {
+        return Err("--share is for serve --variant antichess".into());
+    }
     let variant = match options.variant.as_str() {
         "atomic" => "atomic",
         "chess" => "chess",
         "chess960" => "chess960",
         "3check" => "3check",
         "crazyhouse" => "crazyhouse",
-        "antichess" | cli_chess::ANTICHESS => "antichess",
+        "antichess" => "antichess",
         other => {
             return Err(format!(
                 "provari uci plays {}, not {other}",
@@ -110,11 +122,24 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     };
     // Atomic's inputs, which SyzygyPath changes, its own network and model
-    // where `--variant` names another game; the other games open their own
-    // at each go.
+    // where `--variant` names another game. The other games cache their
+    // inputs across consecutive searches.
     let inputs = if variant == "atomic" {
         Inputs::open(&with_defaults(&options, "atomic", &mut warn))?
     } else {
+        if let Some(dir) = options.tablebases.as_deref() {
+            match variant {
+                "chess" | "chess960" => {
+                    Syzygy::<shakmaty::Chess>::open(dir).map_err(|e| format!("tablebases: {e}"))?;
+                }
+                "antichess" => {
+                    cli_chess::antichess::open_tablebases(&options)?;
+                }
+                other => {
+                    return Err(format!("--tablebases is not for --variant {other}"));
+                }
+            }
+        }
         let mut atomic = options.clone();
         (atomic.tablebases, atomic.network, atomic.model) = (None, None, None);
         Inputs::open(&with_defaults(&atomic, "atomic", &mut warn))?
@@ -131,6 +156,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Cache key for the last non-Atomic game's opened `Inputs` (network and
+/// optional Antichess tablebases), so consecutive `go` calls reuse them.
+#[derive(PartialEq, Eq)]
+struct InputsKey {
+    kind: TypeId,
+    network: Option<PathBuf>,
+    tablebases: Option<PathBuf>,
+    tablebase_memory: Option<usize>,
+}
+
 /// The engine between commands: its options, the position set up, and the
 /// search running, if any.
 struct Engine {
@@ -138,6 +173,8 @@ struct Engine {
     /// completes with its budget.
     options: Options,
     inputs: Arc<Inputs>,
+    /// Cached inputs for the last non-Atomic game searched.
+    cached: Option<(InputsKey, Arc<dyn Any + Send + Sync>)>,
     /// The tablebases' folders, as `SyzygyPath` gives them.
     syzygy: String,
     /// The game, as `UCI_Variant` names it.
@@ -204,6 +241,7 @@ impl Engine {
         Engine {
             options,
             inputs: Arc::new(inputs),
+            cached: None,
             syzygy,
             variant: "atomic",
             networked: "",
@@ -285,6 +323,10 @@ impl Engine {
         } else {
             &self.syzygy
         };
+        let playout = match self.options.tablebase_playout {
+            None => "Auto".to_owned(),
+            Some(n) => n.to_string(),
+        };
         let hash = self.options.memory.unwrap_or(HASH);
         for line in [
             format!("id name provari {}", env!("CARGO_PKG_VERSION")),
@@ -295,6 +337,14 @@ impl Engine {
                 self.options.threads
             ),
             format!("option name SyzygyPath type string default {syzygy}"),
+            format!(
+                "option name TablebaseWins type check default {}",
+                self.options.tablebase_wins
+            ),
+            format!(
+                "option name TablebasePlayout type combo default {playout} \
+                 var Auto var 0 var 3 var 4 var 5 var 6 var 7"
+            ),
             format!(
                 "option name Attacker type combo default {attacker} var Mover var White var Black"
             ),
@@ -344,6 +394,23 @@ impl Engine {
                 _ => self.say(&format!("Threads is from 1 to {MOST_THREADS}, not {value}")),
             },
             "syzygypath" => self.open_tables(&value),
+            "tablebasewins" => match value.to_ascii_lowercase().as_str() {
+                "true" => self.options.tablebase_wins = true,
+                "false" => self.options.tablebase_wins = false,
+                _ => self.say(&format!("TablebaseWins is true or false, not {value}")),
+            },
+            "tablebaseplayout" => {
+                if value.eq_ignore_ascii_case("auto") {
+                    self.options.tablebase_playout = None;
+                } else {
+                    match value.parse::<u32>() {
+                        Ok(n) => self.options.tablebase_playout = Some(n),
+                        Err(_) => self.say(&format!(
+                            "TablebasePlayout is Auto, 0, or a piece count, not {value}"
+                        )),
+                    }
+                }
+            }
             "attacker" => match value.to_ascii_lowercase().as_str() {
                 "mover" => self.options.attacker = None,
                 "white" => self.options.attacker = Some(Color::White),
@@ -382,40 +449,95 @@ impl Engine {
     }
 
     /// Opens the tables `SyzygyPath` names, folders separated as `PATH`
-    /// separates them, or none for `<empty>`.
+    /// separates them, or none for `<empty>`. Works for Atomic, standard
+    /// chess/Chess960, and Antichess regardless of the order `UCI_Variant`
+    /// and `SyzygyPath` are sent.
     fn open_tables(&mut self, value: &str) {
         let path = if value == "<empty>" { "" } else { value };
-        let tables = match path {
-            "" => Ok(None),
-            path => Tablebase::open(Path::new(path)).map(Some),
-        };
+        let game = self.game();
         self.finish();
+        self.cached = None;
         // A search lets go of the inputs before its best move.
         let Some(inputs) = Arc::get_mut(&mut self.inputs) else {
             self.say("the tablebases cannot change during a search");
             return;
         };
-        match tables {
-            Ok(tables) => {
-                let pieces = tables.as_ref().map(Tablebase::max_pieces);
-                inputs.tablebase = tables;
-                self.syzygy = path.to_owned();
-                if let Some(pieces) = pieces {
-                    self.say(&format!("tablebases of up to {pieces} pieces"));
+        if path.is_empty() {
+            inputs.tablebase = None;
+            self.syzygy.clear();
+            self.options.tablebases = None;
+            return;
+        }
+        let spec = Path::new(path);
+        let atomic_dirs = matching_dirs::<shakmaty::variant::Atomic>(spec, false);
+        let chess_dirs = matching_dirs::<shakmaty::Chess>(spec, false);
+        let antichess_dirs = matching_dirs::<shakmaty::variant::Antichess>(spec, true);
+
+        let atomic_tb = atomic_dirs.as_deref().map(Tablebase::open).transpose();
+        let chess_tb = chess_dirs
+            .as_deref()
+            .map(Syzygy::<shakmaty::Chess>::open)
+            .transpose();
+        let antichess_tb = antichess_dirs.as_ref().map(|dirs| {
+            let mut probe = self.options.clone();
+            probe.tablebases = Some(dirs.clone());
+            cli_chess::antichess::open_tablebases(&probe)
+        });
+
+        let mut summary = Vec::new();
+        let mut loaded_atomic = None;
+        if let Ok(Some(tb)) = atomic_tb {
+            summary.push(format!("atomic up to {} pieces", tb.max_pieces()));
+            loaded_atomic = Some(tb);
+        }
+        if let Ok(Some(tb)) = chess_tb {
+            summary.push(format!("chess up to {} pieces", tb.max_pieces()));
+        }
+        if let Some(Ok(opened)) = antichess_tb {
+            let pieces = opened
+                .syzygy
+                .map(|s| s.max_pieces())
+                .unwrap_or(0)
+                .max(if opened.dtw.is_some() { 4 } else { 0 });
+            if pieces > 0 {
+                summary.push(format!("antichess up to {pieces} pieces"));
+            }
+        }
+        if summary.is_empty() {
+            let error = match game {
+                "chess" | "chess960" => Syzygy::<shakmaty::Chess>::open(spec)
+                    .err()
+                    .map(|e| e.to_string()),
+                "antichess" => {
+                    let mut probe = self.options.clone();
+                    probe.tablebases = Some(spec.to_path_buf());
+                    cli_chess::antichess::open_tablebases(&probe).err()
                 }
+                _ => Tablebase::open(spec).err().map(|e| e.to_string()),
             }
-            Err(error) => {
-                inputs.tablebase = None;
-                self.syzygy.clear();
-                self.say(&format!("tablebases: {error}"));
-            }
+            .unwrap_or_else(|| format!("{path}: no Syzygy tablebases found"));
+            inputs.tablebase = None;
+            self.syzygy.clear();
+            self.options.tablebases = None;
+            self.say(&format!("tablebases: {error}"));
+            return;
+        }
+        inputs.tablebase = loaded_atomic;
+        self.syzygy = path.to_owned();
+        self.options.tablebases = Some(spec.to_path_buf());
+        if summary.len() == 1
+            && let Some(pieces) = inputs.tablebase.as_ref().map(Tablebase::max_pieces)
+        {
+            self.say(&format!("tablebases of up to {pieces} pieces"));
+        } else {
+            self.say(&format!("tablebases: {}", summary.join(", ")));
         }
     }
 
     /// Sets up a position of the game: checks the words, which `go` reads
     /// again.
     fn set_up(&self, args: &[&str]) -> Result<Vec<String>, String> {
-        use variant::{AntichessLayer, Chess, Crazyhouse, ThreeCheck};
+        use variant::{Antichess, Chess, Crazyhouse, ThreeCheck};
         match self.game() {
             "chess" => set_up::<<Chess as provari::chess::Rules>::Pos>(args, false).map(|_| ()),
             "chess960" => set_up::<shakmaty::Chess>(args, true).map(|_| ()),
@@ -426,7 +548,7 @@ impl Engine {
                 set_up::<<Crazyhouse as provari::chess::Rules>::Pos>(args, false).map(|_| ())
             }
             "antichess" => {
-                set_up::<<AntichessLayer as provari::chess::Rules>::Pos>(args, false).map(|_| ())
+                set_up::<<Antichess as provari::chess::Rules>::Pos>(args, false).map(|_| ())
             }
             _ => set_up::<shakmaty::variant::Atomic>(args, false).map(|_| ()),
         }?;
@@ -437,7 +559,7 @@ impl Engine {
     /// game `UCI_Variant` names: Atomic's own search, or the game's search
     /// on the layer, guided by `--network` where `--variant` named the game.
     fn go(&mut self, args: &[&str]) {
-        use variant::{AntichessLayer, Chess, Chess960, Crazyhouse, Guided, ThreeCheck};
+        use variant::{Antichess, Chess, Chess960, Crazyhouse, ThreeCheck};
         // A game's search takes `--network` where `--variant` named the
         // game, else the game's own (`with_defaults`): chess's network guides
         // Chess960 too.
@@ -447,20 +569,15 @@ impl Engine {
             (own.network, own.model) = (None, None);
         }
         let own = match game {
-            "atomic" | "antichess" => own,
+            "atomic" => own,
             game => with_defaults(&own, game, &mut warn),
         };
-        let guided = own.network.is_some();
         match game {
-            "chess" if guided => self.go_as::<Guided<Chess>>(args, own),
             "chess" => self.go_as::<Chess>(args, own),
-            "chess960" if guided => self.go_as::<Guided<Chess960>>(args, own),
             "chess960" => self.go_as::<Chess960>(args, own),
-            "3check" if guided => self.go_as::<Guided<ThreeCheck>>(args, own),
             "3check" => self.go_as::<ThreeCheck>(args, own),
-            "crazyhouse" if guided => self.go_as::<Guided<Crazyhouse>>(args, own),
             "crazyhouse" => self.go_as::<Crazyhouse>(args, own),
-            "antichess" => self.go_as::<AntichessLayer>(args, own),
+            "antichess" => self.go_as::<Antichess>(args, own),
             _ => self.go_as::<variant::Atomic>(args, own),
         }
     }
@@ -485,17 +602,57 @@ impl Engine {
         options.nodes = limits.nodes;
         options.most = limits.mate;
         options.progress = None;
+        // The GUI's settings persist across games. Only apply them to games
+        // with tables, and always play wins out under `go mate`.
+        options.variant = G::NAME.to_owned();
+        if !G::TABLEBASES {
+            options.tablebase_playout = None;
+        }
+        if !G::TABLEBASES || limits.mate.is_some() {
+            options.tablebase_wins = false;
+        }
         let every = self.options.progress.unwrap_or(1.0);
         // The game's own inputs: Atomic's are the engine's, which SyzygyPath
-        // changes; another game's open for each go, without Atomic's tables
-        // and model.
+        // changes; another game's are cached by variant and file paths so
+        // consecutive `go` calls do not reload its network on every move.
         let inputs = match G::shared(&self.inputs) {
             Some(inputs) => Ok(inputs),
             None => {
                 let mut own = options.clone();
-                own.tablebases = None;
+                own.tablebases =
+                    self.options
+                        .tablebases
+                        .as_deref()
+                        .and_then(|spec| match G::NAME {
+                            "chess" | "chess960" => matching_dirs::<shakmaty::Chess>(spec, false),
+                            "antichess" => {
+                                matching_dirs::<shakmaty::variant::Antichess>(spec, true)
+                            }
+                            _ => None,
+                        });
+                if !G::AIDED {
+                    own.tablebase_memory = None;
+                }
                 own.model = None;
-                G::refuse(&own).and_then(|()| G::open(&own)).map(Arc::new)
+                let key = InputsKey {
+                    kind: TypeId::of::<G::Inputs>(),
+                    network: own.network.clone(),
+                    tablebases: own.tablebases.clone(),
+                    tablebase_memory: own.tablebase_memory,
+                };
+                if let Some((cached_key, cached_inputs)) = &self.cached
+                    && *cached_key == key
+                    && let Ok(inputs) = Arc::clone(cached_inputs).downcast::<G::Inputs>()
+                {
+                    Ok(inputs)
+                } else {
+                    G::refuse(&own).and_then(|()| G::open(&own)).map(|opened| {
+                        let inputs = Arc::new(opened);
+                        self.cached =
+                            Some((key, Arc::clone(&inputs) as Arc<dyn Any + Send + Sync>));
+                        inputs
+                    })
+                }
             }
         };
         let inputs = match inputs {
@@ -511,7 +668,6 @@ impl Engine {
             options,
             started,
             deadline: started + Duration::from_secs_f64(seconds),
-            exact: limits.mate.is_some(),
             every: (every > 0.0).then(|| Duration::from_secs_f64(every)),
             currline: self.currline,
             chess960: self.chess960 || G::CHESS960,
@@ -568,6 +724,37 @@ impl Engine {
             let _ = running.thread.join();
         }
     }
+}
+
+/// Filters a `PATH`-separated list of directories to those containing Syzygy
+/// tablebase files for `S` (and, when `dtw` is true, Tolius `.an0` folders).
+fn matching_dirs<S: tablebase::Variant>(spec: &Path, dtw: bool) -> Option<PathBuf> {
+    let mut kept = Vec::new();
+    for dir in std::env::split_paths(spec) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let ok = tablebase::dir_has_files::<S>(&dir).unwrap_or(false) || (dtw && dir_has_an0(&dir));
+        if ok {
+            kept.push(dir);
+        }
+    }
+    (!kept.is_empty())
+        .then(|| std::env::join_paths(kept).ok())
+        .flatten()
+        .map(PathBuf::from)
+}
+
+fn dir_has_an0(dir: &Path) -> bool {
+    std::fs::read_dir(dir).ok().is_some_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry
+                .path()
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("an0"))
+        })
+    })
 }
 
 /// What `go` asks for: times in milliseconds.
@@ -688,9 +875,6 @@ struct Job<G: Commanded> {
     options: Options,
     started: Instant,
     deadline: Instant,
-    /// Under `go mate`, where the search plays tablebase wins out
-    /// (`set_exact`), its proofs need no tables, and their lengths are exact.
-    exact: bool,
     /// How often the search prints its progress, if at all.
     every: Option<Duration>,
     /// Whether it sends its line as `currline`.
@@ -742,9 +926,6 @@ impl<G: Commanded> Job<G> {
         // The GUI's clock runs from `go`, before the memory is set up.
         search.set_deadline(self.deadline);
         search.set_stop(stop);
-        if self.exact {
-            search.set_exact();
-        }
         let started = self.started;
         if let Some(every) = self.every {
             let (progress_out, from) = (out.clone(), root.clone());
@@ -762,7 +943,6 @@ impl<G: Commanded> Job<G> {
             root,
             attacker,
             inputs,
-            exact: self.exact,
             started,
             chess960: self.chess960,
             out,
@@ -773,10 +953,11 @@ impl<G: Commanded> Job<G> {
             say(&report.no_win(&search, self.options.most));
             return None;
         };
-        let mut best = report.win(&search);
+        let mut best = report.win(&search, length);
         if self.options.shorten {
-            let shortening = search.shorten(root, length, |search, _| {
-                if let Ok(win) = report.describe(search)
+            let start = best.as_ref().map_or(length, |win| win.moves).min(length);
+            let shortening = search.shorten(root, start, |search, length| {
+                if let Ok(win) = report.describe(search, length)
                     && best.as_ref().is_none_or(|best| win.moves < best.moves)
                 {
                     report.print(&win, search);
@@ -849,7 +1030,6 @@ struct Report<'a, G: Commanded> {
     root: &'a G::Pos,
     attacker: Color,
     inputs: &'a G::Inputs,
-    exact: bool,
     started: Instant,
     chess960: bool,
     out: &'a Out,
@@ -866,14 +1046,15 @@ struct Win {
 impl<G: Commanded> Report<'_, G> {
     /// The win of a search that has found one, as its proof is written: a
     /// longest line against its moves.
-    fn describe(&self, search: &Dfpn<'_, G>) -> Result<Win, String> {
+    fn describe(&self, search: &Dfpn<'_, G>, length: u32) -> Result<Win, String> {
         let (moves, tablebases, mut line) =
-            G::described(search, self.inputs, self.root, self.attacker, self.exact)?;
+            G::described(search, self.inputs, self.root, self.attacker, length)?;
         if line.is_empty() {
-            // The tables decide the root itself: a move that wins at once,
-            // or for the defender, who loses whatever it plays, any.
+            // The tables decide the root itself: a move that wins at once or
+            // preserves the tablebase win, or for the defender, any reply.
             line.extend(if self.root.turn() == self.attacker {
                 walk::winning(self.root, self.attacker)
+                    .or_else(|| G::tablebase_move(self.inputs, self.root))
             } else {
                 self.root.legal_moves().first().copied()
             });
@@ -889,8 +1070,8 @@ impl<G: Commanded> Report<'_, G> {
     }
 
     /// Reports the first win a search found.
-    fn win(&self, search: &Dfpn<'_, G>) -> Option<Win> {
-        match self.describe(search) {
+    fn win(&self, search: &Dfpn<'_, G>, length: u32) -> Option<Win> {
+        match self.describe(search, length) {
             Ok(win) => {
                 self.print(&win, search);
                 Some(win)
@@ -1037,6 +1218,8 @@ mod tests {
             "option name Hash type spin default 32 min 1 max 1048576",
             "option name Threads type spin default 1 min 1 max 1024",
             "option name SyzygyPath type string default <empty>",
+            "option name TablebaseWins type check default false",
+            "option name TablebasePlayout type combo default Auto var Auto var 0 var 3 var 4 var 5 var 6 var 7",
             "option name Attacker type combo default Mover var Mover var White var Black",
             "option name Shorten type check default false",
             "option name UCI_ShowCurrLine type check default false",
@@ -1133,13 +1316,87 @@ mod tests {
             [
                 "info depth 1 score mate 1 nodes 1 pv a1a8",
                 "bestmove a1a8",
-                "info depth 3 score mate 2 nodes 11 pv a1a8 e8d7 a8a7",
+                "info depth 3 score mate 2 nodes 5 pv a1a8 e8d7 a8a7",
                 "bestmove a1a8",
                 "info depth 1 score mate 1 nodes 1 pv R@a8",
                 "bestmove R@a8",
                 "info depth 2 score mate 1 nodes 2 pv a1c1 b2c1q",
                 "bestmove a1c1",
             ],
+            "{lines:?}"
+        );
+    }
+
+    /// A GUI can leave tablebase options set when it switches games. A
+    /// fresh search and one reusing the same inputs must find the same win.
+    #[test]
+    fn tablebase_options_follow_the_active_game() {
+        for (game, position, best) in [
+            (
+                "3check",
+                "position fen 4k3/8/8/8/8/8/8/R3K3 w - - 2+3 0 1",
+                "bestmove a1a8",
+            ),
+            (
+                "crazyhouse",
+                "position fen 6k1/5ppp/8/8/8/8/8/6K1[R] w - - 0 1",
+                "bestmove R@a8",
+            ),
+        ] {
+            let variant = format!("setoption name UCI_Variant value {game}");
+            for (option, wins, playout) in [
+                ("setoption name TablebaseWins value true", true, None),
+                ("setoption name TablebasePlayout value 0", false, Some(0)),
+            ] {
+                let (mut engine, lines) = engine();
+                engine.options.guide = Some("hand".to_owned());
+                for command in [option, &variant, position, "go nodes 100", "go nodes 100"] {
+                    assert!(engine.command(command));
+                }
+                engine.finish();
+                let lines = lines.lock().unwrap();
+                let moves: Vec<_> = lines
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|l| l.starts_with("bestmove "))
+                    .collect();
+                assert_eq!(moves, [best, best], "{game} {option}: {lines:?}");
+                drop(lines);
+                // The setting remains available when the GUI switches back.
+                assert!(engine.command("setoption name UCI_Variant value chess"));
+                assert_eq!(engine.options.tablebase_wins, wins);
+                assert_eq!(engine.options.tablebase_playout, playout);
+            }
+        }
+    }
+
+    /// `--guide hand` on `provari uci` clears the guide for games without a
+    /// hand-crafted evaluation, Antichess included, rather than refusing it.
+    #[test]
+    fn antichess_accepts_hand_guide() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let record = lines.clone();
+        let out: Out = Arc::new(move |line: &str| record.lock().unwrap().push(line.to_owned()));
+        let (_, options) = parse(&[
+            "--memory".to_owned(),
+            "16".to_owned(),
+            "--guide".to_owned(),
+            "hand".to_owned(),
+        ])
+        .unwrap();
+        let engine = Engine::new(options, inputs(), out);
+        engine.serve(
+            [
+                "setoption name UCI_Variant value antichess",
+                "position fen 8/8/8/8/8/8/1p6/R7 w - - 0 1",
+                "go nodes 1000",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+        let lines = lines.lock().unwrap();
+        assert!(
+            lines.iter().any(|line| line == "bestmove a1c1"),
             "{lines:?}"
         );
     }
@@ -1168,7 +1425,6 @@ mod tests {
                 root: &root,
                 attacker: Color::White,
                 inputs: &inputs,
-                exact: false,
                 started: Instant::now(),
                 chess960: false,
                 out: &out,
@@ -1350,6 +1606,8 @@ mod tests {
         let lines = session(&[
             "setoption name Hash value 0",
             "setoption name Threads value 0",
+            "setoption name TablebaseWins value maybe",
+            "setoption name TablebasePlayout value bogus",
             "setoption name Attacker value red",
             "setoption name Shorten value maybe",
             "setoption name UCI_ShowCurrLine value perhaps",
@@ -1363,6 +1621,8 @@ mod tests {
             [
                 "info string Hash is from 1 to 1048576 MB, not 0",
                 "info string Threads is from 1 to 1024, not 0",
+                "info string TablebaseWins is true or false, not maybe",
+                "info string TablebasePlayout is Auto, 0, or a piece count, not bogus",
                 "info string the attacker is Mover, White or Black, not red",
                 "info string Shorten is true or false, not maybe",
                 "info string UCI_ShowCurrLine is true or false, not perhaps",
@@ -1464,5 +1724,75 @@ mod tests {
         }
         assert_eq!(currlines, progress(&shown), "{shown:?}");
         assert_eq!(progress(&run("0", &search)), 0);
+    }
+
+    #[test]
+    fn clearing_syzygy_path_releases_antichess_tables() {
+        use crate::cli_chess::antichess::Opened;
+        use std::fs;
+
+        // Dropping the cached inputs must also drop the Syzygy tables.
+        assert!(std::mem::needs_drop::<Opened>());
+        let dir = std::env::temp_dir().join(format!("provari-uci-syzygy-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(
+            dir.join("KvB.stbw"),
+            [
+                0x7b, 0xf6, 0x93, 0x15, 1, 0, 0x66, 0xbb, 0x80, 4, 0x80, 4, 0, 0, 0, 0,
+            ],
+        )
+        .unwrap();
+
+        let (mut engine, _) = engine();
+        assert!(engine.command("setoption name UCI_Variant value antichess"));
+        assert!(engine.command(&format!(
+            "setoption name SyzygyPath value {}",
+            dir.display()
+        )));
+        assert!(engine.command("position fen 5b2/8/8/6K1/8/8/8/8 b - - 0 1"));
+        assert!(engine.command("go nodes 100"));
+        engine.finish();
+        let (key, inputs) = engine.cached.as_ref().expect("cached Antichess inputs");
+        assert_eq!(key.tablebases.as_deref(), Some(dir.as_path()));
+        let cached = Arc::downgrade(inputs);
+        assert!(engine.command("go nodes 100"));
+        engine.finish();
+        assert!(cached.upgrade().is_some());
+        assert!(engine.command("setoption name SyzygyPath value <empty>"));
+        assert!(cached.upgrade().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Consecutive `go` commands for a non-Atomic variant reuse the cached
+    /// `Inputs` instead of reopening them each move, and switching variants
+    /// replaces the cached entry.
+    #[test]
+    fn caches_non_atomic_inputs_across_go() {
+        let (mut engine, _) = engine();
+        assert!(engine.command("setoption name UCI_Variant value antichess"));
+        assert!(engine.command("position fen 8/8/8/8/8/8/1p6/R7 w - - 0 1"));
+        assert!(engine.command("go nodes 100"));
+        engine.finish();
+        let first = Arc::clone(&engine.cached.as_ref().expect("cached antichess inputs").1);
+        assert!(engine.command("go nodes 100"));
+        engine.finish();
+        let second = Arc::clone(&engine.cached.as_ref().expect("cached antichess inputs").1);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        assert!(engine.command("setoption name UCI_Variant value chess"));
+        assert!(engine.command("position fen 6k1/5ppp/8/8/8/8/8/R3R1K1 w - - 0 1"));
+        assert!(engine.command("go nodes 100"));
+        engine.finish();
+        let third = Arc::clone(&engine.cached.as_ref().expect("cached chess inputs").1);
+        assert!(!Arc::ptr_eq(&first, &third));
+
+        // Chess960 shares Standard's network type, so toggling UCI_Chess960
+        // reuses the cached chess inputs without reloading.
+        assert!(engine.command("setoption name UCI_Chess960 value true"));
+        assert!(engine.command("position fen 2rkr3/2p1p3/8/8/8/8/8/RK6 w A - 0 1"));
+        assert!(engine.command("go nodes 100"));
+        engine.finish();
+        let fourth = Arc::clone(&engine.cached.as_ref().expect("cached chess960 inputs").1);
+        assert!(Arc::ptr_eq(&third, &fourth));
     }
 }

@@ -51,10 +51,49 @@ impl<'a> crate::chess::position::Movers<'a, crate::board::Atom> for Mover<'a> {
     fn of(pos: &'a Position) -> Mover<'a> {
         Mover::new(pos)
     }
+
+    #[inline(always)]
+    fn of_for(pos: &'a Position, attacking: bool, _need_plain: bool) -> Mover<'a> {
+        if attacking {
+            Mover::new(pos)
+        } else {
+            Mover::for_checks(pos)
+        }
+    }
 }
 
 impl<'a> Mover<'a> {
     pub fn new(pos: &'a Position) -> Mover<'a> {
+        Self::build::<true, true, true, true>(pos)
+    }
+
+    /// A mover for defender scoring: skips threat-target blocker scans, since
+    /// defender moves never query `plain` or `threats`.
+    pub fn for_checks(pos: &'a Position) -> Mover<'a> {
+        Self::build::<true, true, false, true>(pos)
+    }
+
+    /// A mover for legality and king-exposure checks (`replies`, `exposed`,
+    /// `simulate_defences`): skips Zobrist base, check masks, and threat masks.
+    pub fn for_defence(pos: &'a Position) -> Mover<'a> {
+        Self::build::<false, false, false, true>(pos)
+    }
+
+    /// A mover for mate-in-one checks: skips Zobrist base, threat masks, and
+    /// opponent attack maps.
+    pub fn for_mate(pos: &'a Position) -> Mover<'a> {
+        Self::build::<false, true, false, false>(pos)
+    }
+
+    /// A mover for move legality counting alone.
+    pub fn for_legality(pos: &'a Position) -> Mover<'a> {
+        Self::build::<false, false, false, false>(pos)
+    }
+
+    #[inline(always)]
+    fn build<const BASE: bool, const CHECKS: bool, const THREATS: bool, const EXPOSES: bool>(
+        pos: &'a Position,
+    ) -> Mover<'a> {
         let us = pos.turn();
         let ours = pos.by_color(us);
         let theirs = pos.by_color(!us);
@@ -78,7 +117,8 @@ impl<'a> Mover<'a> {
             king: Bitboard::EMPTY,
         };
         let mut uncovering = Bitboard::EMPTY;
-        if let Some(king) = their_king
+        if CHECKS
+            && let Some(king) = their_king
             && !touching
         {
             check_squares.pawn = attacks::pawn_attacks(!us, king);
@@ -89,19 +129,46 @@ impl<'a> Mover<'a> {
             uncovering = blockers(pos, king, us) & ours;
         }
         let beside = |king: Option<Square>| king.map_or(Bitboard::EMPTY, attacks::king_attacks);
-        let beside_us = beside(our_king) & !beside(their_king);
-        let targets = beside(their_king) & !beside(our_king) & theirs;
-        let (their_steps, their_reach) = attack_map(pos, !us);
-        let mut uncovering_targets = Bitboard::EMPTY;
-        for target in targets {
-            uncovering_targets |= blockers(pos, target, us) & ours;
-        }
-        let diagonal = pos.by_role(Role::Bishop) | pos.by_role(Role::Queen);
-        let straight = pos.by_role(Role::Rook) | pos.by_role(Role::Queen);
+        let (beside_us, beside_them, their_steps, their_reach, their_diagonal, their_straight) =
+            if EXPOSES {
+                let beside_them = beside(their_king);
+                let beside_us = beside(our_king) & !beside_them;
+                let (their_steps, their_reach) = attack_map(pos, !us);
+                let queens = pos.by_role(Role::Queen);
+                let diagonal = pos.by_role(Role::Bishop) | queens;
+                let straight = pos.by_role(Role::Rook) | queens;
+                (
+                    beside_us,
+                    beside_them,
+                    their_steps,
+                    their_reach,
+                    diagonal & theirs,
+                    straight & theirs,
+                )
+            } else {
+                (
+                    Bitboard::EMPTY,
+                    Bitboard::EMPTY,
+                    Bitboard::EMPTY,
+                    Bitboard::EMPTY,
+                    Bitboard::EMPTY,
+                    Bitboard::EMPTY,
+                )
+            };
+        let (targets, uncovering_targets) = if THREATS {
+            let targets = beside(their_king) & !beside(our_king) & theirs;
+            let mut uncovering_targets = Bitboard::EMPTY;
+            for target in targets {
+                uncovering_targets |= blockers(pos, target, us) & ours;
+            }
+            (targets, uncovering_targets)
+        } else {
+            (Bitboard::EMPTY, Bitboard::EMPTY)
+        };
         Mover {
             pos,
             us,
-            base: pos.child_base(),
+            base: if BASE { pos.child_base() } else { 0 },
             our_king,
             their_king,
             tested,
@@ -112,11 +179,11 @@ impl<'a> Mover<'a> {
             theirs,
             beside_us,
             exposed: beside_us & ours,
-            beside_them: beside(their_king),
+            beside_them,
             their_steps,
             their_reach,
-            their_diagonal: diagonal & theirs,
-            their_straight: straight & theirs,
+            their_diagonal,
+            their_straight,
             targets,
             uncovering_targets,
         }
@@ -147,23 +214,52 @@ impl<'a> Mover<'a> {
         quiet.then_some((from, to))
     }
 
+    /// Whether a pseudo-legal move is legal, returning the occupancy after it
+    /// and whether it captures without computing Zobrist hashes.
+    #[inline]
+    pub fn legal_occupied(&self, m: Move) -> Option<(Bitboard, bool)> {
+        if let Some((from, to)) = self.quiet(m)
+            && !self.tested.contains(from)
+        {
+            return Some((self.pos.occupied().without(from).with(to), false));
+        }
+        let (occupied, capture) = self.pos.occupied_after(m);
+        let from = m.from();
+        let our_king = if m.is_castle() {
+            CastlingSide::from_queen_side(m.to() < from).king_to(self.us)
+        } else if Some(from) == self.our_king {
+            m.to()
+        } else {
+            self.our_king?
+        };
+        if !occupied.contains(our_king) {
+            return None;
+        }
+        if let Some(their_king) = self.their_king
+            && occupied.contains(their_king)
+            && self.pos.checked_after(our_king, !self.us, occupied)
+        {
+            return None;
+        }
+        Some((occupied, capture))
+    }
+
     /// Whether a pseudo-legal move is legal: a quiet move by a piece that is
     /// neither the king nor tested always is.
     pub fn legal(&self, m: Move) -> bool {
-        if let Some((from, _)) = self.quiet(m)
-            && !self.tested.contains(from)
-        {
-            return true;
-        }
-        self.pos.legal(m)
+        self.legal_occupied(m).is_some()
     }
 
     /// Whether a legal move explodes the other king.
     pub fn explodes_them(&self, effect: &Effect) -> bool {
-        effect.capture
-            && self
-                .their_king
-                .is_some_and(|king| !effect.occupied.contains(king))
+        self.explodes_them_after(effect.occupied, effect.capture)
+    }
+
+    /// Whether a legal move leaving `occupied` and `capture` explodes the
+    /// other king.
+    #[inline(always)]
+    pub fn explodes_them_after(&self, occupied: Bitboard, capture: bool) -> bool {
+        capture && self.their_king.is_some_and(|king| !occupied.contains(king))
     }
 
     /// Where our king stands after a legal move.
@@ -179,7 +275,7 @@ impl<'a> Mover<'a> {
     }
 
     /// Our pieces after a legal move, by the board's occupancy after it.
-    fn ours_after(&self, m: Move, effect: &Effect) -> Bitboard {
+    fn ours_after(&self, m: Move, occupied: Bitboard, capture: bool) -> Bitboard {
         let (from, to) = (m.from(), m.to());
         if m.is_castle() {
             let side = CastlingSide::from_queen_side(to < from);
@@ -190,16 +286,36 @@ impl<'a> Mover<'a> {
                 .with(side.king_to(self.us))
                 .with(side.rook_to(self.us));
         }
-        if effect.capture {
-            return self.ours & effect.occupied;
+        if capture {
+            return self.ours & occupied;
         }
         self.ours.without(from).with(to)
+    }
+
+    /// Whether a pseudo-legal move might check the other king: skips quiet
+    /// non-promoting moves by non-king pieces that neither land on a check
+    /// square nor uncover a slider.
+    #[inline(always)]
+    pub fn might_check(&self, m: Move) -> bool {
+        if let Some((from, to)) = self.quiet(m)
+            && m.promotion().is_none()
+        {
+            let role = self.pos.role_at(from).expect("a piece to move");
+            return !self.touching
+                && (self.check_squares.get(role).contains(to) || self.uncovering.contains(from));
+        }
+        true
     }
 
     /// Whether a legal move checks the other king: for a quiet move other
     /// than a king's or a promotion, from the check squares and the uncovering
     /// pieces; otherwise from the occupancy it leaves.
     pub fn gives_check(&self, m: Move, effect: &Effect) -> bool {
+        self.gives_check_after(m, effect.occupied, effect.capture)
+    }
+
+    /// `gives_check` from `occupied` and `capture` alone, without an `Effect`.
+    pub fn gives_check_after(&self, m: Move, occupied: Bitboard, capture: bool) -> bool {
         let Some(their_king) = self.their_king else {
             return false;
         };
@@ -220,7 +336,6 @@ impl<'a> Mover<'a> {
                 && self.uncovering.contains(from)
                 && !attacks::aligned(from, to, their_king);
         }
-        let occupied = effect.occupied;
         if !occupied.contains(their_king) {
             return false;
         }
@@ -232,7 +347,7 @@ impl<'a> Mover<'a> {
         let landed = if m.is_castle() {
             let side = CastlingSide::from_queen_side(to < from);
             Some((side.rook_to(self.us), Role::Rook))
-        } else if effect.capture || Some(from) == self.our_king {
+        } else if capture || Some(from) == self.our_king {
             None
         } else {
             let role = self.pos.role_at(from).expect("a piece to move");
@@ -243,11 +358,14 @@ impl<'a> Mover<'a> {
             vacated.add(to);
         }
         let stayed = self.ours & occupied & !vacated & !self.pos.by_role(Role::King);
-        if (self.pos.attackers_to(their_king, occupied) & stayed).any() {
+        if self
+            .pos
+            .attacked_by_non_king(their_king, self.us, stayed, occupied)
+        {
             return true;
         }
         landed.is_some_and(|(square, role)| {
-            attacks::attacks(square, role.of(self.us), occupied).contains(their_king)
+            piece_attacks(role, self.us, square, occupied).contains(their_king)
         })
     }
 
@@ -256,23 +374,43 @@ impl<'a> Mover<'a> {
     /// what they did, and a slider's attacks change only through the squares
     /// the move touches.
     pub fn exposes(&self, m: Move, effect: &Effect) -> bool {
+        self.exposes_after(m, effect.occupied, effect.capture)
+    }
+
+    /// `exposes` from `occupied` and `capture` alone, without an `Effect`.
+    pub fn exposes_after(&self, m: Move, occupied: Bitboard, capture: bool) -> bool {
         let (from, to) = (m.from(), m.to());
-        let occupied = effect.occupied;
-        if !effect.capture && !m.is_castle() {
+        if !capture && !m.is_castle() {
             let exposed = if Some(from) == self.our_king {
                 attacks::king_attacks(to) & self.ours.without(from) & !self.beside_them
             } else {
                 self.exposed.without(from) | (self.beside_us & Bitboard::from(to))
             };
+            if exposed.is_empty() {
+                return false;
+            }
             if (exposed & self.their_steps).any() {
                 return true;
             }
-            if !self.their_reach.contains(from) && !self.their_reach.contains(to) {
-                return (exposed & self.their_reach).any();
+            let candidates = if !self.their_reach.contains(from) {
+                let reached = exposed & self.their_reach;
+                if !self.their_reach.contains(to) {
+                    return reached.any();
+                }
+                reached
+            } else {
+                exposed
+            };
+            if candidates.is_empty() {
+                return false;
             }
-            return exposed.into_iter().any(|square| {
-                (attacks::bishop_attacks(square, occupied) & self.their_diagonal).any()
-                    || (attacks::rook_attacks(square, occupied) & self.their_straight).any()
+            let has_diag = self.their_diagonal.any();
+            let has_straight = self.their_straight.any();
+            return candidates.into_iter().any(|square| {
+                (has_diag
+                    && (attacks::bishop_attacks(square, occupied) & self.their_diagonal).any())
+                    || (has_straight
+                        && (attacks::rook_attacks(square, occupied) & self.their_straight).any())
             });
         }
         // A capture or castling: judge the board it leaves.
@@ -285,12 +423,13 @@ impl<'a> Mover<'a> {
         let Some(their_king) = self.their_king.filter(|king| occupied.contains(*king)) else {
             return false;
         };
-        let ours = self.ours_after(m, effect);
+        let ours = self.ours_after(m, occupied, capture);
         let exposed = attacks::king_attacks(our_king) & ours & !attacks::king_attacks(their_king);
         let capturers = self.theirs & occupied & !self.pos.by_role(Role::King);
-        exposed
-            .into_iter()
-            .any(|square| (self.pos.attackers_to(square, occupied) & capturers).any())
+        exposed.into_iter().any(|square| {
+            self.pos
+                .attacked_by_non_king(square, !self.us, capturers, occupied)
+        })
     }
 
     /// Whether after a legal move their king touches ours, or can step beside
@@ -323,8 +462,11 @@ impl<'a> Mover<'a> {
         if !self.touching && self.check_squares.get(role).contains(to) {
             return false;
         }
+        if self.targets.is_empty() {
+            return true;
+        }
         let occupied = self.pos.occupied() ^ Bitboard::from(from) ^ Bitboard::from(to);
-        (attacks::attacks(to, role.of(self.us), occupied) & self.targets).is_empty()
+        (piece_attacks(role, self.us, to, occupied) & self.targets).is_empty()
     }
 
     /// Whether the defender can blow up the piece a quiet move just moved
@@ -385,10 +527,13 @@ impl<'a> Mover<'a> {
         if let Some((from, to)) = self.quiet(m)
             && !self.uncovering_targets.contains(from)
         {
+            if self.targets.is_empty() {
+                return 0;
+            }
             let role = m
                 .promotion()
                 .unwrap_or_else(|| self.pos.role_at(from).expect("a piece to move"));
-            let attacked = attacks::attacks(to, role.of(self.us), effect.occupied);
+            let attacked = piece_attacks(role, self.us, to, effect.occupied);
             return (attacked & self.targets).count() as u32;
         }
         // Otherwise judge the board the move leaves.
@@ -419,13 +564,15 @@ impl<'a> Mover<'a> {
             Some((to, m.promotion().unwrap_or(role)))
         };
         let landed_attacks = landed.map_or(Bitboard::EMPTY, |(square, role)| {
-            attacks::attacks(square, role.of(self.us), occupied)
+            piece_attacks(role, self.us, square, occupied)
         });
         targets
             .into_iter()
             .filter(|&target| {
                 landed_attacks.contains(target)
-                    || (self.pos.attackers_to(target, occupied) & stayed).any()
+                    || self
+                        .pos
+                        .attacked_by_non_king(target, self.us, stayed, occupied)
             })
             .count() as u32
     }
@@ -438,6 +585,19 @@ impl<'a> Mover<'a> {
         let pieces = self.pos.by_color(color) & effect.occupied & !kings;
         let bishops_only = (effect.occupied & !kings & !self.pos.by_role(Role::Bishop)).is_empty();
         pieces.count() <= 2 || bishops_only
+    }
+}
+
+/// Inline role-switched attack bitboard, avoiding out-of-line `attacks::attacks`.
+#[inline(always)]
+fn piece_attacks(role: Role, color: Color, square: Square, occupied: Bitboard) -> Bitboard {
+    match role {
+        Role::Pawn => attacks::pawn_attacks(color, square),
+        Role::Knight => attacks::knight_attacks(square),
+        Role::Bishop => attacks::bishop_attacks(square, occupied),
+        Role::Rook => attacks::rook_attacks(square, occupied),
+        Role::Queen => attacks::queen_attacks(square, occupied),
+        Role::King => attacks::king_attacks(square),
     }
 }
 
@@ -455,12 +615,19 @@ fn piece_value(role: Role) -> i32 {
 
 /// The pieces alone between a square and a slider of `sliders` aimed at it.
 fn blockers(pos: &Position, square: Square, sliders: Color) -> Bitboard {
-    let diagonal = pos.by_role(Role::Bishop) | pos.by_role(Role::Queen);
-    let straight = pos.by_role(Role::Rook) | pos.by_role(Role::Queen);
-    let aimed = (attacks::rook_attacks(square, Bitboard::EMPTY) & straight)
-        | (attacks::bishop_attacks(square, Bitboard::EMPTY) & diagonal);
+    let side = pos.by_color(sliders);
+    let queens = pos.by_role(Role::Queen);
+    let diagonal = side & (pos.by_role(Role::Bishop) | queens);
+    let straight = side & (pos.by_role(Role::Rook) | queens);
+    let mut aimed = Bitboard::EMPTY;
+    if straight.any() {
+        aimed |= attacks::rook_attacks(square, Bitboard::EMPTY) & straight;
+    }
+    if diagonal.any() {
+        aimed |= attacks::bishop_attacks(square, Bitboard::EMPTY) & diagonal;
+    }
     let mut blockers = Bitboard::EMPTY;
-    for slider in aimed & pos.by_color(sliders) {
+    for slider in aimed {
         let between = attacks::between(square, slider) & pos.occupied();
         if !between.more_than_one() {
             blockers |= between;
@@ -471,23 +638,26 @@ fn blockers(pos: &Position, square: Square, sliders: Color) -> Bitboard {
 
 /// What a side's pawns and knights attack, and what its sliders reach.
 fn attack_map(pos: &Position, side: Color) -> (Bitboard, Bitboard) {
+    const FILE_A: u64 = 0x0101_0101_0101_0101;
+    const FILE_H: u64 = 0x8080_8080_8080_8080;
     let occupied = pos.occupied();
-    let mut steps = Bitboard::EMPTY;
-    for from in pos.by_piece(side.pawn()) {
-        steps |= attacks::pawn_attacks(side, from);
-    }
+    let pawns = pos.by_piece(side.pawn()).0;
+    let mut steps = Bitboard(if side.is_white() {
+        ((pawns & !FILE_A) << 7) | ((pawns & !FILE_H) << 9)
+    } else {
+        ((pawns & !FILE_A) >> 9) | ((pawns & !FILE_H) >> 7)
+    });
     for from in pos.by_piece(side.knight()) {
         steps |= attacks::knight_attacks(from);
     }
+    let ours = pos.by_color(side);
+    let queens = pos.by_role(Role::Queen) & ours;
     let mut reach = Bitboard::EMPTY;
-    for from in pos.by_piece(side.bishop()) {
+    for from in (pos.by_role(Role::Bishop) & ours) | queens {
         reach |= attacks::bishop_attacks(from, occupied);
     }
-    for from in pos.by_piece(side.rook()) {
+    for from in (pos.by_role(Role::Rook) & ours) | queens {
         reach |= attacks::rook_attacks(from, occupied);
-    }
-    for from in pos.by_piece(side.queen()) {
-        reach |= attacks::queen_attacks(from, occupied);
     }
     (steps, reach)
 }
@@ -553,13 +723,13 @@ pub fn cannot_win(pos: &Position, color: Color) -> bool {
 /// moves do not let the other side explode its king at once, counting up to
 /// `most`: what a check's scoring needs, in one pass over the moves.
 pub fn replies(pos: &Position, most: u32) -> (bool, u32) {
-    let mover = Mover::new(pos);
+    let mover = Mover::for_defence(pos);
     let mut any = false;
     let mut safe = 0;
     for &m in pos.pseudo_legal().as_slice() {
-        if mover.legal(m) {
+        if let Some((occupied, capture)) = mover.legal_occupied(m) {
             any = true;
-            if !mover.exposes(m, &mover.effect(m)) {
+            if !mover.exposes_after(m, occupied, capture) {
                 safe += 1;
                 if safe >= most {
                     break;
@@ -572,12 +742,11 @@ pub fn replies(pos: &Position, most: u32) -> (bool, u32) {
 
 /// Whether the side to move has a legal move, trying king moves first.
 pub fn has_legal_move(pos: &Position) -> bool {
-    let mover = Mover::new(pos);
     pos.pseudo_legal()
         .as_slice()
         .iter()
         .rev()
-        .any(|m| mover.legal(*m))
+        .any(|m| pos.legal(*m))
 }
 
 #[cfg(test)]
@@ -625,30 +794,63 @@ mod tests {
                 let mut pos: Position = from_fen(start).unwrap();
                 for _ in 0..150 {
                     let mover = Mover::new(&pos);
+                    let checks = Mover::for_checks(&pos);
+                    let defence = Mover::for_defence(&pos);
+                    let mate = Mover::for_mate(&pos);
+                    let legality = Mover::for_legality(&pos);
                     let us = pos.turn();
                     let threat_before = exploding_capture(&pos, us).is_some();
                     let fen = Fen::from_position(&pos.to_atomic(), EnPassantMode::Legal);
                     let mut legal = Vec::new();
                     for &m in pos.pseudo_legal().as_slice() {
-                        assert_eq!(mover.legal(m), pos.legal(m), "{m:?} in {fen}");
-                        if !pos.legal(m) {
+                        let is_legal = pos.legal(m);
+                        assert_eq!(mover.legal(m), is_legal, "{m:?} in {fen}");
+                        assert_eq!(checks.legal(m), is_legal, "{m:?} in {fen}");
+                        assert_eq!(defence.legal(m), is_legal, "{m:?} in {fen}");
+                        assert_eq!(mate.legal(m), is_legal, "{m:?} in {fen}");
+                        assert_eq!(legality.legal(m), is_legal, "{m:?} in {fen}");
+                        if !is_legal {
+                            assert!(defence.legal_occupied(m).is_none(), "{m:?} in {fen}");
                             continue;
                         }
+                        let (occ, cap) = defence.legal_occupied(m).expect("legal move");
                         legal.push(m);
                         moves += 1;
                         let effect = mover.effect(m);
+                        assert_eq!(
+                            (occ, cap),
+                            (effect.occupied, effect.capture),
+                            "{m:?} in {fen}"
+                        );
+                        assert_eq!(checks.full_effect(m).hash, mover.full_effect(m).hash);
                         let next = pos.play(m);
                         assert_eq!(mover.full_effect(m).hash, next.hash(), "{m:?} in {fen}");
                         let exploded = next.king(!us).is_none();
                         assert_eq!(mover.explodes_them(&effect), exploded, "{m:?} in {fen}");
+                        assert_eq!(
+                            defence.explodes_them_after(occ, cap),
+                            exploded,
+                            "{m:?} in {fen}"
+                        );
                         if exploded {
                             continue;
                         }
                         let theirs = next.to_atomic();
                         let check = mover.gives_check(m, &effect);
                         assert_eq!(check, theirs.is_check(), "{m:?} in {fen}");
+                        assert_eq!(checks.gives_check(m, &effect), check, "{m:?} in {fen}");
+                        assert_eq!(mate.gives_check_after(m, occ, cap), check, "{m:?} in {fen}");
+                        if check {
+                            assert!(mate.might_check(m), "{m:?} in {fen}");
+                        }
                         let exposed = exploding_capture(&next, !us).is_some();
                         assert_eq!(mover.exposes(m, &effect), exposed, "{m:?} in {fen}");
+                        assert_eq!(checks.exposes(m, &effect), exposed, "{m:?} in {fen}");
+                        assert_eq!(
+                            defence.exposes_after(m, occ, cap),
+                            exposed,
+                            "{m:?} in {fen}"
+                        );
                         if !threat_before {
                             let threats = exploding_captures(&next, us);
                             assert_eq!(mover.threats(m, &effect), threats, "{m:?} in {fen}");

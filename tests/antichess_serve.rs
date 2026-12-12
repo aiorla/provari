@@ -251,3 +251,55 @@ fn takes_its_table_from_its_memory() {
         "--share"
     ]));
 }
+
+#[test]
+fn guides_with_varifish_network() {
+    let dir = scratch("varifish-network");
+    let network = dir.join("varifish.nnue");
+    std::fs::write(
+        &network,
+        provari::antichess::network::testing::sample_network(),
+    )
+    .expect("writes test network");
+    let proof = dir.join("d6.pvr");
+
+    let mut plain = Server::start();
+    let plain_won = plain.ask(&json!({"id": "d6", "fen": D6, "most": 14}).to_string());
+    let plain_refuted = plain.ask(&json!({"id": "d6-8", "fen": D6, "most": 8}).to_string());
+    plain.finish();
+
+    let mut guided = Server::with(&[
+        "serve",
+        "--variant",
+        "antichess",
+        "--memory",
+        "64",
+        "--network",
+        network.to_str().expect("UTF-8 path"),
+    ]);
+    let won = guided.ask(&json!({"id": "d6", "fen": D6, "most": 14, "proof": proof}).to_string());
+    assert_eq!(won["found"], true);
+    assert!(won["need"].as_u64().is_some_and(|need| need <= 14));
+    assert_ne!(won["nodes"], plain_won["nodes"]);
+
+    // Below `GUIDE_FROM`, guidance is skipped, so the search matches unguided.
+    let refuted = guided.ask(&json!({"id": "d6-8", "fen": D6, "most": 8}).to_string());
+    assert_eq!(refuted["found"], false);
+    assert_eq!(refuted["refuted"], true);
+    assert_eq!(refuted["nodes"], plain_refuted["nodes"]);
+    guided.finish();
+
+    let checked = Command::new(env!("CARGO_BIN_EXE_provari"))
+        .args(["check", "--variant", "antichess"])
+        .arg(&proof)
+        .output()
+        .expect("the checker runs");
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    let checked: Value = serde_json::from_slice(&checked.stdout).expect("a JSON line");
+    assert_eq!(checked["valid"], true);
+    std::fs::remove_dir_all(&dir).expect("the scratch directory goes");
+}

@@ -3,15 +3,22 @@
 //! they share: against the exhaustive baseline for what it finds, and against
 //! the checker, which shares no code with it, for what it writes.
 
+mod common;
+
 use serde_json::{Value, json};
 use shakmaty::variant::{Antichess, Atomic, Crazyhouse, ThreeCheck};
-use shakmaty::{Chess, Color, FromSetup, Position};
+use shakmaty::{Chess, Color, FromSetup, Position, Role};
 
+use common::{Limits, Outcome, Prover, Stop};
+use provari::board::Move;
 use provari::chess::check::check_proof;
 use provari::chess::exhaustive::fewest;
 use provari::chess::format::{Written, from_search};
-use provari::chess::search::{Limits, Outcome, Prover, Stop, over};
-use provari::chess::{Game, LAST_COUNTER, Rules, counter, fen, key, parse_fen, parse_fen_as};
+use provari::chess::search::over;
+use provari::chess::{
+    Ending, Game, LAST_COUNTER, Play, Rules, Take, child_key, counter, ending, fen, key, packed,
+    parse_fen, parse_fen_as, uci,
+};
 use provari::variant;
 
 fn position(text: &str) -> Chess {
@@ -30,7 +37,7 @@ fn crazyhouse(threads: usize) -> Prover<variant::Crazyhouse> {
     Prover::new((8, 8), threads).unwrap()
 }
 
-fn antichess(threads: usize) -> Prover<variant::AntichessLayer> {
+fn antichess(threads: usize) -> Prover<variant::Antichess> {
     Prover::new((8, 8), threads).unwrap()
 }
 
@@ -343,15 +350,199 @@ fn agrees_with_the_baseline_on_chess960_games() {
     assert!(wins >= 5 && castles >= 50, "{wins} {castles}");
 }
 
+/// A position as the search plays it: shakmaty's, with its key (`key`), which
+/// each move updates (`child_key`). Kept here as the reference board that
+/// provari's own `Position` is verified node-for-node against.
+#[derive(Clone)]
+struct ShakmatyBoard<P> {
+    pos: P,
+    key: u64,
+}
+
+impl<P: Position + Clone> ShakmatyBoard<P> {
+    fn new(pos: P) -> ShakmatyBoard<P> {
+        let key = key(&pos);
+        ShakmatyBoard { pos, key }
+    }
+
+    /// The shakmaty move a 16-bit one stands for, legal or not.
+    fn to_shakmaty(&self, m: Move) -> shakmaty::Move {
+        let (from, to) = (m.from(), m.to());
+        if let Some(role) = m.dropped() {
+            return shakmaty::Move::Put { role, to };
+        }
+        if m.is_en_passant() {
+            return shakmaty::Move::EnPassant { from, to };
+        }
+        if m.is_castle() {
+            return shakmaty::Move::Castle {
+                king: from,
+                rook: to,
+            };
+        }
+        let board = self.pos.board();
+        shakmaty::Move::Normal {
+            role: board.role_at(from).unwrap_or(Role::Pawn),
+            from,
+            capture: board.role_at(to),
+            to,
+            promotion: m.promotion(),
+        }
+    }
+
+    /// The position after a shakmaty move, legal here, with its key.
+    fn after_shakmaty(&self, m: shakmaty::Move) -> ShakmatyBoard<P> {
+        let key = child_key(&self.pos, self.key, m);
+        let mut pos = self.pos.clone();
+        pos.play_unchecked(m);
+        ShakmatyBoard { pos, key }
+    }
+}
+
+impl<P: Game> provari::dfpn::Board for ShakmatyBoard<P> {
+    fn hash(&self) -> u64 {
+        self.key
+    }
+
+    fn halfmoves(&self) -> u32 {
+        counter(&self.pos)
+    }
+
+    fn turn(&self) -> Color {
+        self.pos.turn()
+    }
+
+    fn play(&self, m: Move) -> ShakmatyBoard<P> {
+        self.after_shakmaty(self.to_shakmaty(m))
+    }
+
+    fn play_known(&self, m: Move, key: u64) -> ShakmatyBoard<P> {
+        let mut pos = self.pos.clone();
+        pos.play_unchecked(self.to_shakmaty(m));
+        ShakmatyBoard { pos, key }
+    }
+
+    fn pieces(&self) -> u32 {
+        self.pos.board().occupied().count() as u32
+    }
+
+    fn uci(&self, m: Move) -> String {
+        uci(self.to_shakmaty(m))
+    }
+
+    fn piece_to(&self, m: Move) -> usize {
+        let role = m
+            .dropped()
+            .or_else(|| self.pos.board().role_at(m.from()))
+            .map_or(0, |role| role as usize);
+        role * 64 + m.to() as usize
+    }
+}
+
+impl<P: Game> Play<P> for ShakmatyBoard<P> {
+    type Move = shakmaty::Move;
+    type Mover<'a> = &'a ShakmatyBoard<P>;
+
+    fn of(root: &P) -> ShakmatyBoard<P> {
+        ShakmatyBoard::new(root.clone())
+    }
+
+    fn mover(&self) -> &ShakmatyBoard<P> {
+        self
+    }
+
+    fn each_move(
+        &self,
+        _: &&ShakmatyBoard<P>,
+        mut take: impl FnMut(Move) -> Take,
+        mut each: impl FnMut(shakmaty::Move, u64, bool),
+    ) -> u32 {
+        let mut counted = 0;
+        for &m in &self.pos.legal_moves() {
+            match take(packed(m)) {
+                Take::List => each(m, child_key(&self.pos, self.key, m), m.is_zeroing()),
+                Take::Count => counted += 1,
+                Take::Skip => {}
+            }
+        }
+        counted
+    }
+
+    fn plain(board: &&ShakmatyBoard<P>, m: Move) -> bool {
+        if m.dropped().is_none() && (m.is_castle() || m.is_en_passant() || m.promotion().is_some())
+        {
+            return false;
+        }
+        let mut after = board.pos.clone();
+        after.play_unchecked(board.to_shakmaty(m));
+        !after.is_check()
+    }
+
+    fn packed(m: shakmaty::Move) -> Move {
+        packed(m)
+    }
+
+    fn after(&self, m: shakmaty::Move, key: u64) -> ShakmatyBoard<P> {
+        let mut pos = self.pos.clone();
+        pos.play_unchecked(m);
+        ShakmatyBoard { pos, key }
+    }
+
+    fn moves(&self) -> usize {
+        self.pos.legal_moves().len()
+    }
+
+    fn ending(&self, moves: usize) -> Ending {
+        ending(&self.pos, moves)
+    }
+
+    fn cannot_win(&self, color: Color) -> bool {
+        self.pos.cannot_win(color)
+    }
+}
+
+/// Standard chess searched on provari's own board without simulation or
+/// threat replay, to hold `Position<Standard>` node for node against
+/// `OnShakmaty`.
+enum PlainChess {}
+
+impl Rules for PlainChess {
+    type Pos = Chess;
+    type Board = provari::chess::position::Position;
+    type Aid = ();
+    const NAME: &'static str = "chess";
+    const HISTORY: bool = true;
+    const GROUP: Option<u32> = Some(3);
+    const SHORTCUT: bool = true;
+}
+
 /// Standard chess searched on shakmaty's board, as it was before provari had
 /// its own: what the search on its own board is held against.
 enum OnShakmaty {}
 
 impl Rules for OnShakmaty {
     type Pos = Chess;
-    type Board = provari::chess::Board<Chess>;
+    type Board = ShakmatyBoard<Chess>;
     type Aid = ();
     const NAME: &'static str = "chess";
+    const HISTORY: bool = true;
+    const GROUP: Option<u32> = Some(3);
+    const SHORTCUT: bool = true;
+}
+
+/// The same for Chess960 on provari's own board without simulation or threat
+/// replay.
+enum PlainChess960 {}
+
+impl Rules for PlainChess960 {
+    type Pos = Chess;
+    type Board = provari::chess::position::Position<provari::chess::position::Chess960>;
+    type Aid = ();
+    const NAME: &'static str = "chess960";
+    const CHESS960: bool = true;
+    const HISTORY: bool = true;
+    const GROUP: Option<u32> = Some(3);
+    const SHORTCUT: bool = true;
 }
 
 /// The same for Chess960.
@@ -359,10 +550,13 @@ enum Chess960OnShakmaty {}
 
 impl Rules for Chess960OnShakmaty {
     type Pos = Chess;
-    type Board = provari::chess::Board<Chess>;
+    type Board = ShakmatyBoard<Chess>;
     type Aid = ();
     const NAME: &'static str = "chess960";
     const CHESS960: bool = true;
+    const HISTORY: bool = true;
+    const GROUP: Option<u32> = Some(3);
+    const SHORTCUT: bool = true;
 }
 
 /// The same for Three-check.
@@ -370,9 +564,12 @@ enum ThreeCheckOnShakmaty {}
 
 impl Rules for ThreeCheckOnShakmaty {
     type Pos = ThreeCheck;
-    type Board = provari::chess::Board<ThreeCheck>;
+    type Board = ShakmatyBoard<ThreeCheck>;
     type Aid = ();
     const NAME: &'static str = "3check";
+    const HISTORY: bool = true;
+    const GROUP: Option<u32> = Some(9);
+    const SHORTCUT: bool = true;
 }
 
 /// The same for Crazyhouse.
@@ -380,9 +577,12 @@ enum CrazyhouseOnShakmaty {}
 
 impl Rules for CrazyhouseOnShakmaty {
     type Pos = Crazyhouse;
-    type Board = provari::chess::Board<Crazyhouse>;
+    type Board = ShakmatyBoard<Crazyhouse>;
     type Aid = ();
     const NAME: &'static str = "crazyhouse";
+    const HISTORY: bool = true;
+    const GROUP: Option<u32> = Some(9);
+    const SHORTCUT: bool = true;
 }
 
 /// The same for Antichess.
@@ -390,7 +590,7 @@ enum AntichessOnShakmaty {}
 
 impl Rules for AntichessOnShakmaty {
     type Pos = Antichess;
-    type Board = provari::chess::Board<Antichess>;
+    type Board = ShakmatyBoard<Antichess>;
     type Aid = ();
     const NAME: &'static str = "antichess";
 }
@@ -479,7 +679,7 @@ const WHOLE_BOARDS: [&str; 3] = [
 fn searches_node_for_node_as_on_shakmatys_board() {
     on_a_deep_stack(|| {
         let mut random = Random(0x1234_5678_9ABC_DEF1);
-        let mut pair = Pair::<variant::Chess, OnShakmaty>::new();
+        let mut pair = Pair::<PlainChess, OnShakmaty>::new();
         for pieces in [
             "KQk", "KRk", "KQkr", "KRRk", "KRBkr", "KQPkq", "KBNk", "KPPkp", "KQNkrp", "Kqrk",
             "KNkqp", "KQRkp", "KRRkpp", "KQBkb", "KBBkn", "KPkp",
@@ -512,7 +712,7 @@ fn searches_node_for_node_as_on_shakmatys_board() {
 fn searches_chess960_node_for_node_as_on_shakmatys_board() {
     on_a_deep_stack(|| {
         let mut random = Random(0x0960_1234_5678_0960);
-        let mut pair = Pair::<variant::Chess960, Chess960OnShakmaty>::new();
+        let mut pair = Pair::<PlainChess960, Chess960OnShakmaty>::new();
         pair.same_along_games(&mut random, &CHESS960);
         assert!(pair.searches > 200, "{}", pair.searches);
     });
@@ -1214,7 +1414,7 @@ const GIVEAWAYS: [&str; 20] = [
 fn antichess_searches_node_for_node_as_on_shakmatys_board() {
     on_a_deep_stack(|| {
         let mut random = Random(0x0A27_1C4E_55B0_A2D1);
-        let mut pair = Pair::<variant::AntichessLayer, AntichessOnShakmaty>::new();
+        let mut pair = Pair::<variant::Antichess, AntichessOnShakmaty>::new();
         for pieces in GIVEAWAYS {
             for _ in 0..10 {
                 let root = scattered_antichess(&mut random, pieces, &[0, 0, 0, 96, 98, 99]);
@@ -1564,4 +1764,619 @@ fn atomic_threads_prove_and_refute_what_one_does() {
             }
         }
     }
+}
+
+/// `provari eval --variant antichess` prints varifish's Antichess network's
+/// evaluations, and with the `antichess` feature Fairy-Stockfish's too.
+#[test]
+fn eval_reads_antichess_networks() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let dir = std::env::temp_dir().join(format!("provari-eval-antichess-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let varifish = dir.join("varifish.nnue");
+    std::fs::write(
+        &varifish,
+        provari::antichess::network::testing::sample_network(),
+    )
+    .unwrap();
+
+    let eval = |network: &std::path::Path, fens: &[&str]| -> Vec<i32> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_provari"))
+            .args(["eval", "--variant", "antichess"])
+            .arg(network)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("provari eval starts");
+        {
+            let mut input = child.stdin.take().expect("stdin");
+            for fen in fens {
+                writeln!(input, "{fen}\n").expect("writes FEN");
+            }
+        }
+        let output = child.wait_with_output().expect("provari eval finishes");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("UTF-8")
+            .lines()
+            .map(|line| line.parse().expect("an integer evaluation"))
+            .collect()
+    };
+
+    let fens = [
+        "rnbqkbnr/pppppppp/8/8/P7/8/1PPPPPPP/RNBQKBNR b - - 0 1",
+        "rnbk4/6p1/p7/3p4/8/4B3/2P1PK2/5B2 w - - 4 21",
+        "6K1/8/8/8/8/3k4/8/5n2 w - - 22 15",
+    ];
+    assert_eq!(eval(&varifish, &fens), vec![-1839, 1122, 1362]);
+
+    #[cfg(feature = "antichess")]
+    {
+        let fairy = dir.join("fairy.nnue");
+        std::fs::write(&fairy, provari::antichess::nnue::testing::random_network(5)).unwrap();
+        let guide = provari::antichess::aid::Guide::load(&fairy).unwrap();
+        let expected: Vec<i32> = fens
+            .iter()
+            .map(|fen| {
+                let pos: shakmaty::variant::Antichess = provari::chess::parse_fen(fen).unwrap();
+                guide.evaluate(&pos)
+            })
+            .collect();
+        assert_eq!(eval(&fairy, &fens), expected);
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Verify the reported bound against the independent reader with real tables.
+fn check_tablebase_bound(
+    run: &dyn Fn(&[&str]) -> Value,
+    dir: &std::path::Path,
+    tables: &str,
+    game: &str,
+    fen: &str,
+    most: u32,
+) {
+    let path = dir.join("last-reply.pvr");
+    let file = path.to_str().unwrap();
+    let result = run(&[
+        "prove",
+        fen,
+        "--variant",
+        game,
+        "--attacker",
+        "white",
+        "--most",
+        &most.to_string(),
+        "--guide",
+        "hand",
+        "--nodes",
+        "500",
+        "--memory",
+        "8",
+        "--json",
+        "--tablebases",
+        tables,
+        "--tablebase-wins",
+        "--proofs",
+        file,
+    ]);
+    assert_eq!(result["mate"], most, "{fen} {result}");
+    let checked = run(&["check", file, "--tablebases", tables]);
+    assert_eq!(checked["valid"], true, "{checked}");
+    assert_eq!(checked["moves"], most, "{checked}");
+}
+
+/// Real Atomic Syzygy (WDL + optional DTZ) end-to-end soundness test:
+/// default mate mode (`"tablebases": 0`, checks without tables),
+/// `--tablebase-wins` (`"tablebases": N`, checks with tables and `null`
+/// without), `provari line`, `provari refine` preserving `"tablebases": 0`,
+/// `provari uci` (`TablebaseWins` false/true + `go mate`), and high 50-move
+/// counters checked against exhaustive search.
+/// Run with:
+/// `PROVARI_TABLEBASES=DIR cargo test --release --test chess_search -- --ignored atomic_tablebases_cli_and_high_counter_soundness`
+#[test]
+#[ignore = "needs the tablebases"]
+fn atomic_tablebases_cli_and_high_counter_soundness() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let tb = std::env::var("PROVARI_TABLEBASES").expect("PROVARI_TABLEBASES");
+    let dir = std::env::temp_dir().join(format!("provari-atomic-tb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let run_json = |args: &[&str]| -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_provari"))
+            .args(args)
+            .output()
+            .expect("provari runs");
+        assert!(
+            out.status.success(),
+            "args={args:?}\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("valid JSON")
+    };
+
+    let header_of = |path: &std::path::Path| -> serde_json::Value {
+        let bytes = std::fs::read(path).unwrap();
+        let end = bytes.iter().position(|&b| b == b'\n').unwrap();
+        serde_json::from_slice(&bytes[..end]).unwrap()
+    };
+
+    // Qf7 leaves Black only a6 and a5, both reaching a tablebase win.
+    for (fen, most) in [
+        ("7k/p7/8/8/8/8/5Q2/K7 w - - 1 1", 1),
+        ("7k/p4Q2/8/8/8/8/8/K7 b - - 2 1", 0),
+        ("7k/8/p7/8/8/8/5Q2/K7 w - - 0 1", 0),
+    ] {
+        check_tablebase_bound(&run_json, &dir, &tb, "atomic", fen, most);
+    }
+
+    // 1. Default mate mode vs --tablebase-wins on 4p and 5p Atomic roots.
+    for (name, fen, expected_tb_pieces) in [
+        ("kqqvk", "4k3/8/8/8/8/8/2QQ4/4K3 w - - 0 1", 4u64),
+        ("krbvk", "4k3/8/8/8/8/8/2R5/3BK3 w - - 0 1", 4u64),
+        ("kqpvk", "k7/1n6/8/8/8/8/6P1/K2Q4 w - - 0 1", 5u64),
+    ] {
+        let mate_pvr = dir.join(format!("{name}-mate.pvr"));
+        let res = run_json(&[
+            "prove",
+            fen,
+            "--json",
+            "--guide",
+            "hand",
+            "--seconds",
+            "5",
+            "--tablebases",
+            &tb,
+            "--proofs",
+            mate_pvr.to_str().unwrap(),
+        ]);
+        assert_eq!(res["found"], true, "{name}: {res}");
+        assert!(res["mate"].as_u64().unwrap() >= 1, "{name}: {res}");
+        assert_eq!(header_of(&mate_pvr)["tablebases"], 0, "{name}");
+        let chk = run_json(&["check", mate_pvr.to_str().unwrap()]);
+        assert_eq!(chk["valid"], true, "{name}: {chk}");
+
+        // Refining a mate proof with --tablebases (without --tablebase-wins)
+        // must keep header.tablebases == 0.
+        let refined = dir.join(format!("{name}-refined.pvr"));
+        run_json(&[
+            "refine",
+            mate_pvr.to_str().unwrap(),
+            "--out",
+            refined.to_str().unwrap(),
+            "--nodes",
+            "5000",
+            "--guide",
+            "hand",
+            "--tablebases",
+            &tb,
+        ]);
+        assert_eq!(header_of(&refined)["tablebases"], 0, "{name} refined");
+        let chk_ref = run_json(&["check", refined.to_str().unwrap()]);
+        assert_eq!(chk_ref["valid"], true, "{name} refined: {chk_ref}");
+
+        let tb_pvr = dir.join(format!("{name}-tb.pvr"));
+        let res_tb = run_json(&[
+            "prove",
+            fen,
+            "--json",
+            "--guide",
+            "hand",
+            "--seconds",
+            "5",
+            "--tablebases",
+            &tb,
+            "--tablebase-wins",
+            "--proofs",
+            tb_pvr.to_str().unwrap(),
+        ]);
+        assert_eq!(res_tb["found"], true, "{name} tb: {res_tb}");
+        assert_eq!(res_tb["mate"], 0, "{name} tb: {res_tb}");
+        assert_eq!(header_of(&tb_pvr)["tablebases"], expected_tb_pieces);
+        let chk_tb = run_json(&["check", tb_pvr.to_str().unwrap(), "--tablebases", &tb]);
+        assert_eq!(chk_tb["valid"], true, "{name} tb check: {chk_tb}");
+        let chk_missing = Command::new(env!("CARGO_BIN_EXE_provari"))
+            .args(["check", tb_pvr.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(chk_missing.status.code(), Some(1));
+        let missing_json: serde_json::Value = serde_json::from_slice(&chk_missing.stdout).unwrap();
+        assert!(missing_json["valid"].is_null(), "{missing_json}");
+        let line_tb = run_json(&["line", tb_pvr.to_str().unwrap(), "--tablebases", &tb]);
+        assert_eq!(line_tb["moves"], 0, "{line_tb}");
+    }
+
+    // 2. High 50-move counter soundness: DTZ 50-move refutation must match
+    // exhaustive search across counters 0, 96, 98 and bounds 1..=3.
+    let tables = provari::tablebase::Tablebase::open(std::path::Path::new(&tb)).unwrap();
+    for base in [
+        "4k3/8/8/8/8/8/2QQ4/4K3 w - -",
+        "k7/1n6/8/8/8/8/6P1/K2Q4 w - -",
+        "4k3/8/8/8/8/8/2R5/3BK3 w - -",
+    ] {
+        for counter in [0u32, 96, 98] {
+            let root: Atomic = parse_fen(&format!("{base} {counter} 1")).unwrap();
+            let expected = fewest(&root, Color::White, 3);
+            for most in 1..=3 {
+                let deadline = provari::clock::Instant::now() + std::time::Duration::from_secs(30);
+                let mut search = provari::dfpn::Dfpn::new(
+                    &root,
+                    Some(&tables),
+                    provari::dfpn::Guide::Hand,
+                    deadline,
+                    (8, 8),
+                );
+                search.set_most(most);
+                let found = search.solve(&root);
+                let want = expected.filter(|&m| m <= most);
+                assert_eq!(
+                    found.is_some(),
+                    want.is_some(),
+                    "{base} {counter} 1 within {most}: found={found:?} want={want:?}"
+                );
+            }
+        }
+    }
+
+    // 3. UCI: TablebaseWins false (default) vs true vs go mate.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_provari"))
+        .args(["uci", "--guide", "hand"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "setoption name SyzygyPath value {tb}").unwrap();
+        writeln!(stdin, "position fen 4k3/8/8/8/8/8/2QQ4/4K3 w - - 0 1").unwrap();
+        writeln!(stdin, "go nodes 10000").unwrap();
+        writeln!(stdin, "setoption name TablebaseWins value true").unwrap();
+        writeln!(stdin, "go nodes 10000").unwrap();
+        writeln!(stdin, "go mate 4 nodes 10000").unwrap();
+        // A mate in two is available, but shortening finds a tablebase win in one.
+        writeln!(stdin, "setoption name Shorten value true").unwrap();
+        writeln!(stdin, "position fen 7k/p7/8/8/8/8/5Q2/K7 w - - 1 1").unwrap();
+        writeln!(stdin, "go nodes 1000").unwrap();
+        writeln!(stdin, "quit").unwrap();
+    }
+    let uci = child.wait_with_output().unwrap();
+    assert!(uci.status.success());
+    let text = String::from_utf8(uci.stdout).unwrap();
+    let scores: Vec<&str> = text.lines().filter(|l| l.contains(" score ")).collect();
+    let bests: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("bestmove "))
+        .collect();
+    assert_eq!(bests.len(), 4, "{text}");
+    assert_eq!(bests[3], "bestmove f2f7", "{text}");
+    assert!(
+        text.contains("within 1 move every line wins or reaches a tablebase win"),
+        "{text}"
+    );
+    assert!(bests.iter().all(|&b| b != "bestmove 0000"), "{text}");
+    assert!(scores[0].contains("score mate "), "{text}");
+    assert!(scores[1].contains("score cp 19999"), "{text}");
+    assert!(scores[2].contains("score mate "), "{text}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Real standard chess Syzygy (`.rtbw` + `.rtbz`) soundness & DTZ playout test:
+/// verifies `KBNvK` solves in mate mode (`"tablebases": 0`) via DTZ playout
+/// and in `--tablebase-wins` mode (`"tablebases": 4`, `mate: 0`), drawn
+/// endgames refute immediately, high 50-move counters agree with exhaustive
+/// search, and UCI handles `SyzygyPath` before `UCI_Variant chess`.
+/// Run with:
+/// `PROVARI_CHESS_TABLEBASES=DIR cargo test --release --test chess_search -- --ignored chess_tablebases_soundness_and_dtz_playout`
+#[test]
+#[ignore = "needs the tablebases"]
+fn chess_tablebases_soundness_and_dtz_playout() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let tb = std::env::var("PROVARI_CHESS_TABLEBASES").expect("PROVARI_CHESS_TABLEBASES");
+    let dir = std::env::temp_dir().join(format!("provari-chess-tb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let run_json = |args: &[&str]| -> serde_json::Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_provari"))
+            .args(args)
+            .output()
+            .expect("provari runs");
+        assert!(
+            out.status.success(),
+            "args={args:?}\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("valid JSON")
+    };
+
+    let header_of = |path: &std::path::Path| -> serde_json::Value {
+        let bytes = std::fs::read(path).unwrap();
+        let end = bytes.iter().position(|&b| b == b'\n').unwrap();
+        serde_json::from_slice(&bytes[..end]).unwrap()
+    };
+
+    // Rb7 forces a pawn move. DTZ must allow that last ply, even
+    // starting at the defender with no attacker moves left.
+    for (fen, most) in [
+        ("1R3K1k/p7/8/8/8/8/8/8 w - - 1 1", 1),
+        ("5K1k/pR6/8/8/8/8/8/8 b - - 2 1", 0),
+    ] {
+        check_tablebase_bound(&run_json, &dir, &tb, "chess", fen, most);
+    }
+
+    // 1. KBNvK (deep forced mate ~25-33 moves): default mate mode uses DTZ
+    // playout to produce a self-contained proof (`tablebases: 0`);
+    // `--tablebase-wins` settles at 0 moves (`tablebases: 4`).
+    let kbnvk = "8/8/8/4k3/8/8/8/2K1BN2 w - - 0 1";
+    let mate_pvr = dir.join("kbnvk-mate.pvr");
+    let res = run_json(&[
+        "prove",
+        kbnvk,
+        "--variant",
+        "chess",
+        "--json",
+        "--guide",
+        "none",
+        "--seconds",
+        "10",
+        "--tablebases",
+        &tb,
+        "--proofs",
+        mate_pvr.to_str().unwrap(),
+    ]);
+    assert_eq!(res["found"], true, "KBNvK mate: {res}");
+    assert_eq!(header_of(&mate_pvr)["tablebases"], 0);
+    let chk = run_json(&["check", mate_pvr.to_str().unwrap()]);
+    assert_eq!(chk["valid"], true, "KBNvK check: {chk}");
+
+    let tb_pvr = dir.join("kbnvk-tb.pvr");
+    let res_tb = run_json(&[
+        "prove",
+        kbnvk,
+        "--variant",
+        "chess",
+        "--json",
+        "--guide",
+        "none",
+        "--seconds",
+        "5",
+        "--tablebases",
+        &tb,
+        "--tablebase-wins",
+        "--proofs",
+        tb_pvr.to_str().unwrap(),
+    ]);
+    assert_eq!(res_tb["found"], true, "KBNvK tb: {res_tb}");
+    assert_eq!(res_tb["mate"], 0, "KBNvK tb: {res_tb}");
+    assert_eq!(header_of(&tb_pvr)["tablebases"], 4);
+    let chk_tb = run_json(&["check", tb_pvr.to_str().unwrap(), "--tablebases", &tb]);
+    assert_eq!(chk_tb["valid"], true, "KBNvK tb check: {chk_tb}");
+    let chk_missing = Command::new(env!("CARGO_BIN_EXE_provari"))
+        .args(["check", tb_pvr.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(chk_missing.status.code(), Some(1));
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&chk_missing.stdout).unwrap()["valid"]
+            .is_null()
+    );
+
+    // 2. Drawn 4-piece endgame (KRvKR) refutes immediately via WDL.
+    let drawn = "4k3/8/8/8/8/8/7r/R3K3 w - - 0 1";
+    let res_draw = run_json(&[
+        "prove",
+        drawn,
+        "--variant",
+        "chess",
+        "--json",
+        "--guide",
+        "none",
+        "--seconds",
+        "5",
+        "--tablebases",
+        &tb,
+    ]);
+    assert_eq!(res_draw["found"], false, "{res_draw}");
+    assert_eq!(res_draw["refuted"], true, "{res_draw}");
+
+    // 3. UCI accepts SyzygyPath sent BEFORE UCI_Variant chess.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_provari"))
+        .args(["uci", "--guide", "none"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "setoption name SyzygyPath value {tb}").unwrap();
+        writeln!(stdin, "setoption name UCI_Variant value chess").unwrap();
+        writeln!(stdin, "position fen {kbnvk}").unwrap();
+        writeln!(stdin, "go movetime 5000").unwrap();
+        writeln!(stdin, "setoption name TablebaseWins value true").unwrap();
+        writeln!(stdin, "go movetime 2000").unwrap();
+        writeln!(stdin, "quit").unwrap();
+    }
+    let uci = child.wait_with_output().unwrap();
+    assert!(uci.status.success());
+    let text = String::from_utf8(uci.stdout).unwrap();
+    let scores: Vec<&str> = text.lines().filter(|l| l.contains(" score ")).collect();
+    let bests: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("bestmove "))
+        .collect();
+    assert_eq!(bests.len(), 2, "{text}");
+    assert!(bests.iter().all(|&b| b != "bestmove 0000"), "{text}");
+    assert!(scores[0].contains("score mate "), "{text}");
+    assert!(scores[1].contains("score cp 19999"), "{text}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A synthetic single-value KRvK table, with the rook's side winning.
+/// Each case reaches a real KRvK win, directly or on the defender's reply.
+#[test]
+fn chess_tablebase_wins_at_the_move_bound() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("provari-chess-bound-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(
+        dir.join("KRvK.rtbw"),
+        [
+            0x71, 0xe8, 0x23, 0x5d, 1, 0, 0x66, 0xee, 0x44, 0, 0x80, 4, 0x80, 0, 0, 0,
+        ],
+    )
+    .unwrap();
+    let run = |args: &[&str]| -> Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_provari"))
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?} {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    for game in ["chess", "chess960"] {
+        for (fen, most) in [
+            // Rxa2 neither checks nor moves a pawn. Only the child is covered.
+            ("7k/8/8/8/8/8/n7/R3K3 w - - 1 1", 1),
+            // Rg1 forces Kxh7. The reply costs no attacker move.
+            ("4K2k/7N/8/8/8/8/8/1R6 w - - 1 1", 1),
+            // The attacker can stop at the root without playing at all.
+            ("7k/8/8/8/8/8/R7/4K3 w - - 0 1", 0),
+        ] {
+            let bound = most.to_string();
+            let args = [
+                "prove",
+                fen,
+                "--variant",
+                game,
+                "--most",
+                &bound,
+                "--tablebases",
+                ".",
+                "--guide",
+                "hand",
+                "--nodes",
+                "500",
+                "--memory",
+                "4",
+                "--json",
+            ];
+            let exact = run(&args);
+            assert_eq!(exact["refuted"], true, "{game} {fen} {exact}");
+            let win = run(&[&args[..], &["--tablebase-wins", "--proofs", "win.pvr"]].concat());
+            assert_eq!(win["mate"], most, "{game} {fen} {win}");
+            let checked = run(&["check", "--tablebases", ".", "win.pvr"]);
+            assert_eq!(checked["valid"], true, "{checked}");
+            assert_eq!(checked["moves"], most, "{checked}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// With partial tables the proof needs a move. With complete coverage
+/// even a compulsory capture can be settled at the root. The checker
+/// replays each proof with just what it declares.
+#[test]
+fn antichess_partial_tables_do_not_end_proof_lines() {
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(format!("provari-proof-limit-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    // A single-value KvB table. Other files only supply directory entries.
+    std::fs::write(
+        dir.join("KvB.stbw"),
+        [
+            0x7b, 0xf6, 0x93, 0x15, 1, 0, 0x66, 0xbb, 0x80, 4, 0x80, 4, 0, 0, 0, 0,
+        ],
+    )
+    .unwrap();
+    let run = |args: &[&str]| -> serde_json::Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_provari"))
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let quiet = "5b2/8/8/6K1/8/8/8/8 b - - 0 1";
+    // After Kxb2 Bxb2 White has no pieces. With full coverage the
+    // compulsory captures can be resolved by probing the root itself.
+    let capture = "8/8/8/8/8/2b5/1b6/1K6 w - - 0 1";
+    for (file, pieces, fen, most) in [
+        ("partial.pvr", 0, quiet, "1"),
+        ("covered.pvr", 2, quiet, "0"),
+        ("capture.pvr", 3, capture, "0"),
+    ] {
+        if pieces == 2 {
+            for (i, left) in "KQRBNP".chars().enumerate() {
+                for right in "KQRBNP".chars().skip(i) {
+                    if (left, right) == ('K', 'B') {
+                        continue;
+                    }
+                    let ext = if right == 'P' { "gtbw" } else { "stbw" };
+                    std::fs::write(dir.join(format!("{left}v{right}.{ext}")), [0; 16]).unwrap();
+                }
+            }
+        } else if pieces == 3 {
+            for (i, first) in "KQRBNP".chars().enumerate() {
+                for second in "KQRBNP".chars().skip(i) {
+                    for other in "KQRBNP".chars() {
+                        let name = format!("{first}{second}v{other}");
+                        let ext = if name.contains('P') { "gtbw" } else { "stbw" };
+                        std::fs::write(dir.join(format!("{name}.{ext}")), [0; 16]).unwrap();
+                    }
+                }
+            }
+        }
+        let result = run(&[
+            "prove",
+            fen,
+            "--variant",
+            "antichess",
+            "--most",
+            most,
+            "--nodes",
+            "3000",
+            "--memory",
+            "4",
+            "--guide",
+            "hand",
+            "--tablebases",
+            ".",
+            "--tablebase-wins",
+            "--proofs",
+            file,
+            "--json",
+        ]);
+        assert_eq!(result["found"], true, "{result}");
+        let proof = std::fs::read(dir.join(file)).unwrap();
+        let header: serde_json::Value =
+            serde_json::from_slice(proof.split(|&b| b == b'\n').next().unwrap()).unwrap();
+        assert_eq!(header["tablebases"], pieces);
+        let mut check = vec!["check", file];
+        if pieces > 0 {
+            check.extend(["--tablebases", "."]);
+        }
+        assert_eq!(run(&check)["valid"], true);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

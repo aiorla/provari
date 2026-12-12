@@ -44,6 +44,84 @@ const choice = (validates) => {
 const choices = [choice(true), choice(false)];
 const chooses = choices[0] === (manifest.relaxed ?? manifest.wasm) && choices[1] === manifest.wasm;
 console.log(`the worker chooses ${choices.join(" with relaxed SIMD, ")} without: ${chooses ? "right" : "WRONG"}`);
+// The worker's memory caps (4 GB for a search, 1 GB for browsing) and
+// unsigned 32-bit pointers above 2 GB, which WebAssembly passes as signed i32.
+const pointers = (() => {
+  const high = 0x8000_0100;
+  const signed = high | 0;
+  const maxes = [];
+  const offsets = [];
+  const backing = {};
+  function FakeUint8Array(arg, offset, len) {
+    if (arg === backing) {
+      offsets.push(offset);
+      return { set() {}, slice: () => new Uint8Array(len) };
+    }
+    return new Uint8Array(arg, offset, len);
+  }
+  function FakeDataView(arg) {
+    if (arg !== backing) return new DataView(arg);
+    return {
+      setUint32: (offset) => offsets.push(offset),
+      setBigUint64: (offset) => offsets.push(offset),
+      getUint32: (offset) => {
+        offsets.push(offset);
+        return offset === high ? high + 8 : 0;
+      },
+    };
+  }
+  const context = vm.createContext({
+    crossOriginIsolated: true,
+    TextDecoder,
+    TextEncoder,
+    Uint8Array: FakeUint8Array,
+    DataView: FakeDataView,
+    crypto,
+    performance,
+    console,
+    WebAssembly: {
+      Memory: function (desc) {
+        maxes.push(desc.maximum / 16);
+        return { buffer: backing };
+      },
+      Module: {
+        imports: () =>
+          ["environ_sizes_get", "random_get", "clock_time_get", "fd_write"].map((name) => ({
+            module: "wasi_snapshot_preview1",
+            name,
+            kind: "function",
+          })),
+      },
+      RuntimeError: WebAssembly.RuntimeError,
+    },
+  });
+  vm.runInContext(worker, context);
+  context.sharedMemory(1, true);
+  context.sharedMemory(1, false);
+  vm.runInContext(`memory = sharedMemory(1, true); provari = { alloc: () => ${signed}, release() {} };`, context);
+  const [putPtr] = context.put(new Uint8Array(4));
+  context.take(BigInt(high) | (4n << 32n));
+  const imp = context.imports({}, {
+    progress: () => {
+      throw new RangeError("boom");
+    },
+    found: () => {},
+  });
+  imp.wasi_snapshot_preview1.environ_sizes_get(signed, signed);
+  imp.wasi_snapshot_preview1.random_get(signed, 4);
+  imp.wasi_snapshot_preview1.clock_time_get(0, 0, signed);
+  imp.wasi_snapshot_preview1.fd_write(1, signed, 1, signed);
+  let threw = false;
+  try {
+    imp.provari.progress(signed, 4);
+  } catch {
+    threw = true;
+  }
+  const unwound = vm.runInContext("unwound", context);
+  return maxes[0] === 4096 && maxes[1] === 1024 && putPtr === high &&
+    offsets.length > 0 && offsets.every((offset) => offset >= high) && threw && unwound;
+})();
+console.log(`the worker handles >2 GB pointers and caps: ${pointers ? "right" : "WRONG"}`);
 const positions = [
   "rnbqkb1r/1pp1n1pp/p2p4/3P1pN1/4p2P/2N5/PPP1PPP1/R1BQKB1R w KQkq - 0 1",
   "r1b1kbnr/ppp3pp/n4q2/3pppN1/1P1PP3/8/P1P2PPP/RNBQKB1R w KQkq - 0 1",
@@ -79,19 +157,21 @@ const must = (reply) => {
   return reply;
 };
 
-// The build asked for: the plain one from a manifest without the relaxed one.
+// Ask every worker for the same build and check what it actually loaded.
+const base = pathToFileURL(join(dist, "/")).href;
+const selected = build === "relaxed" ? manifest : { ...manifest, relaxed: undefined };
+async function loadGame(ask, game, stop) {
+  const loaded = await ask("load", { base, manifest: selected, game, search: true, stop });
+  if (loaded.build !== manifest[build]) {
+    throw new Error(`${game} loaded ${loaded.build}, expected ${manifest[build]}`);
+  }
+  console.log(`checking ${loaded.build} for ${game}`);
+  return loaded;
+}
+
 // The page's word that stops a search, 1 to stop it.
 const stop = new Int32Array(new SharedArrayBuffer(4));
-const base = pathToFileURL(join(dist, "/")).href;
-const loaded = await request("load", {
-  base,
-  manifest: build === "relaxed" ? manifest : { ...manifest, relaxed: undefined },
-  game: "atomic",
-  search: true,
-  stop: stop.buffer,
-});
-console.log(`checking ${loaded.build}`);
-if (loaded.build !== manifest[build]) throw new Error(`the worker loaded ${loaded.build}, not ${manifest[build]}`);
+const loaded = await loadGame(request, "atomic", stop.buffer);
 // A thread that fails leaves its search waiting.
 const failures = new BroadcastChannel(loaded.channel);
 failures.onmessage = ({ data }) => {
@@ -125,7 +205,7 @@ async function lines(file, root, longest) {
   return false;
 }
 
-let ok = chooses;
+let ok = chooses && pointers;
 const rates = [];
 // The positions one thread proves, for the threads to prove again.
 const proven = [];
@@ -194,6 +274,21 @@ for (const fen of [positions[0], positions[1]]) {
   console.log(`shorten: found ${ours.found}/${theirs.found}, mate ${ours.first_mate}->${ours.mate}/` +
     `${theirs.first_mate}->${theirs.mate}, passes ${ours.passes}/${theirs.passes}, shortest ${ours.shortest}/` +
     `${theirs.shortest}, nodes ${ours.nodes}/${theirs.nodes}; handed over ${lengths.join(" ")}, valid ${valid}`);
+}
+// Qf7 forces either pawn reply into the tables. The first handoff and
+// final proof must both respect the one-move bound, even with a mate in two.
+if (atomic.tables.includes("KQvKP.atbw")) {
+  const fen = "7k/p7/8/8/8/8/5Q2/K7 w - - 1 1";
+  handed.length = 0;
+  const ours = must(await request("prove", {
+    request: { fen, nodes: 1000, memory_mb: memory, most: 1, shorten: true, tablebase_wins: true },
+  }));
+  let valid = ours.mate === 1 && handed.length === 1;
+  for (const proof of [...handed, ours.proof]) {
+    valid &&= header(proof).moves === 1 && (await request("check", { proof })).valid === true;
+  }
+  ok &&= valid;
+  console.log(`tablebase win in one, handed and checked: ${valid}`);
 }
 // A win for the side not to move: White's, after its first move in the first
 // position. The same search and moves as natively, each proof passing the
@@ -432,13 +527,10 @@ for (const [game, fens] of Object.entries(GAMES)) {
       asked.set(at, { resolve, reject });
       worker.postMessage({ id: at, type, ...payload });
     });
-  await ask("load", { base, manifest: { ...manifest, relaxed: undefined }, game, search: true });
-  // `provari --variant antichess` is Antichess's own commands; the games'
-  // shared ones name it antichess-layer.
-  const named = game === "antichess" ? "antichess-layer" : game;
+  await loadGame(ask, game);
   const guide = files.network === undefined ? [] : ["--network", new URL(files.network, base).pathname];
   const budget = ["--nodes", String(nodes), "--memory", String(memory)];
-  const theirs = (fen, ...more) => run("prove", fen, "--variant", named, "--json", ...budget, ...guide, ...more);
+  const theirs = (fen, ...more) => run("prove", fen, "--variant", game, "--json", ...budget, ...guide, ...more);
   /** Walks a longest line of the open proof, asking the page's view and `provari line` at each step. */
   const walk = async (file, root, longest) => {
     let fen = root;

@@ -27,9 +27,10 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use shakmaty::{Board, Move, Position, variant::Antichess};
+use shakmaty::{Bitboard, Board, Color, Move, Position as _, Role, variant::Antichess};
 
 use crate::antichess::rules::{self, LAST_COUNTER, Status};
+use crate::chess::position::{Anti, Position, side as pos_side};
 
 pub use reader::unpack;
 
@@ -99,6 +100,41 @@ impl Tablebases {
         }
         self.set.probe(pos)
     }
+
+    /// What the tables say of `pos`, probed directly from `Position<Anti>`
+    /// without building a `shakmaty::variant::Antichess` (except when a legal
+    /// en passant capture exists). When `open` is true, the caller has
+    /// already verified the position is open (nonzero legal moves).
+    pub(crate) fn probe_position(self, pos: &Position<Anti>, open: bool) -> Option<Entry> {
+        if pos.pieces() as usize > MOST_PIECES || may_get_stuck_position(pos) {
+            return None;
+        }
+        self.set.probe_position(pos, open)
+    }
+
+    /// Whether two handles point to the same open tablebase set.
+    pub(crate) fn same(self, other: Tablebases) -> bool {
+        std::ptr::eq(self.set, other.set)
+    }
+}
+
+fn may_get_stuck_bits(
+    occupied: Bitboard,
+    bishops: Bitboard,
+    pawns: Bitboard,
+    white_pieces: Bitboard,
+    black_pieces: Bitboard,
+) -> bool {
+    let white = pawns & white_pieces;
+    let black = pawns & black_pieces;
+    occupied.count() == 4
+        && occupied == bishops | pawns
+        && white_pieces.count() == 2
+        && white.into_iter().any(|pawn| {
+            black
+                .into_iter()
+                .any(|other| other.file() == pawn.file() && other.rank() > pawn.rank())
+        })
 }
 
 /// Whether a position may come to Lichess's insufficient material where the
@@ -108,16 +144,67 @@ impl Tablebases {
 /// below a black one on its file. Bishops alone can never capture or run out
 /// of moves, so the tables draw them too.
 pub fn may_get_stuck(board: &Board) -> bool {
-    let white = board.pawns() & board.white();
-    let black = board.pawns() & board.black();
-    board.occupied().count() == 4
-        && board.occupied() == board.bishops() | board.pawns()
-        && board.white().count() == 2
-        && white.into_iter().any(|pawn| {
-            black
-                .into_iter()
-                .any(|other| other.file() == pawn.file() && other.rank() > pawn.rank())
-        })
+    may_get_stuck_bits(
+        board.occupied(),
+        board.bishops(),
+        board.pawns(),
+        board.white(),
+        board.black(),
+    )
+}
+
+pub(crate) fn may_get_stuck_position(pos: &Position<Anti>) -> bool {
+    may_get_stuck_bits(
+        pos.occupied,
+        pos.roles[Role::Bishop as usize],
+        pos.roles[Role::Pawn as usize],
+        pos.colors[pos_side(Color::White)],
+        pos.colors[pos_side(Color::Black)],
+    )
+}
+
+fn may_reach_locked_bits(
+    occupied: Bitboard,
+    bishops: Bitboard,
+    pawns: Bitboard,
+    white: Bitboard,
+    black: Bitboard,
+) -> bool {
+    let count = occupied.count();
+    if count < 4 || white.count() < 2 || black.count() < 2 {
+        return false;
+    }
+    if (pawns & white).is_empty() || (pawns & black).is_empty() {
+        return false;
+    }
+    if count == 4 {
+        return may_get_stuck_bits(occupied, bishops, pawns, white, black);
+    }
+    true
+}
+
+/// Whether an Antichess position of any piece count could reach Lichess's
+/// locked bishop-and-pawn insufficient-material draw (where Giveaway Syzygy
+/// continues and may score a corner-trapped bishop as a win). Exact at 4
+/// pieces (matching [`may_get_stuck`]); sound conservative check at 5+ pieces.
+pub fn may_reach_locked(board: &Board) -> bool {
+    may_reach_locked_bits(
+        board.occupied(),
+        board.bishops(),
+        board.pawns(),
+        board.white(),
+        board.black(),
+    )
+}
+
+pub(crate) fn may_reach_locked_position(pos: &Position<Anti>) -> bool {
+    may_reach_locked_bits(
+        pos.occupied,
+        pos.roles[Role::Bishop as usize],
+        pos.roles[Role::Pawn as usize],
+        pos.colors[pos_side(Color::White)],
+        pos.colors[pos_side(Color::Black)],
+    )
 }
 
 #[cfg(feature = "antichess-tablebases")]
@@ -153,6 +240,14 @@ mod reader {
         }
 
         pub fn probe(&self, _: &Antichess) -> Option<Entry> {
+            match *self {}
+        }
+
+        pub fn probe_position(
+            &self,
+            _: &crate::chess::position::Position<crate::chess::position::Anti>,
+            _: bool,
+        ) -> Option<Entry> {
             match *self {}
         }
     }
@@ -259,14 +354,21 @@ pub mod tests {
                 ..0 => Entry::Loss(plies.unsigned_abs()),
             };
             let pos = rules::parse_fen(fen).unwrap();
+            let own = Position::<Anti>::of(&pos);
             assert_eq!(tables.probe(&pos), Some(expected), "{fen}");
+            assert_eq!(tables.probe_position(&own, false), Some(expected), "{fen}");
+            assert_eq!(tables.probe_position(&own, true), Some(expected), "{fen}");
         }
         // Without the en passant capture, the last is drawn.
         let pos = rules::parse_fen("8/8/8/pP6/8/5p2/1P6/8 w - - 0 26").unwrap();
+        let own = Position::<Anti>::of(&pos);
         assert_eq!(tables.probe(&pos), Some(Entry::Draw));
+        assert_eq!(tables.probe_position(&own, true), Some(Entry::Draw));
         // Five pieces are beyond them.
         let pos = rules::parse_fen("3N4/8/8/6Br/2pP4/8/8/1Q6 b - - 0 1").unwrap();
+        let own = Position::<Anti>::of(&pos);
         assert_eq!(tables.probe(&pos), None);
+        assert_eq!(tables.probe_position(&own, true), None);
     }
 
     /// A bishop and a pawn a side, or what may become them by promoting, with
@@ -290,7 +392,30 @@ pub mod tests {
         ];
         for (fen, stuck) in cases {
             let pos = rules::parse_fen(fen).unwrap();
+            let own = Position::<Anti>::of(&pos);
             assert_eq!(may_get_stuck(pos.board()), stuck, "{fen}");
+            assert_eq!(may_get_stuck_position(&own), stuck, "{fen}");
+            assert_eq!(may_reach_locked(pos.board()), stuck, "{fen}");
+            assert_eq!(may_reach_locked_position(&own), stuck, "{fen}");
+        }
+        // 5+ piece positions: only positions where both sides have >= 2 pieces
+        // and >= 1 pawn can reach Lichess's locked bishop-and-pawn draw.
+        let five_plus = [
+            // Pawnless 5-piece: never reaches locked pawns.
+            ("8/7b/8/8/8/3b4/8/B2B1R2 w - - 0 1", false),
+            // One-sided pawns (only White has pawns): never reaches locked pawns.
+            ("8/7b/8/8/5P2/5P2/8/B6b w - - 0 1", false),
+            // Single piece on one side (4 vs 1): cannot form BP vs BP.
+            ("8/7p/8/8/5P2/5P2/8/B6B w - - 0 1", false),
+            // Both sides have >= 2 pieces and >= 1 pawn: conservative true.
+            ("8/7b/8/8/5p2/5P2/8/B6N w - - 0 1", true),
+            ("8/7p/8/8/5p2/5P2/1P6/8 w - - 0 1", true),
+        ];
+        for (fen, may_lock) in five_plus {
+            let pos = rules::parse_fen(fen).unwrap();
+            let own = Position::<Anti>::of(&pos);
+            assert_eq!(may_reach_locked(pos.board()), may_lock, "{fen}");
+            assert_eq!(may_reach_locked_position(&own), may_lock, "{fen}");
         }
     }
 }

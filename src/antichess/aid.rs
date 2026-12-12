@@ -5,12 +5,20 @@
 //! is settled from them where they can (`settle`), rather than searched, and
 //! its proof is not kept. With a network (`Guide`: varifish's for the game,
 //! `network`, or Fairy-Stockfish's, `nnue`, in a program with the
-//! `antichess` feature), the position after each reply of the defender far
-//! enough from the end (`GUIDE_FROM`) has its starting numbers scaled by how
-//! the network rates it for the attacker, who is to move there
-//! (`guided_numbers`).
+//! `antichess` feature):
+//! - Under a move bound (`most == Some`), the position after each reply of
+//!   the defender far enough from the end (`GUIDE_FROM`) has its starting
+//!   numbers scaled by how the network rates it for the attacker, who is to
+//!   move there (`guided_numbers`).
+//! - Without a move bound (`most == None`), each expanded position scales its
+//!   new children's starting numbers through EF-PN (`Aids::step`, matching
+//!   `dfpn::Networked`): centred on the root's evaluation with half the
+//!   bounded spread, and inherited across single-move and mandatory-capture
+//!   positions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, TryReserveError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use shakmaty::Color;
 use shakmaty::variant::Antichess;
@@ -19,12 +27,18 @@ use crate::antichess::network;
 #[cfg(feature = "antichess")]
 use crate::antichess::nnue;
 use crate::antichess::rules::LAST_COUNTER;
-use crate::antichess::tablebases::quickest;
-use crate::antichess::tablebases::{Entry, MOST_PIECES, Tablebases};
+use crate::antichess::syzygy::{self, Syzygy};
+use crate::antichess::tablebases::{
+    Entry, MOST_PIECES, Tablebases, may_reach_locked_position, quickest,
+};
 use crate::chess::position::{Anti, Position};
 use crate::chess::{Aid, Start, Started};
-use crate::dfpn::{INFINITY, Numbers};
+use crate::dfpn::guide::{GuideStep, perturb_band};
+use crate::dfpn::{Child, Dfpn, INFINITY, Numbers, Value};
+use crate::nnue::Transformed;
 use crate::proofs::Proof;
+use crate::table::{Zeroed, large};
+use crate::tablebase::{Refutation, dtz_wins_within_fifty, wdl_wins};
 use crate::variant;
 
 /// With a network, how far its evaluation of the position after each Black
@@ -51,22 +65,152 @@ const VARIFISH_SPREAD: f32 = 400.0;
 /// The fewest White moves left at which the network guides the search:
 /// nearer the end, counting moves orders it about as well, for less.
 pub const GUIDE_FROM: u32 = 12;
-/// How many of the network's evaluations are remembered, a power of two.
+/// How many of the network's evaluations are remembered, a power of two
+/// (262,144 × 16 B = 4 MB natively, 32,768 × 16 B = 512 KB in WebAssembly).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const EVALUATIONS: usize = 1 << 18;
-/// How many first layers of rated positions are kept, a power of two.
+#[cfg(target_arch = "wasm32")]
+pub(crate) const EVALUATIONS: usize = 1 << 15;
+/// How many first layers of rated positions are kept for Fairy-Stockfish, a
+/// power of two.
+#[cfg(feature = "antichess")]
 const RATED: usize = 64;
-/// How many of the tables' answers are remembered, a power of two: 64 MB a
-/// search thread.
+/// How many of the tables' answers are remembered, a power of two: 32 MB
+/// shared across all search threads.
 pub(crate) const ANSWERS: usize = 1 << 22;
 
+const ANSWER_INDEX_MASK: u64 = (ANSWERS as u64) - 1;
+const ANSWER_KEY_MASK: u64 = !ANSWER_INDEX_MASK;
+const ANSWER_TAG_MASK: u64 = 7;
+const ANSWER_EMPTY: u64 = 0;
+const ANSWER_ABSENT: u64 = 1;
+const ANSWER_DRAW: u64 = 2;
+const ANSWER_WIN: u64 = 3;
+const ANSWER_LOSS: u64 = 4;
+const ANSWER_MAX_PLIES: u32 = (1 << 19) - 1;
+
+/// One slot of the shared evaluation cache, guarded against torn reads by
+/// XORing the key with a mix of the stored value (as `table::Table` does).
+#[derive(Default)]
+struct EvalSlot {
+    check: AtomicU64,
+    value: AtomicU64,
+}
+
+// SAFETY: two atomic integers, all-zero bytes are their default.
+unsafe impl Zeroed for EvalSlot {}
+
+/// Lock-free evaluation cache shared across threads of a search: 4 MB natively,
+/// 512 KB in WebAssembly.
+struct EvalCache {
+    slots: Box<[EvalSlot]>,
+}
+
+impl EvalCache {
+    fn try_new() -> Result<EvalCache, TryReserveError> {
+        let slots = large::<EvalSlot>(EVALUATIONS)?.into_boxed_slice();
+        Ok(EvalCache { slots })
+    }
+
+    fn new() -> EvalCache {
+        EvalCache::try_new().expect("Antichess evaluation cache")
+    }
+
+    #[inline(always)]
+    fn mix(value: i32) -> u64 {
+        u64::from(value as u32).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+
+    #[inline]
+    fn get(&self, key: u64) -> Option<i32> {
+        if key == 0 {
+            return None;
+        }
+        let slot = &self.slots[key as usize & (EVALUATIONS - 1)];
+        let check = slot.check.load(Relaxed);
+        let value = slot.value.load(Relaxed) as u32 as i32;
+        ((check ^ Self::mix(value)) == key).then_some(value)
+    }
+
+    #[inline]
+    fn put(&self, key: u64, value: i32) {
+        if key == 0 {
+            return;
+        }
+        let slot = &self.slots[key as usize & (EVALUATIONS - 1)];
+        slot.check.store(key ^ Self::mix(value), Relaxed);
+        slot.value.store(u64::from(value as u32), Relaxed);
+    }
+}
+
+/// Lock-free tablebase answer cache shared across threads of a search: 32 MB
+/// in all, packing the upper 42 key bits with the 22-bit answer into a single
+/// `AtomicU64` (lossless 64-bit key match with zero tearing).
+struct AnswerCache {
+    slots: Box<[AtomicU64]>,
+}
+
+impl AnswerCache {
+    fn new() -> AnswerCache {
+        let slots = large::<AtomicU64>(ANSWERS)
+            .expect("Antichess tablebase cache")
+            .into_boxed_slice();
+        AnswerCache { slots }
+    }
+
+    #[inline]
+    fn get(&self, key: u64) -> Option<Option<Entry>> {
+        if key == 0 {
+            return None;
+        }
+        let word = self.slots[key as usize & (ANSWERS - 1)].load(Relaxed);
+        let tag = word & ANSWER_TAG_MASK;
+        if tag == ANSWER_EMPTY || (word & ANSWER_KEY_MASK) != (key & ANSWER_KEY_MASK) {
+            return None;
+        }
+        let plies = ((word & ANSWER_INDEX_MASK) >> 3) as u32;
+        match tag {
+            ANSWER_ABSENT => Some(None),
+            ANSWER_DRAW => Some(Some(Entry::Draw)),
+            ANSWER_WIN => Some(Some(Entry::Win(plies))),
+            ANSWER_LOSS => Some(Some(Entry::Loss(plies))),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn put(&self, key: u64, entry: Option<Entry>) {
+        if key == 0 {
+            return;
+        }
+        let payload = match entry {
+            None => ANSWER_ABSENT,
+            Some(Entry::Draw) => ANSWER_DRAW,
+            Some(Entry::Win(plies)) if plies <= ANSWER_MAX_PLIES => {
+                ANSWER_WIN | (u64::from(plies) << 3)
+            }
+            Some(Entry::Loss(plies)) if plies <= ANSWER_MAX_PLIES => {
+                ANSWER_LOSS | (u64::from(plies) << 3)
+            }
+            _ => return,
+        };
+        let word = (key & ANSWER_KEY_MASK) | payload;
+        self.slots[key as usize & (ANSWERS - 1)].store(word, Relaxed);
+    }
+}
+
 /// What every thread of a search shares: the network and the tables it
-/// reads, if any, and the fewest attacker moves left at which the network
-/// guides it.
-#[derive(Clone, Copy)]
+/// reads, if any, the fewest attacker moves left at which the network guides
+/// it, and their shared caches.
+#[derive(Clone)]
 pub struct Shared<'a> {
     network: Option<&'a Guide>,
     tablebases: Option<Tablebases>,
+    syzygy: Option<&'a Syzygy>,
     guide_from: u32,
+    syzygy_from: u32,
+    evaluations: Option<Arc<EvalCache>>,
+    answers: Option<Arc<AnswerCache>>,
 }
 
 impl Default for Shared<'_> {
@@ -74,17 +218,21 @@ impl Default for Shared<'_> {
         Shared {
             network: None,
             tablebases: None,
+            syzygy: None,
             guide_from: GUIDE_FROM,
+            syzygy_from: syzygy::DEFAULT_FROM,
+            evaluations: None,
+            answers: None,
         }
     }
 }
 
-/// The network's first layer of a position on the search's line, with its
-/// board, from which the next one's is updated.
-#[derive(Clone)]
+/// A position on the search's line whose first layer is materialized lazily
+/// only when an uncached child evaluation needs it.
 struct Frame {
-    acc: First,
-    board: shakmaty::Board,
+    pos: Position<Anti>,
+    computed: bool,
+    acc: Option<Box<First>>,
 }
 
 /// The network that guides Antichess's search: one of varifish's for the
@@ -97,13 +245,14 @@ pub enum Guide {
     Fairy(nnue::Network),
 }
 
-/// A first layer of the network that guides the search. Not boxed: one is
-/// made at each position the guide follows, kept along the line.
+/// A first layer of the network that guides the search. Fairy-Stockfish's
+/// carries the `shakmaty::Board` its incremental update compares against;
+/// varifish's updates directly from `Position<Anti>` with no board conversion.
 #[cfg_attr(feature = "antichess", allow(clippy::large_enum_variant))]
 enum First {
     Varifish(network::Accumulator),
     #[cfg(feature = "antichess")]
-    Fairy(nnue::Accumulator),
+    Fairy(nnue::Accumulator, shakmaty::Board),
 }
 
 /// Copies only the network's own first layer, which for Fairy-Stockfish's
@@ -113,7 +262,7 @@ impl Clone for First {
         match self {
             First::Varifish(acc) => First::Varifish(acc.clone()),
             #[cfg(feature = "antichess")]
-            First::Fairy(acc) => First::Fairy(acc.clone()),
+            First::Fairy(acc, board) => First::Fairy(acc.clone(), board.clone()),
         }
     }
 
@@ -121,9 +270,22 @@ impl Clone for First {
         match (self, source) {
             (First::Varifish(acc), First::Varifish(from)) => acc.clone_from(from),
             #[cfg(feature = "antichess")]
-            (First::Fairy(acc), First::Fairy(from)) => acc.clone_from(from),
+            (First::Fairy(acc, board), First::Fairy(from, from_board)) => {
+                acc.clone_from(from);
+                board.clone_from(from_board);
+            }
             #[cfg(feature = "antichess")]
             (this, source) => *this = source.clone(),
+        }
+    }
+}
+
+#[cfg(feature = "antichess")]
+impl First {
+    fn matches(&self, pos: &Position<Anti>) -> bool {
+        match self {
+            First::Varifish(acc) => acc.matches(pos),
+            First::Fairy(_, board) => *board == pos.board(),
         }
     }
 }
@@ -147,7 +309,7 @@ impl Guide {
         Err(varifish)
     }
 
-    /// The spread of its evaluations in `guided_numbers`.
+    /// The spread of its evaluations in `guided_numbers` (bounded search).
     pub fn spread(&self) -> f32 {
         match self {
             Guide::Varifish(_) => VARIFISH_SPREAD,
@@ -156,51 +318,108 @@ impl Guide {
         }
     }
 
-    fn refresh(&self, board: &shakmaty::Board) -> First {
+    /// The spread of its root-centred evaluations in unbounded EF-PN
+    /// (`Aids::step`).
+    fn step_spread(&self) -> f32 {
+        self.spread() * 0.5
+    }
+
+    fn refresh_pos(&self, pos: &Position<Anti>) -> First {
         match self {
-            Guide::Varifish(network) => First::Varifish(network.refresh_board(board)),
+            Guide::Varifish(network) => First::Varifish(network.refresh_position(pos)),
             #[cfg(feature = "antichess")]
-            Guide::Fairy(network) => First::Fairy(network.refresh_board(board)),
+            Guide::Fairy(network) => {
+                let board = pos.board();
+                First::Fairy(network.refresh_board(&board), board)
+            }
         }
     }
 
-    /// The first layer of `child`, a board after a move from `parent`, from
-    /// `parent`'s, into `out`, a first layer of the same network: varifish's
-    /// keeps its board in its first layer.
-    #[cfg_attr(not(feature = "antichess"), allow(unused_variables))]
-    fn update(
-        &self,
-        acc: &First,
-        parent: &shakmaty::Board,
-        child: &shakmaty::Board,
-        out: &mut First,
-    ) {
+    fn refresh_into(&self, pos: &Position<Anti>, out: &mut First) {
+        match (self, out) {
+            (Guide::Varifish(network), First::Varifish(out)) => {
+                network.refresh_position_into(pos, out);
+            }
+            #[cfg(feature = "antichess")]
+            (Guide::Fairy(network), First::Fairy(out, board)) => {
+                *board = pos.board();
+                *out = network.refresh_board(board);
+            }
+            #[cfg(feature = "antichess")]
+            (_, out) => *out = self.refresh_pos(pos),
+        }
+    }
+
+    /// The first layer of `child`, a position after a move from `acc`'s
+    /// position, into `out`, reusing its storage.
+    fn update_pos(&self, acc: &First, child: &Position<Anti>, out: &mut First) {
         match (self, acc, out) {
             (Guide::Varifish(network), First::Varifish(acc), First::Varifish(out)) => {
-                network.update_into(acc, child, out);
+                network.update_position(acc, child, out);
             }
             #[cfg(feature = "antichess")]
-            (Guide::Fairy(network), First::Fairy(acc), First::Fairy(out)) => {
-                network.update_into(acc, parent, child, out);
+            (Guide::Fairy(network), First::Fairy(acc, parent), First::Fairy(out, board)) => {
+                *board = child.board();
+                network.update_into(acc, parent, board, out);
             }
             #[cfg(feature = "antichess")]
-            (Guide::Fairy(network), First::Fairy(acc), out) => {
-                *out = First::Fairy(network.update_board(acc, parent, child));
+            (Guide::Fairy(network), First::Fairy(acc, parent), out) => {
+                let board = child.board();
+                *out = First::Fairy(network.update_board(acc, parent, &board), board);
             }
             #[cfg(feature = "antichess")]
             _ => unreachable!("a first layer of the network's own"),
         }
     }
 
-    /// The evaluation of a position from its first layer, for the side to
-    /// move.
-    fn evaluate(&self, first: &First, pos: &Position<Anti>) -> i32 {
-        match (self, first) {
-            (Guide::Varifish(network), First::Varifish(first)) => {
-                network.evaluate_for(first, pos.turn())
+    fn update_new(&self, acc: &First, child: &Position<Anti>) -> First {
+        match (self, acc) {
+            (Guide::Varifish(network), First::Varifish(acc)) => {
+                let mut out = network.empty_accumulator();
+                network.update_position(acc, child, &mut out);
+                First::Varifish(out)
             }
             #[cfg(feature = "antichess")]
-            (Guide::Fairy(network), First::Fairy(first)) => {
+            (Guide::Fairy(network), First::Fairy(acc, parent)) => {
+                let board = child.board();
+                First::Fairy(network.update_board(acc, parent, &board), board)
+            }
+            #[cfg(feature = "antichess")]
+            _ => unreachable!("a first layer of the network's own"),
+        }
+    }
+
+    /// The evaluation of a position, for the side to move.
+    pub fn evaluate(&self, pos: &Antichess) -> i32 {
+        use shakmaty::Position as _;
+        let board = pos.board();
+        match self {
+            Guide::Varifish(network) => {
+                let first = network.refresh_board(board);
+                network.evaluate_for(&first, pos.turn())
+            }
+            #[cfg(feature = "antichess")]
+            Guide::Fairy(network) => {
+                let first = network.refresh_board(board);
+                network.evaluate(&first, pos)
+            }
+        }
+    }
+
+    /// The evaluation of a position from its first layer, for the side to
+    /// move, reusing `transformed`.
+    fn evaluate_first(
+        &self,
+        first: &First,
+        pos: &Position<Anti>,
+        transformed: &mut Transformed,
+    ) -> i32 {
+        match (self, first) {
+            (Guide::Varifish(network), First::Varifish(first)) => {
+                network.evaluate_into(first, pos.turn(), transformed)
+            }
+            #[cfg(feature = "antichess")]
+            (Guide::Fairy(network), First::Fairy(first, _)) => {
                 network.evaluate_for(first, pos.pieces() as usize, pos.turn())
             }
             #[cfg(feature = "antichess")]
@@ -209,43 +428,81 @@ impl Guide {
     }
 }
 
+/// Setups can have more pieces than the starting position.
+pub(super) const PIECE_COUNTS: usize = shakmaty::Square::ALL.len() + 1;
+
 /// What each thread of a search keeps.
 pub struct State<'a> {
     shared: Shared<'a>,
-    /// With a network, the first layer of each position on the line from the
-    /// root, as far as they have `guide_from` attacker moves left or more:
-    /// the first `depth`, each kept in place for the next position at its
-    /// depth.
+    /// With a network, each position on the line from the root with
+    /// `guide_from` attacker moves left or more, with its first layer
+    /// computed lazily when a child evaluation misses the cache.
     frames: Vec<Frame>,
     depth: usize,
-    /// The first layers of the positions rated last, by key: the search
-    /// often expands a position soon after rating it, and its first layer
-    /// is then this one.
-    rated: Vec<(u64, Frame)>,
-    /// The network's recent evaluations by position: a position is often
-    /// met again before it is expanded. Zero stands for an empty slot, so a
-    /// position keyed zero is never remembered.
-    evaluations: Vec<(u64, i32)>,
-    /// The tables' latest answers by position, likewise.
-    answers: Vec<(u64, Option<Entry>)>,
+    /// For Fairy-Stockfish's network, the first layers of the positions rated
+    /// last, by key. Varifish evaluates children directly into `transformed`.
+    #[cfg(feature = "antichess")]
+    rated: Vec<(u64, Option<Box<First>>)>,
+    /// Lazily allocated transformed first layer for varifish dense evaluation.
+    transformed: Option<Box<Transformed>>,
+    /// Whether `Dfpn::shorten` is running unguided bounded shortening passes.
+    shortening: bool,
+    /// Whether the current expansion is an unbounded search (`remaining == u32::MAX`),
+    /// using parent-level EF-PN (`Aids::step`) instead of child-level `guided_numbers`.
+    unbounded: bool,
+    /// Root evaluation from the attacker's perspective, centering the logistic
+    /// band in unbounded search so imbalanced roots do not saturate EF-PN's tails.
+    root_eval: Option<i32>,
+    /// Guide step at each ply of the active line in unbounded search, inherited
+    /// across single-move forced and mandatory-capture positions.
+    steps: Vec<Option<GuideStep>>,
     /// The positions the tables have settled, over every search and thread.
     pub hits: u64,
     /// Positions expanded by their count of pieces, likewise.
-    pub by_pieces: [u64; 33],
+    pub by_pieces: [u64; PIECE_COUNTS],
 }
 
 impl<'a> State<'a> {
+    /// Guides later searches by an Antichess network, returning an error if
+    /// the evaluation cache cannot be allocated.
+    pub fn try_set_network(&mut self, network: &'a Guide) -> Result<(), TryReserveError> {
+        let same = self
+            .shared
+            .network
+            .is_some_and(|old| std::ptr::eq(old, network));
+        if !same || self.shared.evaluations.is_none() {
+            let evaluations = Arc::new(EvalCache::try_new()?);
+            if !same {
+                self.frames.clear();
+                #[cfg(feature = "antichess")]
+                self.rated.clear();
+                self.depth = 0;
+                self.root_eval = None;
+                self.steps.clear();
+                if let Some(transformed) = self.transformed.as_deref_mut() {
+                    *transformed = Default::default();
+                }
+            }
+            self.shared.evaluations = Some(evaluations);
+        }
+        self.shared.network = Some(network);
+        Ok(())
+    }
+
     /// Guides later searches by an Antichess network.
     pub fn set_network(&mut self, network: &'a Guide) {
-        self.shared.network = Some(network);
-        self.allocate();
+        self.try_set_network(network)
+            .expect("Antichess evaluation cache");
     }
 
     /// Settles later searches' positions of four pieces or fewer from
     /// tolius's tables where they can (`settle`).
     pub fn set_tablebases(&mut self, tables: Tablebases) {
+        let same = self.shared.tablebases.is_some_and(|old| old.same(tables));
         self.shared.tablebases = Some(tables);
-        self.allocate();
+        if !same || self.shared.answers.is_none() {
+            self.shared.answers = Some(Arc::new(AnswerCache::new()));
+        }
     }
 
     /// The fewest attacker moves left at which the network guides the
@@ -259,65 +516,188 @@ impl<'a> State<'a> {
         self.shared.tablebases
     }
 
-    /// The memory of evaluations and answers, for a network and tables.
+    /// Refutes newly expanded quiet positions using Lichess's Antichess Syzygy
+    /// WDL tables (`.gtbw`/`.stbw`).
+    pub fn set_syzygy(&mut self, syzygy: &'a Syzygy) {
+        self.shared.syzygy = Some(syzygy);
+    }
+
+    /// The fewest attacker moves left at which Syzygy WDL tables are probed on
+    /// expansion.
+    pub fn set_syzygy_from(&mut self, moves: u32) {
+        self.shared.syzygy_from = moves;
+    }
+
+    /// The Syzygy WDL tables the search reads, if any.
+    pub fn syzygy(&self) -> Option<&'a Syzygy> {
+        self.shared.syzygy
+    }
+
+    /// Allocates shared caches if a network or tables were supplied through
+    /// `Shared` without them.
     fn allocate(&mut self) {
-        if self.shared.network.is_some() && self.evaluations.is_empty() {
-            self.evaluations = vec![(0, 0); EVALUATIONS];
+        if self.shared.network.is_some() && self.shared.evaluations.is_none() {
+            self.shared.evaluations = Some(Arc::new(EvalCache::new()));
         }
-        if self.shared.tablebases.is_some() && self.answers.is_empty() {
-            self.answers = vec![(0, None); ANSWERS];
+        if self.shared.tablebases.is_some() && self.shared.answers.is_none() {
+            self.shared.answers = Some(Arc::new(AnswerCache::new()));
         }
     }
 
-    /// With a network, the first layer of a position the search expands,
-    /// where it has `guide_from` attacker moves left or more, or is the
-    /// root: from its parent's, which then has one too. Whether its children
-    /// are to be rated: where it has that many moves left. Kept out of the
-    /// search's own code, as `aided` is: compiled into it, they cost a
-    /// search without a network or tables 2% of its time on an M2.
+    /// Records `pos` on the line at `level` without computing its first layer
+    /// yet (`ensure_frame` computes ancestors lazily on an evaluation cache
+    /// miss). Kept out of the search's own code, as `aided` is.
     #[inline(never)]
-    fn guide(
-        &mut self,
-        network: &Guide,
-        pos: &Position<Anti>,
-        level: usize,
-        remaining: u32,
-    ) -> bool {
-        let guided = remaining >= self.shared.guide_from;
+    fn record_frame(&mut self, pos: &Position<Anti>, level: usize) -> bool {
         self.depth = self.depth.min(level);
-        let board = pos.board();
-        if level == 0 {
-            let frame = Frame {
-                acc: network.refresh(&board),
-                board,
-            };
-            match self.frames.first_mut() {
-                Some(first) => *first = frame,
-                None => self.frames.push(frame),
-            }
-        } else if self.depth == level && guided {
-            if self.frames.len() == level {
-                let acc = self.frames[level - 1].acc.clone();
-                self.frames.push(Frame {
-                    acc,
-                    board: board.clone(),
-                });
-            }
-            let (parents, frames) = self.frames.split_at_mut(level);
-            let (parent, frame) = (&parents[level - 1], &mut frames[0]);
-            let key = pos.key();
-            match self.rated.get(key as usize & (RATED - 1)) {
-                Some((kept, rated)) if *kept == key && key != 0 && rated.board == board => {
-                    frame.acc.clone_from(&rated.acc);
-                }
-                _ => network.update(&parent.acc, &parent.board, &board, &mut frame.acc),
-            }
-            frame.board = board;
-        } else {
+        if level > 0 && self.depth < level {
             return false;
         }
+        if self.frames.len() <= level {
+            self.frames.resize_with(level + 1, || Frame {
+                pos: *pos,
+                computed: false,
+                acc: None,
+            });
+        }
+        let frame = &mut self.frames[level];
+        frame.pos = *pos;
+        frame.computed = false;
         self.depth = level + 1;
-        guided
+        true
+    }
+
+    /// Materializes `self.frames[level]`'s first layer from the nearest
+    /// already-computed (or, for Fairy-Stockfish, recently-rated) ancestor,
+    /// refreshing at the root only when none is ready.
+    fn ensure_frame(&mut self, network: &Guide, level: usize) {
+        if self.frames[level].computed {
+            return;
+        }
+        let mut k = level;
+        #[cfg(feature = "antichess")]
+        let mut from_rated = None;
+        #[cfg(feature = "antichess")]
+        let has_rated = !self.rated.is_empty();
+        while k > 0 {
+            k -= 1;
+            if self.frames[k].computed {
+                break;
+            }
+            #[cfg(feature = "antichess")]
+            if has_rated {
+                let key = self.frames[k].pos.key();
+                if key != 0
+                    && let Some((kept, Some(rated))) = self.rated.get(key as usize & (RATED - 1))
+                    && *kept == key
+                    && rated.matches(&self.frames[k].pos)
+                {
+                    from_rated = Some(k);
+                    break;
+                }
+            }
+        }
+        #[cfg(feature = "antichess")]
+        if let Some(hit) = from_rated {
+            let key = self.frames[hit].pos.key();
+            let slot = &mut self.rated[key as usize & (RATED - 1)];
+            slot.0 = 0;
+            std::mem::swap(&mut self.frames[hit].acc, &mut slot.1);
+            self.frames[hit].computed = true;
+        } else if !self.frames[k].computed {
+            debug_assert_eq!(k, 0);
+            let frame = &mut self.frames[0];
+            match &mut frame.acc {
+                Some(acc) => network.refresh_into(&frame.pos, acc),
+                slot => *slot = Some(Box::new(network.refresh_pos(&frame.pos))),
+            }
+            frame.computed = true;
+        }
+        #[cfg(not(feature = "antichess"))]
+        if !self.frames[k].computed {
+            debug_assert_eq!(k, 0);
+            let frame = &mut self.frames[0];
+            match &mut frame.acc {
+                Some(acc) => network.refresh_into(&frame.pos, acc),
+                slot => *slot = Some(Box::new(network.refresh_pos(&frame.pos))),
+            }
+            frame.computed = true;
+        }
+        for i in (k + 1)..=level {
+            let (parents, rest) = self.frames.split_at_mut(i);
+            let parent_acc = parents[i - 1].acc.as_deref().expect("computed ancestor");
+            let child = &mut rest[0];
+            match &mut child.acc {
+                Some(out) => network.update_pos(parent_acc, &child.pos, out),
+                slot => *slot = Some(Box::new(network.update_new(parent_acc, &child.pos))),
+            }
+            child.computed = true;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_transformed() -> Box<Transformed> {
+        Box::default()
+    }
+
+    #[cfg(feature = "antichess")]
+    #[inline(never)]
+    fn evaluate_fairy(
+        &mut self,
+        network: &Guide,
+        level: usize,
+        after: &Position<Anti>,
+        hash: u64,
+    ) -> i32 {
+        let parent = self.frames[level]
+            .acc
+            .as_deref()
+            .expect("materialized parent frame");
+        if self.rated.is_empty() {
+            self.rated = (0..RATED).map(|_| (0, None)).collect();
+        }
+        let kept = &mut self.rated[hash as usize & (RATED - 1)];
+        let first: &First = match kept.1 {
+            Some(ref mut out) => {
+                network.update_pos(parent, after, out);
+                out
+            }
+            ref mut slot => slot.insert(Box::new(network.update_new(parent, after))),
+        };
+        let transformed = self.transformed.get_or_insert_with(Self::alloc_transformed);
+        let value = network.evaluate_first(first, after, transformed);
+        kept.0 = hash;
+        value
+    }
+
+    /// Evaluates the recorded frame at `level` for the side to move, reading
+    /// and populating the shared evaluation cache.
+    fn evaluate_at(&mut self, network: &Guide, level: usize, pos: &Position<Anti>) -> i32 {
+        debug_assert_eq!(self.frames[level].pos.key(), pos.key());
+        let key = pos.key();
+        if let Some(value) = self
+            .shared
+            .evaluations
+            .as_deref()
+            .expect("network evaluation cache")
+            .get(key)
+        {
+            return value;
+        }
+        self.ensure_frame(network, level);
+        let transformed = self.transformed.get_or_insert_with(Self::alloc_transformed);
+        let acc = self.frames[level]
+            .acc
+            .as_deref()
+            .expect("materialized frame");
+        let value = network.evaluate_first(acc, pos, transformed);
+        self.shared
+            .evaluations
+            .as_deref()
+            .expect("network evaluation cache")
+            .put(key, value);
+        value
     }
 
     /// How a position starts that the tables may settle or the network
@@ -338,40 +718,56 @@ impl<'a> State<'a> {
         }
         let numbers = match (start.rated, self.shared.network) {
             (true, Some(network)) => {
-                let at = start.hash as usize & (EVALUATIONS - 1);
-                let slot = self.evaluations[at];
-                let value = if slot.0 != start.hash || start.hash == 0 {
-                    let frame = &self.frames[start.level];
-                    if self.rated.is_empty() {
-                        self.rated = vec![(0, frame.clone()); RATED];
+                let cached = self
+                    .shared
+                    .evaluations
+                    .as_deref()
+                    .expect("network evaluation cache")
+                    .get(start.hash);
+                let value = match cached {
+                    Some(value) => value,
+                    None => {
+                        self.ensure_frame(network, start.level);
+                        let value = match (network, self.frames[start.level].acc.as_deref()) {
+                            (Guide::Varifish(net), Some(First::Varifish(acc))) => {
+                                let transformed =
+                                    self.transformed.get_or_insert_with(Self::alloc_transformed);
+                                net.evaluate_child(acc, after, transformed)
+                            }
+                            #[cfg(feature = "antichess")]
+                            _ => self.evaluate_fairy(network, start.level, after, start.hash),
+                            #[cfg(not(feature = "antichess"))]
+                            _ => unreachable!("materialized parent frame"),
+                        };
+                        self.shared
+                            .evaluations
+                            .as_deref()
+                            .expect("network evaluation cache")
+                            .put(start.hash, value);
+                        value
                     }
-                    // Into the slot the position is remembered by, in place.
-                    let kept = &mut self.rated[start.hash as usize & (RATED - 1)];
-                    let board = after.board();
-                    network.update(&frame.acc, &frame.board, &board, &mut kept.1.acc);
-                    let value = network.evaluate(&kept.1.acc, after);
-                    kept.0 = start.hash;
-                    kept.1.board = board;
-                    self.evaluations[at] = (start.hash, value);
-                    value
-                } else {
-                    slot.1
                 };
-                guided_numbers(start.numbers, value, network.spread())
+                guided_numbers(
+                    start.numbers,
+                    value,
+                    network.spread(),
+                    start.hash,
+                    start.seed,
+                )
             }
             _ => start.numbers,
         };
         Started::Open(numbers)
     }
 
-    /// What the tables say of a position, by its key, as remembered.
+    /// What the tables say of an open position, by its key, as remembered.
     fn probe(&mut self, tables: Tablebases, pos: &Position<Anti>, key: u64) -> Option<Entry> {
-        let slot = &mut self.answers[key as usize & (ANSWERS - 1)];
-        if slot.0 == key && key != 0 {
-            return slot.1;
+        let cache = self.shared.answers.as_deref().expect("tablebase cache");
+        if let Some(entry) = cache.get(key) {
+            return entry;
         }
-        let entry = pos.to_antichess().and_then(|pos| tables.probe(&pos));
-        *slot = (key, entry);
+        let entry = tables.probe_position(pos, true);
+        cache.put(key, entry);
         entry
     }
 }
@@ -390,41 +786,193 @@ fn settled(entry: Entry, attacking: bool, counter: u32, budget: u32) -> Option<S
 /// Antichess's network and tables, as its search's aid.
 pub enum Aids {}
 
-impl Aid<variant::AntichessLayer> for Aids {
+impl Aid<variant::Antichess> for Aids {
     type Shared<'a> = Shared<'a>;
     type State<'a> = State<'a>;
     /// The tables' answers by position, through one proof's writing.
     type Memo = HashMap<u64, Option<Entry>>;
     const STARTS: bool = true;
+    const STEPS: bool = true;
+    const SETTLES: bool = true;
+    const TABLEBASE_WINS: bool = true;
+
+    #[cold]
+    #[inline(never)]
+    fn tablebase_win(
+        search: &mut Dfpn<'_, variant::Antichess>,
+        after: &Position<Anti>,
+        hash: u64,
+        attacking: bool,
+    ) -> bool {
+        let Some(syzygy) = search.aid_kept().shared.syzygy else {
+            return false;
+        };
+        let pieces = after.pieces();
+        let has_dtw = search.aid_kept().shared.tablebases.is_some();
+        if (has_dtw && pieces as usize <= MOST_PIECES)
+            || pieces > syzygy.proof_pieces
+            || may_reach_locked_position(after)
+        {
+            return false;
+        }
+        let Some(wdl) = syzygy.probe_antichess_wdl(after, hash, false) else {
+            return false;
+        };
+        if wdl_wins(wdl, attacking) {
+            search.aid().hits += 1;
+            search.add_proof(hash, Proof::TABLEBASE);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn settle(
+        search: &mut Dfpn<'_, variant::Antichess>,
+        pos: &Position<Anti>,
+        hash: u64,
+        attacking: bool,
+        remaining: u32,
+        level: usize,
+    ) -> Option<Value> {
+        let state = search.aid_kept();
+        let syzygy = state.shared.syzygy?;
+        if !syzygy.has_piece_count(pos.pieces()) {
+            return None;
+        }
+        settle_syzygy(search, pos, hash, attacking, remaining, level)
+    }
 
     fn state(shared: Self::Shared<'_>) -> Self::State<'_> {
         let mut state = State {
             shared,
             frames: Vec::new(),
             depth: 0,
+            #[cfg(feature = "antichess")]
             rated: Vec::new(),
-            evaluations: Vec::new(),
-            answers: Vec::new(),
+            transformed: None,
+            shortening: false,
+            unbounded: false,
+            root_eval: None,
+            steps: Vec::new(),
             hits: 0,
-            by_pieces: [0; 33],
+            by_pieces: [0; PIECE_COUNTS],
         };
         state.allocate();
         state
     }
 
     fn shared<'a>(state: &Self::State<'a>) -> Self::Shared<'a> {
-        state.shared
+        let mut shared = state.shared.clone();
+        if state.shortening {
+            shared.network = None;
+        }
+        shared
     }
 
-    /// Counts the position by its pieces and, with a network, computes its
-    /// first layer (`guide`).
+    fn clear(state: &mut Self::State<'_>) {
+        state.depth = 0;
+        state.root_eval = None;
+        state.steps.clear();
+    }
+
+    #[inline(always)]
+    fn active(state: &Self::State<'_>) -> bool {
+        state.unbounded && state.shared.network.is_some() && !state.shortening
+    }
+
+    #[inline(always)]
+    fn set_shortening(state: &mut Self::State<'_>, active: bool) {
+        state.shortening = active;
+        if !active {
+            state.depth = 0;
+            state.root_eval = None;
+            state.steps.clear();
+        }
+    }
+
+    /// Counts the position by its pieces and, with a network, records it on
+    /// the line (`record_frame`; first layers are computed lazily on evaluation
+    /// misses). Unbounded searches guide at the parent via `step` (returning
+    /// `false` so children are not rated individually); bounded searches rate
+    /// defender replies via `starts` when at least `guide_from` moves remain.
     #[inline]
     fn expands(state: &mut State<'_>, pos: &Position<Anti>, level: usize, remaining: u32) -> bool {
         state.by_pieces[pos.pieces() as usize] += 1;
-        match state.shared.network {
-            Some(network) => state.guide(network, pos, level, remaining),
-            None => false,
+        let unbounded = remaining == u32::MAX;
+        state.unbounded = unbounded;
+        if state.shared.network.is_none() || state.shortening {
+            state.depth = state.depth.min(level);
+            return false;
         }
+        if unbounded {
+            if level == 0 {
+                state.root_eval = None;
+            }
+            if state.steps.len() <= level {
+                state.steps.resize(level + 1, None);
+            } else {
+                state.steps[level] = None;
+            }
+            state.record_frame(pos, level);
+            false
+        } else if remaining >= state.shared.guide_from {
+            state.record_frame(pos, level)
+        } else {
+            state.depth = state.depth.min(level);
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn defer(state: &mut Self::State<'_>, _pos: &Position<Anti>, level: usize) {
+        if state.unbounded
+            && state.shared.network.is_some()
+            && !state.shortening
+            && level > 0
+            && state.steps.len() > level
+        {
+            state.steps[level] = state.steps[level - 1];
+        }
+    }
+
+    /// In unbounded search, the EF-PN band of the network's root-centred
+    /// evaluation; single-move forced positions and mandatory-capture
+    /// positions inherit their parent's step.
+    #[inline]
+    fn step(
+        search: &mut Dfpn<'_, variant::Antichess>,
+        pos: &Position<Anti>,
+        attacking: bool,
+        children: &[Child],
+        held: u32,
+    ) -> Option<GuideStep> {
+        if search.most.is_some() {
+            return None;
+        }
+        let level = search.depth();
+        let state = search.aid();
+        if !state.unbounded || state.shortening || state.depth <= level {
+            return None;
+        }
+        let network = state.shared.network?;
+        if level > 0
+            && ((held == 0 && children.len() <= 1) || pos.has_capture())
+            && let Some(inherited) = state.steps.get(level - 1).copied().flatten()
+        {
+            if state.steps.len() > level {
+                state.steps[level] = Some(inherited);
+            }
+            return Some(inherited);
+        }
+        let step = step_band(search, network, pos, attacking);
+        let state = search.aid();
+        if state.steps.len() <= level {
+            state.steps.resize(level + 1, None);
+        }
+        state.steps[level] = Some(step);
+        Some(step)
     }
 
     /// The position's starting numbers as they are, where neither the
@@ -448,14 +996,12 @@ impl Aid<variant::AntichessLayer> for Aids {
             return None;
         }
         let key = pos.key();
-        let slot = state
+        let entry = state
+            .shared
             .answers
-            .get(key as usize & (ANSWERS - 1))
-            .filter(|slot| slot.0 == key && key != 0);
-        let entry = match slot {
-            Some(slot) => slot.1,
-            None => pos.to_antichess().and_then(|pos| tables.probe(&pos)),
-        }?;
+            .as_deref()
+            .and_then(|cache| cache.get(key))
+            .unwrap_or_else(|| tables.probe_position(pos, false))?;
         match settled(entry, attacking, pos.halfmoves(), u32::MAX)? {
             Settled::Won { need, limit } => Some(Proof {
                 m: None,
@@ -487,6 +1033,144 @@ impl Aid<variant::AntichessLayer> for Aids {
             *count += more;
         }
     }
+}
+
+#[inline(never)]
+fn settle_syzygy(
+    search: &mut Dfpn<'_, variant::Antichess>,
+    pos: &Position<Anti>,
+    hash: u64,
+    attacking: bool,
+    remaining: u32,
+    level: usize,
+) -> Option<Value> {
+    let (syzygy, syzygy_from, has_dtw) = {
+        let state = search.aid_kept();
+        (
+            state.shared.syzygy?,
+            state.shared.syzygy_from,
+            state.shared.tablebases.is_some(),
+        )
+    };
+    if !search.tablebase_wins() && remaining < syzygy_from {
+        return None;
+    }
+    let pieces = pos.pieces();
+    if has_dtw && pieces as usize <= MOST_PIECES {
+        return None;
+    }
+    // A proof may stop here even with a mandatory capture. Only skip
+    // recursive probing when the search must play the capture anyway.
+    let counter = pos.halfmoves();
+    let can_stop = search.tablebase_wins()
+        && counter == 0
+        && pieces <= syzygy.proof_pieces
+        && !may_reach_locked_position(pos);
+    // Otherwise skip missing materials and let the search itself handle
+    // captures into a smaller table.
+    let lower_covered = pieces > 1
+        && ((has_dtw && (pieces - 1) as usize <= MOST_PIECES)
+            || syzygy.has_piece_count(pieces - 1));
+    let wdl = if lower_covered && !can_stop {
+        if !syzygy.has_material(pos) || pos.has_capture() {
+            return None;
+        }
+        syzygy.probe_antichess_wdl(pos, hash, true)?
+    } else {
+        syzygy.probe_antichess_wdl(pos, hash, false)?
+    };
+    if !wdl_wins(wdl, attacking) {
+        search.aid().hits += 1;
+        return Some(Value::DRAWN);
+    }
+    if !search.tablebase_wins() {
+        if !syzygy.has_dtz() {
+            return None;
+        }
+        let bounded = search.most.is_some();
+        match syzygy.eval_refutation_cached(
+            pos,
+            hash,
+            wdl,
+            attacking,
+            counter,
+            bounded.then_some(remaining),
+        ) {
+            Refutation::Always => {
+                search.aid().hits += 1;
+                return Some(Value::DRAWN);
+            }
+            Refutation::Fifty => {
+                search.aid().hits += 1;
+                return Some(Value::DRAWN_FIFTY);
+            }
+            Refutation::None => {}
+        }
+        let auto_interior = pieces <= 4
+            && (pos.by_color(search.attacker()).count() <= 1
+                || pos.by_color(!search.attacker()).count() <= 1);
+        let want_playout = !bounded
+            && pieces <= syzygy.max_dtz_pieces()
+            && search.tablebase_playout().is_none_or(|cap| pieces <= cap)
+            && (level == 0 || auto_interior || search.tablebase_playout().is_some());
+        if want_playout {
+            let can_playout = if counter == 0 {
+                true
+            } else if let Some((dtz_wdl, _, upper)) =
+                syzygy.probe_dtz_bounds_cached(pos, hash, Some(wdl))
+            {
+                dtz_wins_within_fifty(dtz_wdl, upper, attacking, counter)
+            } else {
+                false
+            };
+            if can_playout && search.playout_dtz(pos, attacking, syzygy, level).is_some() {
+                search.aid().hits += 1;
+                return Some(Value::WON);
+            }
+        }
+        return None;
+    }
+    if can_stop {
+        search.aid().hits += 1;
+        search.add_proof(hash, Proof::TABLEBASE);
+        return Some(Value::WON);
+    }
+    None
+}
+
+/// Maps the network's evaluation, centred on the root's evaluation, smoothly
+/// into `[0, 2]` via a logistic curve (`Guide::step_spread`), perturbed by
+/// `search.seed()` when non-zero. Kept out of line from `score`, matching
+/// `dfpn::network::band`.
+#[inline(never)]
+fn step_band(
+    search: &mut Dfpn<'_, variant::Antichess>,
+    network: &Guide,
+    pos: &Position<Anti>,
+    attacking: bool,
+) -> GuideStep {
+    let level = search.depth();
+    let seed = search.seed();
+    let attacker = search.attacker();
+    let state = search.aid();
+    if level > 0 && state.root_eval.is_none() && !state.frames.is_empty() {
+        let root_pos = state.frames[0].pos;
+        let root_raw = state.evaluate_at(network, 0, &root_pos);
+        let root_val = if root_pos.turn() == attacker {
+            root_raw
+        } else {
+            -root_raw
+        };
+        state.root_eval = Some(root_val);
+    }
+    let raw = state.evaluate_at(network, level, pos);
+    let value = if attacking { raw } else { -raw };
+    if level == 0 {
+        state.root_eval = Some(value);
+    }
+    let adjusted = value - state.root_eval.unwrap_or(0);
+    let step = 2.0 / (1.0 + (-(adjusted as f32) / network.step_spread()).exp());
+    GuideStep::Band(perturb_band(pos.key(), seed, step))
 }
 
 /// What a table's entry settles for White.
@@ -531,13 +1215,157 @@ pub fn settle(entry: Entry, turn: Color, counter: u32, budget: u32) -> Option<Se
 }
 
 /// Starting numbers scaled by White's evaluation of the position, for White
-/// to move, by a network of this spread (`GUIDE_DISPROOF`).
-pub(crate) fn guided_numbers(numbers: Numbers, evaluation: i32, spread: f32) -> Numbers {
-    let step = 2.0 / (1.0 + (-(evaluation as f32) / spread).exp());
+/// to move, by a network of this spread (`GUIDE_DISPROOF`), perturbed by up to
+/// 1% in odds space when `seed != 0` so multi-threaded searches explore
+/// distinct lines.
+pub(crate) fn guided_numbers(
+    numbers: Numbers,
+    evaluation: i32,
+    spread: f32,
+    key: u64,
+    seed: u64,
+) -> Numbers {
+    let mut step = 2.0 / (1.0 + (-(evaluation as f32) / spread).exp());
+    if seed != 0 {
+        step =
+            crate::dfpn::guide::perturb_model_step(step, crate::dfpn::guide::seed_unit(key, seed));
+    }
     let times =
         |number: u32, factor: f32| ((number as f32 * factor).round() as u32).min(INFINITY - 1);
     Numbers {
         proof: times(numbers.proof, 1.0 + GUIDE_PROOF * (2.0 - step)),
         disproof: times(numbers.disproof, 1.0 + GUIDE_DISPROOF * step),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_cache_round_trips_and_rejects_zero_and_collisions() {
+        let cache = EvalCache::new();
+        assert_eq!(cache.get(0), None);
+        cache.put(0, 123);
+        assert_eq!(cache.get(0), None);
+
+        let key = 0x1234_5678_9abc_def1;
+        assert_eq!(cache.get(key), None);
+        for value in [0, 1, -1, 420, -13_000, i32::MIN, i32::MAX] {
+            cache.put(key, value);
+            assert_eq!(cache.get(key), Some(value));
+            // Same index, different upper bits must miss.
+            assert_eq!(cache.get(key ^ (1 << 30)), None);
+        }
+    }
+
+    #[test]
+    fn answer_cache_round_trips_all_variants() {
+        let cache = AnswerCache::new();
+        assert_eq!(cache.get(0), None);
+        cache.put(0, Some(Entry::Draw));
+        assert_eq!(cache.get(0), None);
+
+        let key = 0xfedc_ba98_7654_3210;
+        assert_eq!(cache.get(key), None);
+        for entry in [
+            None,
+            Some(Entry::Draw),
+            Some(Entry::Win(1)),
+            Some(Entry::Win(13_106)),
+            Some(Entry::Loss(1)),
+            Some(Entry::Loss(13_106)),
+        ] {
+            cache.put(key, entry);
+            assert_eq!(cache.get(key), Some(entry));
+            // Same low 22 index bits, different upper 42 bits must miss.
+            assert_eq!(cache.get(key ^ (1 << 22)), None);
+        }
+    }
+
+    #[test]
+    fn unbounded_guidance_preserves_wins_with_seed_and_threads() {
+        let network = Guide::from_bytes(&network::testing::sample_network()).unwrap();
+        let d6: Antichess =
+            crate::chess::parse_fen("rnbqkbnr/ppp1pppp/3p4/8/8/4P3/PPPP1PPP/RNBQKBNR w - - 0 2")
+                .unwrap();
+
+        let mut plain = Dfpn::<variant::Antichess>::for_rules(Color::White, (16, 8), 1).unwrap();
+        let plain_need = plain.solve(&d6).expect("1. e3 d6 is a forced win");
+
+        let mut guided = Dfpn::<variant::Antichess>::for_rules(Color::White, (16, 8), 1).unwrap();
+        guided.aid().set_network(&network);
+        let guided_need = guided.solve(&d6).expect("guided unbounded win");
+        assert_ne!(
+            guided.nodes, plain.nodes,
+            "unbounded guidance should steer the search"
+        );
+        assert!(guided_need > 0 && plain_need > 0);
+
+        let mut parallel = Dfpn::<variant::Antichess>::for_rules(Color::White, (16, 8), 2).unwrap();
+        parallel.aid().set_network(&network);
+        let parallel_need = parallel.solve(&d6).expect("2-thread unbounded win");
+        assert!(parallel_need > 0);
+
+        // Verify seed perturbation on a richer unbounded tree (node-bounded so it stays fast).
+        let a6: Antichess =
+            crate::chess::parse_fen("rnbqkbnr/1ppppppp/p7/8/8/4P3/PPPP1PPP/RNBQKBNR w - - 0 2")
+                .unwrap();
+        let mut unseeded = Dfpn::<variant::Antichess>::for_rules(Color::White, (16, 8), 1).unwrap();
+        unseeded.aid().set_network(&network);
+        unseeded.set_limit(2_000);
+        unseeded.solve(&a6);
+
+        let mut seeded = Dfpn::<variant::Antichess>::for_rules(Color::White, (16, 8), 1).unwrap();
+        seeded.aid().set_network(&network);
+        seeded.set_seed(1);
+        seeded.set_limit(2_000);
+        seeded.solve(&a6);
+        assert_ne!(
+            seeded.root_numbers, unseeded.root_numbers,
+            "seed=1 should perturb unbounded guidance"
+        );
+    }
+
+    #[test]
+    fn unbounded_shorten_runs_unguided_and_resumes_guidance() {
+        let network = Guide::from_bytes(&network::testing::sample_network()).unwrap();
+        let small: Antichess = crate::chess::parse_fen("7r/8/8/8/8/2R5/8/R7 w - - 0 1").unwrap();
+        let d6: Antichess =
+            crate::chess::parse_fen("rnbqkbnr/ppp1pppp/3p4/8/8/4P3/PPPP1PPP/RNBQKBNR w - - 0 2")
+                .unwrap();
+
+        let mut plain = Dfpn::<variant::Antichess>::for_rules(Color::White, (16, 8), 1).unwrap();
+        plain.solve(&d6).expect("plain win");
+        let plain_d6_nodes = plain.nodes;
+
+        let mut search = Dfpn::<variant::Antichess>::for_rules(Color::White, (16, 8), 1).unwrap();
+        search.aid().set_network(&network);
+        let first = search.solve(&small).expect("guided win");
+        let short = search.shorten(&small, first, |_, _| {});
+        assert!(short.shortest);
+        assert!(short.length <= first);
+
+        // Unbounded guidance resumes cleanly after shorten() and clear().
+        search.clear();
+        search.set_bound(None);
+        let before = search.nodes;
+        let again = search.solve(&d6).expect("resumed guided win");
+        assert!(again >= 14);
+        assert_ne!(search.nodes - before, plain_d6_nodes);
+
+        // Switching to a bounded search below GUIDE_FROM uses bounded guidance
+        // (skipped below GUIDE_FROM), matching an unguided bounded search node for node.
+        search.clear();
+        search.set_bound(Some(8));
+        let before = search.nodes;
+        assert_eq!(search.solve(&d6), None);
+        let bounded_nodes = search.nodes - before;
+
+        plain.clear();
+        plain.set_bound(Some(8));
+        let plain_before = plain.nodes;
+        assert_eq!(plain.solve(&d6), None);
+        assert_eq!(bounded_nodes, plain.nodes - plain_before);
     }
 }

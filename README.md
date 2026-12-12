@@ -8,7 +8,9 @@ Finds forced wins in Atomic chess and other variants, and proves them.
 ·
 [Try it in your browser](https://solvedchess.com/provari)
 ·
-[How to use it](USAGE.md)
+[Guide](docs/USAGE.md)
+·
+[Benchmarks](docs/BENCHMARKS.md)
 ·
 [Report a bug](https://github.com/aiorla/provari/issues)
 
@@ -21,60 +23,53 @@ Finds forced wins in Atomic chess and other variants, and proves them.
 ## Overview
 
 Give provari a position of [Atomic chess](https://lichess.org/variant/atomic)
-and it searches for a forced win for the side to move. When it finds one, it
-writes a proof: the winning move in every position the win can reach,
-against every defence. `provari check` then verifies the proof on its own,
-so a win can be trusted without trusting the search that found it. With
-`--variant`, it searches chess, Chess960, Three-check and Crazyhouse too, and
-as a UCI engine Antichess ([Games](USAGE.md#games)).
+— or chess, Chess960, Three-check, Crazyhouse or Antichess with `--variant`
+([Games](docs/USAGE.md#games)) — and it searches for a forced win. When it
+finds one, it writes a compact proof tree that `provari check` verifies on its
+own, sharing no code with the search.
 
-- **Proof-number search**, guided by a neural network, that finds wins
-  engines miss.
-- **Small proof files**: the 15-move win below takes 610 bytes.
-- **An independent checker**, which shares no code with the search.
-- **Threads** and **tablebases**: several cores, and Lichess's Atomic tables
-  up to 6 pieces.
-- **A UCI engine** for chess GUIs, and a version that runs in the browser.
+- **Neural-guided proof-number search** that finds forced wins engines miss.
+- **Small, independently checked proofs**: the 15-move win below takes 610 bytes.
+- **Multithreaded with Syzygy tablebases** for chess, Atomic and Antichess.
+- **UCI engine and browser build**: use in chess GUIs or at
+  [solvedchess.com/provari](https://solvedchess.com/provari).
 
-provari is developed for [solvedchess.com](https://solvedchess.com), which
-works out who wins in chess variants, and where you can
-[try it without installing anything](https://solvedchess.com/provari).
+## Benchmarks
 
-## Benchmark
+Single-thread results for provari 0.8.0 in Atomic and December 2026
+development builds in standard chess and Antichess. Every provari proof
+passed `provari check` without tablebases. The rival column counts verified
+mate bounds in standard chess and engine claims in Antichess and Atomic.
 
-Wins found and proven in 200 positions that engines rate as won but find no
-mate in ([bench/high200.jsonl](bench/high200.jsonl)), on one thread of a Mac
-mini (M2) with 1 GB of memory:
+| Variant | Against | Suite | provari | Rival |
+|---|---|---|---:|---:|
+| Standard | The Huntsman 1 | matetrack #10+ (10 s) | **2,328 / 2,472** | 2,126 |
+| Antichess | Fairy-Stockfish | antichess-e3-v1 (10 min) | **68 / 100** | 51 |
+| Atomic | Multi-Variant Stockfish | high200 (60 s) | **37 / 200** | 16 |
 
-| Program | 1 s | 10 s | 60 s |
-|---|---|---|---|
-| provari 0.6.0 | **12** | **25** | **37** |
-| [varifish](https://github.com/aiorla/varifish) 0.1.0 | 5 | 8 | 15 |
-| Atomic-Stockfish (38255c52, 2026-10-22) | 4 | 8 | 14 |
-| Multi-Variant Stockfish (3851b9df, 2019-11-06) | 4 | 9 | 16 |
-
-[How the benchmark was run](USAGE.md#the-benchmark).
+Of Fairy-Stockfish's 51 claims, 44 stopped at a tablebase score.
+[Full results and settings](docs/BENCHMARKS.md)
 
 ## Getting started
 
 ### Download
 
 Download the archive for your computer from the
-[latest release](https://github.com/aiorla/provari/releases/latest): Windows
-(x86-64), Linux (x86-64) or macOS (Apple silicon). Each holds the program,
-this README, the [guide](USAGE.md), the [proof format](FORMAT.md), the
-license, and `fetch.sh`, which downloads the networks that guide its
-searches next to the program, where it looks for them: run `sh fetch.sh`
-in the archive's folder (on Windows, from Git Bash). On Linux, provari needs
-Ubuntu 22.04, Debian 12 or newer (glibc 2.34).
+[latest release](https://github.com/aiorla/provari/releases/latest) (Linux
+needs Ubuntu 22.04, Debian 12 or newer, glibc 2.34):
 
-### Tablebases (optional)
+| Computer | Archive |
+|---|---|
+| Windows on Intel or AMD | `windows-x86-64` |
+| Linux on Intel or AMD | `linux-x86-64` |
+| Linux on 64-bit ARM | `linux-arm64` |
+| Mac with Apple silicon | `macos-apple-silicon` |
 
-Tablebases help in endings. Download Lichess's Atomic tables of wins and
-losses, the `.atbw` files, from
-[tablebase.lichess.ovh](https://tablebase.lichess.ovh/tables/atomic/): the
-`3-4-5` folder (some 0.4 GB), and `6-wdl` if you have room. Pass their
-folders with `--tablebases 3-4-5:6-wdl` (`;` between them on Windows).
+Run `sh fetch.sh` in the archive's folder (from Git Bash on Windows) to
+download the neural networks next to the program, or fetch only what you need
+(`sh fetch.sh . atomic atomic-model`). Optional Syzygy tablebases from
+[tablebase.lichess.ovh](https://tablebase.lichess.ovh/tables/) can be passed
+with `--tablebases DIR1:DIR2` (`;` on Windows).
 
 ### Quick start
 
@@ -82,7 +77,7 @@ folders with `--tablebases 3-4-5:6-wdl` (`;` between them on Windows).
 provari prove 'r1b1kbnr/ppp3pp/n4q2/3pppN1/1P1PP3/8/P1P2PPP/RNBQKB1R w KQkq - 0 1' --proofs win.pvr
 ```
 
-searches the position for up to 10 seconds and prints:
+searches for up to 10 seconds and prints:
 
 ```
 White mates in 15, found in 535 ms and 326k nodes.
@@ -90,37 +85,26 @@ Longest line: 1. dxe5 Bd7 2. Bb5 Nxb4 3. exd5 Bd6 4. Ba3 Rd8 5. Qh5+ g6 6. Qe2+ 
 Proof written to win.pvr (816 moves).
 ```
 
-Then `provari check win.pvr` verifies the proof, and `provari line win.pvr`
-shows every defence to `1. dxe5` with the moves it lasts. In the Windows
-Command Prompt, quote the FEN with double quotes.
+Verify with `provari check win.pvr`, and inspect lines with
+`provari line win.pvr`. In Windows Command Prompt, quote the FEN with double
+quotes.
 
 ## Usage
 
 | Command | What it does |
 |---|---|
 | `provari prove FEN` | Searches one position for a win. |
-| `provari bench POSITIONS.jsonl --out RESULTS.jsonl` | Searches each position of a file, several at a time. |
+| `provari bench POSITIONS.jsonl --out RESULTS.jsonl` | Searches a file of positions in parallel. |
 | `provari check PROOF...` | Verifies proofs. |
 | `provari line PROOF [MOVES]` | Shows a proof's lines, or writes its tree as PGN. |
 | `provari refine PROOF --out REFINED.pvr` | Makes a proof smaller. |
 | `provari eval [--variant V] NETWORK < FENS` | Prints a network's evaluations. |
 | `provari uci` | Runs as a UCI engine. |
-| `provari --help` | Lists the commands and the main options. |
 
-The main options of `prove` and `bench`:
-
-| Option | Default | What it does |
-|---|---|---|
-| `--seconds S` | 10 | The time to search. |
-| `--threads N` | 1 | The cores to search with. |
-| `--memory MB` | from the time | The memory for each search. |
-| `--tablebases DIR` | none | The tablebases' folders. |
-| `--proofs PATH` | none | Where to write the proof. |
-| `--shorten` | off | After a win, looks for shorter ones. |
-| `--json` | off | Prints the result as JSON, for programs. |
-
-The [guide](USAGE.md) explains every command and option, what a search
-prints while it runs, the UCI engine's options and the proof files.
+Common `prove`/`bench` flags: `--variant`, `--seconds`, `--threads`,
+`--memory`, `--tablebases`, `--proofs`, `--shorten`, `--json`. See
+[docs/USAGE.md](docs/USAGE.md), [docs/FORMAT.md](docs/FORMAT.md) or
+`provari --help` for every command, option and proof-format detail.
 
 ## Building from source
 
@@ -131,13 +115,8 @@ cargo build --release
 data/fetch.sh target/release
 ```
 
-builds `target/release/provari` and downloads every game's network, and
-Atomic's model, next to it, each checked against its SHA-256 (on Windows,
-run it from Git Bash). `data/networks.txt` lists them. A search takes them
-from the working directory or from next to the program, and says where to
-download one that is in neither; `--network FILE` and `--model FILE` name
-others. `cargo test` runs the tests, and
-[the guide](USAGE.md#the-browser-build) explains the browser build.
+Run `cargo test` for the test suite. See
+[the browser build](docs/USAGE.md#the-browser-build) for WebAssembly.
 
 ## Acknowledgements
 
@@ -149,8 +128,8 @@ others. `cargo test` runs the tests, and
   (Copyright (C) 2004-2026 The Stockfish developers) and
   [Fairy-Stockfish](https://github.com/fairy-stockfish/Fairy-Stockfish), and
   [varifish](https://github.com/aiorla/varifish), which derives from
-  Stockfish and Atomic-Stockfish: provari's network evaluation translates
-  theirs.
+  Stockfish and Atomic-Stockfish: provari's network evaluation and native
+  Syzygy probing translate theirs.
 - The networks that guide its searches, which `fetch.sh` downloads: for
   Atomic, varifish's `atomic-b0d279b9e021`, pruned for provari, trained on
   positions of varifish's games labelled by networks that derive from

@@ -1,6 +1,6 @@
 [package]
 name = "provari"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 publish = false
 description = "Prove forced wins in Atomic chess and other variants as checkable proofs"
@@ -10,21 +10,27 @@ license = "GPL-3.0-or-later"
 shakmaty = { version = "0.30.2", features = ["variant"] }
 shakmaty-syzygy = { version = "0.28.1", features = ["variant"] }
 serde_json = "1"
+sha2 = { version = "0.11.1", default-features = false }
 zstd = { version = "0.13.3", default-features = false }
-# tolius's tables: their files mapped into memory, their chunks inflated.
-memmap2 = { version = "0.9", optional = true }
+# tolius's tables: their files' chunks inflated.
 miniz_oxide = { version = "0.9.1", default-features = false, features = ["with-alloc"], optional = true }
 
+# Memory-mapped tablebase files (Antichess Syzygy WDL and tolius's tables).
+[target.'cfg(any(unix, windows))'.dependencies]
+memmap2 = "0.9"
+
+[target.'cfg(all(any(unix, windows), target_pointer_width = "64"))'.dependencies]
+shakmaty-syzygy = { version = "0.28.1", features = ["mmap"] }
+
 [features]
-# Antichess's own commands (`--variant antichess`, `serve`, `unpack-tables`)
-# and Fairy-Stockfish's network beside varifish's (`antichess`): off by
-# default. Antichess's search on the layer, guided by varifish's network,
-# needs no feature: provari's own program and its browser build prove it as
-# they prove the other games.
+# Antichess's own commands (`serve`, `unpack-tables`) and Fairy-Stockfish's
+# network beside varifish's (`antichess`): off by default. Antichess itself
+# (`--variant antichess`, `uci`, and the browser build), guided by varifish's
+# network and Lichess's Syzygy tables, needs no feature.
 antichess = []
 # tolius's 2-4 piece depth-to-win tables for Antichess, read by our own
 # reader (`antichess::tablebases`).
-antichess-tablebases = ["antichess", "dep:memmap2", "dep:miniz_oxide"]
+antichess-tablebases = ["antichess", "dep:miniz_oxide"]
 
 # Antichess's tests of the program and of tolius's tables, which need them.
 [[test]]

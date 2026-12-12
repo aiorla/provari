@@ -371,16 +371,9 @@ pub fn result<P: Position + Clone>(
             };
             text.push_str(&format!("\nLongest line: {}{end}", line.join(" ")));
         }
-        if let (Some(path), Some(moves)) =
-            (proof, number("proof_moves").or(number("proof_positions")))
-        {
-            let what = if result.get("proof_moves").is_some() {
-                "moves"
-            } else {
-                "positions"
-            };
+        if let (Some(path), Some(moves)) = (proof, number("proof_moves")) {
             text.push_str(&format!(
-                "\nProof written to {path} ({} {what}).",
+                "\nProof written to {path} ({} moves).",
                 short(moves)
             ));
         }

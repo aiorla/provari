@@ -76,8 +76,6 @@ pub struct Search<'a> {
     attacker: Color,
     tablebase: Option<&'a Tablebase>,
     known: Table<Bound>,
-    /// The winning move of every won attacker position, with its bound.
-    strategy: Table<(Move, u32)>,
     path: Vec<u64>,
     capacity: usize,
     deadline: Instant,
@@ -96,7 +94,6 @@ impl<'a> Search<'a> {
             attacker: root.turn(),
             tablebase,
             known: Table::default(),
-            strategy: Table::default(),
             path: Vec::new(),
             capacity,
             deadline,
@@ -112,6 +109,9 @@ impl<'a> Search<'a> {
             Status::Won => return Some(0),
             Status::Over => return None,
             Status::Open => {}
+        }
+        if self.probe(root) == Some(Verdict::Win) {
+            return Some(0);
         }
         for moves in 1..=most {
             if self.attacker_to_move(root, moves) {
@@ -145,6 +145,9 @@ impl<'a> Search<'a> {
             }
             None => {}
         }
+        if moves == 0 {
+            return false;
+        }
         let legal = pos.legal_moves();
         // A move that ends the game, or reaches a position the tablebases
         // lose for the defender, wins in one, and is tried before any deeper
@@ -155,11 +158,12 @@ impl<'a> Search<'a> {
             if matches!(status(&child, self.attacker), Status::Won)
                 || self.probe(&child) == Some(Verdict::Loss)
             {
-                self.record(key, *m, 1);
+                self.record(key, 1);
                 return true;
             }
         }
-        if moves > 1 {
+        // Even with one move left, all replies can enter the tables.
+        if moves > 1 || self.tablebase.is_some() {
             self.path.push(key.0);
             for m in attacker_order(legal) {
                 let mut child = pos.clone();
@@ -169,7 +173,7 @@ impl<'a> Search<'a> {
                 }
                 if self.defender_to_move(&child, moves - 1) {
                     self.path.pop();
-                    self.record(key, m, moves);
+                    self.record(key, moves);
                     return true;
                 }
                 if self.stopped {
@@ -223,16 +227,13 @@ impl<'a> Search<'a> {
         self.path.contains(&key(pos).0)
     }
 
-    /// Keeps the shortest win, so a proof's bounds shrink along every line.
-    fn record(&mut self, key: Key, m: Move, within: u32) {
-        let shorter = self
-            .strategy
-            .get(&key)
-            .is_none_or(|(_, known)| within < *known);
-        if shorter {
-            self.strategy.insert(key, (m, within));
-        }
-        self.remember(key, Bound::Won(within.min(self.strategy[&key].1)));
+    /// Keeps the shortest win recorded for `key`.
+    fn record(&mut self, key: Key, within: u32) {
+        let best = match self.known.get(&key) {
+            Some(&Bound::Won(known)) => within.min(known),
+            _ => within,
+        };
+        self.remember(key, Bound::Won(best));
     }
 
     fn remember(&mut self, key: Key, bound: Bound) {
@@ -248,11 +249,6 @@ impl<'a> Search<'a> {
             self.stopped = true;
         }
         self.stopped
-    }
-
-    /// The winning move found for a won attacker position.
-    pub fn winning_move(&self, key: &Key) -> Option<Move> {
-        self.strategy.get(key).map(|(m, _)| *m)
     }
 }
 

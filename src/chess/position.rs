@@ -32,7 +32,7 @@
 
 use shakmaty::{
     Bitboard, ByColor, ByRole, CastlingMode, CastlingSide, Chess, Color, File, FromSetup, Piece,
-    Position as _, PositionError, RemainingChecks, Role, Setup, Square, attacks,
+    Position as _, PositionError, Rank, RemainingChecks, Role, Setup, Square, attacks,
     variant::{Antichess, Crazyhouse, ThreeCheck},
     zobrist::{Zobrist64, ZobristValue},
 };
@@ -414,14 +414,83 @@ impl<K: Kind> Clone for Listed<K> {
 impl<K: Kind> Copy for Listed<K> {}
 
 /// What a game works out once for all of a position's moves (`Kind::Mover`).
-pub trait Movers<'a, K: Kind> {
+pub trait Movers<'a, K: Kind>: Sized {
     fn of(pos: &'a Position<K>) -> Self;
+
+    /// Builds a mover knowing whether the attacker is to move and whether
+    /// `plain` will be queried for this node (`SHORTCUT` or `GROUP`), letting
+    /// per-node masks stay lazy when unneeded.
+    #[inline(always)]
+    fn of_for(pos: &'a Position<K>, _attacking: bool, _need_plain: bool) -> Self {
+        Self::of(pos)
+    }
+
+    #[inline(always)]
+    fn key_after(&self, pos: &Position<K>, m: Move) -> u64 {
+        pos.key_after(m, &pos.aim())
+    }
 }
 
-/// Nothing, in a game whose moves are chess's or Antichess's.
+/// Nothing, in a game whose moves are Antichess's.
 impl<'a, K: Kind> Movers<'a, K> for () {
     #[inline(always)]
     fn of(_: &'a Position<K>) {}
+}
+
+/// Enemy-king check masks computed once per expanded node for chess-like games
+/// (`Standard`, `Chess960`, `ThreeChecks`, `Crazy`), shared between `plain`
+/// move classification (`SHORTCUT`/`GROUP`) and `ThreeChecks` check counting.
+pub struct CheckMover<'a, K: Kind> {
+    pos: &'a Position<K>,
+    aim: Aim,
+}
+
+impl<'a, K: Kind> Movers<'a, K> for CheckMover<'a, K> {
+    #[inline(always)]
+    fn of(pos: &'a Position<K>) -> CheckMover<'a, K> {
+        CheckMover {
+            pos,
+            aim: pos.check_aim(),
+        }
+    }
+
+    #[inline(always)]
+    fn of_for(pos: &'a Position<K>, _attacking: bool, need_plain: bool) -> CheckMover<'a, K> {
+        let aim = if need_plain || K::COUNTS_CHECKS {
+            pos.check_aim()
+        } else {
+            Aim {
+                king: pos.king,
+                from: [Bitboard::EMPTY; 7],
+                screens: Bitboard::EMPTY,
+            }
+        };
+        CheckMover { pos, aim }
+    }
+
+    #[inline(always)]
+    fn key_after(&self, pos: &Position<K>, m: Move) -> u64 {
+        pos.key_after(m, &self.aim)
+    }
+}
+
+impl<K: Kind> CheckMover<'_, K> {
+    /// Whether `m` is provably a non-checking move: castling, en passant, and
+    /// promotions return `false` so they are never skipped by `SHORTCUT` or
+    /// held back by `GROUP`.
+    #[inline(always)]
+    fn is_plain(&self, m: Move) -> bool {
+        if let Some(role) = Position::<K>::dropped(m) {
+            return !self.aim.from[role as usize].contains(m.to());
+        }
+        if m.is_castle() || m.is_en_passant() || m.promotion().is_some() {
+            return false;
+        }
+        let (from, to) = (m.from(), m.to());
+        let role = usize::from(self.pos.squares[from as usize] & 7);
+        !(self.aim.from[role].contains(to)
+            || (self.aim.screens.contains(from) && !attacks::aligned(from, to, self.aim.king)))
+    }
 }
 
 /// A game played on chess's board with chess's pieces: what its positions
@@ -454,6 +523,12 @@ pub trait Kind: Clone + Send + Sync + Sized + 'static {
     /// hold their rooks' files as what they hold beyond chess's. The others
     /// castle from the corners, with the king on the e-file.
     const CHESS960: bool = false;
+    /// Fewest pieces on the board at which delayed quiet-move grouping and
+    /// network guidance activate (`0` disables the endgame cutoff, e.g. for
+    /// variants with pieces in hand or check counters).
+    const MIN_ENDGAME_PIECES: u32 = 0;
+    /// Whether the game accepts standard chess Syzygy tables (`.rtbw`/`.rtbz`).
+    const SYZYGY: bool = false;
 
     /// The files of the rooks the castling rights castle with, in a game
     /// that castles by Chess960's rule (`STANDARD_ROOKS`).
@@ -530,6 +605,16 @@ pub trait Kind: Clone + Send + Sync + Sized + 'static {
         unreachable!("chess's moves")
     }
 
+    /// Legal moves without computing full child effects (for fast Syzygy probes).
+    fn legal_moves(_: &Position<Self>) -> Moves {
+        unreachable!("chess's moves")
+    }
+
+    /// Legal capture moves without computing full child effects.
+    fn legal_captures(_: &Position<Self>) -> Moves {
+        unreachable!("chess's moves")
+    }
+
     /// Whether a move that is legal but for where it leaves the kings is
     /// legal: asked of a capture in passing.
     fn legal(_: &Position<Self>, _: Move) -> bool {
@@ -561,7 +646,9 @@ impl Kind for Standard {
     type More = ();
     type Pins = Lines;
     type Effect = ();
-    type Mover<'a> = ();
+    type Mover<'a> = CheckMover<'a, Standard>;
+    const MIN_ENDGAME_PIECES: u32 = 7;
+    const SYZYGY: bool = true;
 
     fn more(_: &Chess) {}
 
@@ -571,6 +658,11 @@ impl Kind for Standard {
 
     fn cannot_win(pos: &Position, color: Color) -> bool {
         pos.cannot_mate(color)
+    }
+
+    #[inline(always)]
+    fn plain(mover: &CheckMover<'_, Standard>, m: Move) -> bool {
+        mover.is_plain(m)
     }
 }
 
@@ -588,8 +680,10 @@ impl Kind for Chess960 {
     type More = u16;
     type Pins = Lines;
     type Effect = ();
-    type Mover<'a> = ();
+    type Mover<'a> = CheckMover<'a, Chess960>;
     const CHESS960: bool = true;
+    const MIN_ENDGAME_PIECES: u32 = 7;
+    const SYZYGY: bool = true;
 
     fn more(pos: &Chess) -> u16 {
         rights_of(pos.castles()).1
@@ -607,6 +701,11 @@ impl Kind for Chess960 {
     fn cannot_win(pos: &Position<Chess960>, color: Color) -> bool {
         pos.cannot_mate(color)
     }
+
+    #[inline(always)]
+    fn plain(mover: &CheckMover<'_, Chess960>, m: Move) -> bool {
+        mover.is_plain(m)
+    }
 }
 
 /// Three-check: a position holds the checks each side has left to give,
@@ -619,7 +718,7 @@ impl Kind for ThreeChecks {
     type More = [u8; 2];
     type Pins = Lines;
     type Effect = ();
-    type Mover<'a> = ();
+    type Mover<'a> = CheckMover<'a, ThreeChecks>;
     const COUNTS_CHECKS: bool = true;
 
     fn more(pos: &ThreeCheck) -> [u8; 2] {
@@ -656,6 +755,11 @@ impl Kind for ThreeChecks {
     fn cannot_win(pos: &Position<ThreeChecks>, color: Color) -> bool {
         (pos.colors[side(color)] & !pos.roles[Role::King as usize]).is_empty()
     }
+
+    #[inline(always)]
+    fn plain(mover: &CheckMover<'_, ThreeChecks>, m: Move) -> bool {
+        mover.is_plain(m)
+    }
 }
 
 /// What a Crazyhouse position holds beyond chess's: the pieces each side
@@ -686,7 +790,7 @@ impl Kind for Crazy {
     type More = Hands;
     type Pins = Lines;
     type Effect = ();
-    type Mover<'a> = ();
+    type Mover<'a> = CheckMover<'a, Crazy>;
     const FIFTY: bool = false;
     const DROPS: bool = true;
 
@@ -775,6 +879,11 @@ impl Kind for Crazy {
                 .into_iter()
                 .all(|role| held[0][role as usize] == 0 && held[1][role as usize] == 0)
     }
+
+    #[inline(always)]
+    fn plain(mover: &CheckMover<'_, Crazy>, m: Move) -> bool {
+        mover.is_plain(m)
+    }
 }
 
 /// Antichess by Lichess's rules: its positions hold nothing beyond chess's,
@@ -803,6 +912,50 @@ impl Kind for Anti {
 }
 
 impl Position<Anti> {
+    /// Whether the side to move has at least one legal Antichess capture.
+    #[inline]
+    pub fn has_capture(&self) -> bool {
+        let us = self.turn;
+        let ours = self.colors[side(us)];
+        let theirs = self.colors[side(!us)];
+        let role = |r: Role| self.roles[r as usize] & ours;
+        let pawns = role(Role::Pawn);
+        let (west, east) = if us.is_white() { (7, 9) } else { (-9, -7) };
+        if (((pawns & !Bitboard::from_file(File::A)).shift(west)
+            | (pawns & !Bitboard::from_file(File::H)).shift(east))
+            & theirs)
+            .any()
+        {
+            return true;
+        }
+        if let Some(to) = self.ep
+            && (pawns & attacks::pawn_attacks(!us, to)).any()
+        {
+            return true;
+        }
+        for from in role(Role::Knight) {
+            if (attacks::knight_attacks(from) & theirs).any() {
+                return true;
+            }
+        }
+        for from in role(Role::Bishop) | role(Role::Queen) {
+            if (attacks::bishop_attacks(from, self.occupied) & theirs).any() {
+                return true;
+            }
+        }
+        for from in role(Role::Rook) | role(Role::Queen) {
+            if (attacks::rook_attacks(from, self.occupied) & theirs).any() {
+                return true;
+            }
+        }
+        for from in role(Role::King) {
+            if (attacks::king_attacks(from) & theirs).any() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// shakmaty's position of this one, for what reads shakmaty's, as the
     /// tables do: none where shakmaty would not hold it.
     pub fn to_antichess(&self) -> Option<Antichess> {
@@ -918,8 +1071,195 @@ impl<K: Kind> Position<K> {
     }
 
     /// How many pieces stand on the board.
+    #[inline(always)]
     pub fn pieces(&self) -> u32 {
         self.occupied.count() as u32
+    }
+
+    /// Whether either side still holds any castling right.
+    #[inline(always)]
+    pub fn has_castling(&self) -> bool {
+        self.castling != 0
+    }
+
+    /// Whether a legal en passant capture is currently available.
+    #[inline(always)]
+    pub fn has_ep(&self) -> bool {
+        self.ep.is_some()
+    }
+
+    /// Per-side 24-bit material counts `(white, black)`, four bits per role
+    /// `(P, N, B, R, Q, K)`, for `<= 7`-piece positions.
+    #[inline(always)]
+    pub fn side_material_keys(&self) -> (u32, u32) {
+        let side_code = |color: Color| -> u32 {
+            let ours = self.colors[side(color)];
+            (self.roles[Role::Pawn as usize] & ours).count() as u32
+                | (((self.roles[Role::Knight as usize] & ours).count() as u32) << 4)
+                | (((self.roles[Role::Bishop as usize] & ours).count() as u32) << 8)
+                | (((self.roles[Role::Rook as usize] & ours).count() as u32) << 12)
+                | (((self.roles[Role::Queen as usize] & ours).count() as u32) << 16)
+                | (((self.roles[Role::King as usize] & ours).count() as u32) << 20)
+        };
+        (side_code(Color::White), side_code(Color::Black))
+    }
+
+    /// Canonical color-symmetric material signature for `<= 7`-piece positions:
+    /// four bits per role `(P, N, B, R, Q, K)` for each side, ordered high/low.
+    #[inline(always)]
+    pub fn material_key(&self) -> u64 {
+        let (white, black) = self.side_material_keys();
+        let (hi, lo) = if white >= black {
+            (white, black)
+        } else {
+            (black, white)
+        };
+        (u64::from(hi) << 24) | u64::from(lo)
+    }
+
+    /// Whether a legal move captures a piece (including en passant).
+    #[inline(always)]
+    pub fn is_capture(&self, m: Move) -> bool {
+        if Self::dropped(m).is_some() {
+            return false;
+        }
+        m.is_en_passant() || (!Self::castles(m) && self.squares[m.to() as usize] != 0)
+    }
+
+    /// Fast sound check for whether the side to move might have any capture
+    /// (including en passant). May have false positives when a piece is pinned
+    /// or a king cannot capture safely, never false negatives.
+    #[inline]
+    pub fn has_pseudo_capture(&self) -> bool {
+        if self.ep.is_some() {
+            return true;
+        }
+        let us = self.turn;
+        let ours = self.colors[side(us)];
+        let theirs = self.colors[side(!us)];
+        if theirs.is_empty() {
+            return false;
+        }
+        let role = |r: Role| self.roles[r as usize] & ours;
+        let pawns = role(Role::Pawn);
+        if pawns.any() {
+            let (west, east) = if us.is_white() { (7, 9) } else { (-9, -7) };
+            if (((pawns & !Bitboard::from_file(File::A)).shift(west)
+                | (pawns & !Bitboard::from_file(File::H)).shift(east))
+                & theirs)
+                .any()
+            {
+                return true;
+            }
+        }
+        for from in role(Role::Knight) {
+            if (attacks::knight_attacks(from) & theirs).any() {
+                return true;
+            }
+        }
+        for from in role(Role::Bishop) | role(Role::Queen) {
+            if (attacks::bishop_attacks(from, self.occupied) & theirs).any() {
+                return true;
+            }
+        }
+        for from in role(Role::Rook) | role(Role::Queen) {
+            if (attacks::rook_attacks(from, self.occupied) & theirs).any() {
+                return true;
+            }
+        }
+        if !K::OWN_MOVES {
+            for from in role(Role::King) {
+                if (attacks::king_attacks(from) & theirs).any() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether the side to move has at least one non-capturing pseudo-legal
+    /// move (exact for Antichess when no capture is available).
+    #[inline]
+    pub fn has_quiet_move(&self) -> bool {
+        let us = self.turn;
+        let ours = self.colors[side(us)];
+        let empty = !self.occupied;
+        let role = |r: Role| self.roles[r as usize] & ours;
+        let step = if us.is_white() { 8 } else { -8 };
+        if (role(Role::Pawn).shift(step) & empty).any() {
+            return true;
+        }
+        for from in role(Role::Knight) {
+            if (attacks::knight_attacks(from) & empty).any() {
+                return true;
+            }
+        }
+        for from in role(Role::Bishop) | role(Role::Queen) {
+            if (attacks::bishop_attacks(from, self.occupied) & empty).any() {
+                return true;
+            }
+        }
+        for from in role(Role::Rook) | role(Role::Queen) {
+            if (attacks::rook_attacks(from, self.occupied) & empty).any() {
+                return true;
+            }
+        }
+        for from in role(Role::King) {
+            if (attacks::king_attacks(from) & empty).any() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether a side has at least one piece left on the board.
+    #[inline(always)]
+    pub fn has_pieces(&self, color: Color) -> bool {
+        self.colors[side(color)].any()
+    }
+
+    /// Legal moves without computing full child effects (faster than `moves()`
+    /// for Atomic tablebase probes).
+    pub fn legal_moves_only(&self) -> Moves {
+        if K::OWN_MOVES {
+            K::legal_moves(self)
+        } else {
+            self.moves()
+        }
+    }
+
+    /// Legal capture moves only.
+    pub fn legal_captures(&self) -> Moves {
+        if K::OWN_MOVES {
+            K::legal_captures(self)
+        } else {
+            let mut out = Moves::new();
+            for &m in self.moves().as_slice() {
+                if self.is_capture(m) {
+                    out.push(m);
+                }
+            }
+            out
+        }
+    }
+
+    /// shakmaty's standard chess (or Chess960) position of this one, for
+    /// probing Syzygy tablebases.
+    pub fn to_chess(&self) -> Option<Chess> {
+        let mut setup = Setup::empty();
+        setup.board = self.board();
+        setup.turn = self.turn;
+        setup.castling_rights = rights_setup(self.castling, K::rooks(&self.more));
+        setup.ep_square = self.ep;
+        setup.halfmoves = self.halfmoves;
+        let mode = if K::CHESS960 {
+            CastlingMode::Chess960
+        } else {
+            CastlingMode::Standard
+        };
+        Chess::from_setup(setup, mode)
+            .or_else(PositionError::ignore_too_much_material)
+            .ok()
     }
 
     /// Whether the side to move is in check.
@@ -1165,12 +1505,40 @@ impl<K: Kind> Position<K> {
         let ours = self.colors[side(us)];
         let theirs = self.colors[side(!us)];
         let empty = !self.occupied;
-        let (mut takes, mut quiet) = (0, 0);
+        let role = |role: Role| self.roles[role as usize] & ours;
+        // A pawn that reaches the last rank becomes one of five pieces.
+        let reaching = |to: Bitboard| to.count() + 4 * (to & Bitboard::BACKRANKS).count();
+        let pawns = role(Role::Pawn);
+        let (west, east, forward) = if us.is_white() {
+            (7, 9, 8)
+        } else {
+            (-9, -7, -8)
+        };
+        let mut takes = reaching((pawns & !Bitboard::from_file(File::A)).shift(west) & theirs)
+            + reaching((pawns & !Bitboard::from_file(File::H)).shift(east) & theirs);
+        if let Some(to) = self.ep {
+            takes += (pawns & attacks::pawn_attacks(!us, to)).count();
+        }
+        if takes > 0 {
+            for from in role(Role::Knight) {
+                takes += (attacks::knight_attacks(from) & theirs).count();
+            }
+            for from in role(Role::Bishop) | role(Role::Queen) {
+                takes += (attacks::bishop_attacks(from, self.occupied) & theirs).count();
+            }
+            for from in role(Role::Rook) | role(Role::Queen) {
+                takes += (attacks::rook_attacks(from, self.occupied) & theirs).count();
+            }
+            for from in role(Role::King) {
+                takes += (attacks::king_attacks(from) & theirs).count();
+            }
+            return takes;
+        }
+        let mut quiet = 0;
         let mut add = |attacked: Bitboard| {
             takes += (attacked & theirs).count();
             quiet += (attacked & empty).count();
         };
-        let role = |role: Role| self.roles[role as usize] & ours;
         for from in role(Role::Knight) {
             add(attacks::knight_attacks(from));
         }
@@ -1183,19 +1551,6 @@ impl<K: Kind> Position<K> {
         }
         for from in role(Role::King) {
             add(attacks::king_attacks(from));
-        }
-        // A pawn that reaches the last rank becomes one of five pieces.
-        let reaching = |to: Bitboard| to.count() + 4 * (to & Bitboard::BACKRANKS).count();
-        let pawns = role(Role::Pawn);
-        let (west, east, forward) = if us.is_white() {
-            (7, 9, 8)
-        } else {
-            (-9, -7, -8)
-        };
-        takes += reaching((pawns & !Bitboard::from_file(File::A)).shift(west) & theirs);
-        takes += reaching((pawns & !Bitboard::from_file(File::H)).shift(east) & theirs);
-        if let Some(to) = self.ep {
-            takes += (pawns & attacks::pawn_attacks(!us, to)).count();
         }
         if takes > 0 {
             return takes;
@@ -1468,11 +1823,10 @@ impl<K: Kind> Position<K> {
             .then_some(over)
     }
 
-    /// From where the side to move checks the other king, in a game whose
-    /// keys count the checks; in the others nothing asks. Inline, as
-    /// `generate` is.
+    /// From where the side to move checks the other king, in any game with
+    /// chess-style checks. Inline, as `generate` is.
     #[inline(always)]
-    fn aim(&self) -> Aim {
+    fn check_aim(&self) -> Aim {
         let us = self.turn;
         let mut aim = Aim {
             king: self.king,
@@ -1482,7 +1836,7 @@ impl<K: Kind> Position<K> {
         let Some(king) = self
             .by(!us, Role::King)
             .first()
-            .filter(|_| K::COUNTS_CHECKS)
+            .filter(|_| !K::ANTI && !K::OWN_MOVES)
         else {
             return aim;
         };
@@ -1507,6 +1861,22 @@ impl<K: Kind> Position<K> {
             }
         }
         aim
+    }
+
+    /// From where the side to move checks the other king, in a game whose
+    /// keys count the checks; in the others nothing asks. Inline, as
+    /// `generate` is.
+    #[inline(always)]
+    fn aim(&self) -> Aim {
+        if K::COUNTS_CHECKS {
+            self.check_aim()
+        } else {
+            Aim {
+                king: self.king,
+                from: [Bitboard::EMPTY; 7],
+                screens: Bitboard::EMPTY,
+            }
+        }
     }
 
     /// Whether a legal move gives check, by the piece moved or by a slider
@@ -1585,7 +1955,6 @@ impl<K: Kind> Position<K> {
         if K::OWN_MOVES {
             return K::children(self, mover, take, each);
         }
-        let aim = self.aim();
         // Listed in place: a list handed back whole is copied, a thousand
         // bytes for each position the search expands.
         let mut moves = Moves::new();
@@ -1596,7 +1965,7 @@ impl<K: Kind> Position<K> {
                 Take::List => each(
                     m,
                     K::Effect::default(),
-                    self.key_after(m, &aim),
+                    mover.key_after(self, m),
                     self.zeroes(m),
                 ),
                 Take::Count => counted += 1,
@@ -1604,6 +1973,107 @@ impl<K: Kind> Position<K> {
             }
         }
         counted
+    }
+
+    /// The position after a null move (passing the turn), used by threat replay
+    /// on non-check chess positions.
+    pub fn null_move(&self) -> Position<K> {
+        debug_assert!(!K::ANTI && !K::OWN_MOVES && !self.is_check());
+        let mut next = *self;
+        next.turn = !self.turn;
+        next.halfmoves = self.halfmoves.saturating_add(1);
+        next.key ^= Zobrist64::zobrist_for_white_turn().0 ^ self.ep.map_or(0, file_hash);
+        next.ep = None;
+        next.look();
+        next
+    }
+
+    /// Whether a packed move `m` (from a similar position's proof) is legal
+    /// here, checking normal moves via bitboards without full move generation.
+    pub fn is_legal(&self, m: Move) -> bool {
+        if K::OWN_MOVES || K::ANTI {
+            return self.moves().as_slice().contains(&m);
+        }
+        if K::won(&self.more).is_some() {
+            return false;
+        }
+        if Self::dropped(m).is_some() || Self::castles(m) || m.is_en_passant() {
+            return self.moves().as_slice().contains(&m);
+        }
+        let us = self.turn;
+        let (from, to) = (m.from(), m.to());
+        let Some(moved) = self.piece_at(from) else {
+            return false;
+        };
+        if moved.color != us || self.colors[side(us)].contains(to) {
+            return false;
+        }
+        let promo = m.promotion();
+        if moved.role == Role::King {
+            return promo.is_none()
+                && attacks::king_attacks(from).contains(to)
+                && self
+                    .attackers(to, !us, self.occupied.without(from))
+                    .is_empty();
+        }
+        let checkers = self.pins.checkers();
+        if let Some(checker) = checkers.single_square() {
+            if !attacks::between(self.king, checker)
+                .with(checker)
+                .contains(to)
+            {
+                return false;
+            }
+        } else if checkers.any() {
+            return false;
+        }
+        if self.pins.blockers().contains(from) && !attacks::ray(self.king, from).contains(to) {
+            return false;
+        }
+        match moved.role {
+            Role::Knight => promo.is_none() && attacks::knight_attacks(from).contains(to),
+            Role::Bishop => {
+                promo.is_none() && attacks::bishop_attacks(from, self.occupied).contains(to)
+            }
+            Role::Rook => {
+                promo.is_none() && attacks::rook_attacks(from, self.occupied).contains(to)
+            }
+            Role::Queen => {
+                promo.is_none() && attacks::queen_attacks(from, self.occupied).contains(to)
+            }
+            Role::Pawn => {
+                let back = if us.is_white() {
+                    Rank::Eighth
+                } else {
+                    Rank::First
+                };
+                if (to.rank() == back) != promo.is_some() || promo == Some(Role::King) {
+                    return false;
+                }
+                if self.colors[side(!us)].contains(to) {
+                    attacks::pawn_attacks(us, from).contains(to)
+                } else {
+                    let step = if us.is_white() { 8i32 } else { -8i32 };
+                    let diff = i32::from(to) - i32::from(from);
+                    if diff == step {
+                        true
+                    } else if diff == 2 * step {
+                        let start_rank = if us.is_white() {
+                            Rank::Second
+                        } else {
+                            Rank::Seventh
+                        };
+                        from.rank() == start_rank
+                            && !self
+                                .occupied
+                                .contains(Square::new((i32::from(from) + step) as u32))
+                    } else {
+                        false
+                    }
+                }
+            }
+            Role::King => unreachable!(),
+        }
     }
 
     /// The position after a legal move.
@@ -1850,6 +2320,10 @@ impl<K: Kind> crate::dfpn::Board for Position<K> {
         Position::play(self, m)
     }
 
+    fn play_known(&self, m: Move, hash: u64) -> Position<K> {
+        Position::play_to(self, m, hash)
+    }
+
     fn pieces(&self) -> u32 {
         Position::pieces(self)
     }
@@ -1873,7 +2347,7 @@ mod tests {
     use shakmaty::variant::{Antichess, Crazyhouse, ThreeCheck};
     use shakmaty::{Chess, Color, FromSetup, Position as _, Role};
 
-    use super::{Anti, Crazy, Kind, Pins as _, Position, ThreeChecks};
+    use super::{Anti, Chess960, Crazy, Kind, Movers, Pins as _, Position, Standard, ThreeChecks};
     use crate::chess::{Ending, Game, ending, fen, key, packed, parse_fen, parse_fen_as};
 
     const START: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
@@ -2260,5 +2734,236 @@ mod tests {
         assert_eq!(own.play(push).ep, None);
         assert_eq!(own.play(push).key(), own.child_key(push));
         assert_eq!(own.ending(0), Ending::Drawn);
+    }
+
+    /// `CheckMover::plain` matches `!after.is_check()` on every normal move and
+    /// Crazyhouse drop across Chess, Chess960, Three-check, and Crazyhouse, and
+    /// never classifies a checking move (including castling, en passant, or
+    /// promotion) as plain.
+    #[test]
+    fn check_mover_plain_agrees_with_shakmaty_checks() {
+        fn check_kind<K: Kind>(starts: &[&str])
+        where
+            K::Shakmaty: Game,
+        {
+            let (mut checked, mut checks, mut drops) = (0usize, 0usize, 0usize);
+            for &start in starts {
+                for seed in 1..=20 {
+                    let mut pos: K::Shakmaty = parse_fen_as(start, K::CHESS960).unwrap();
+                    let mut state = (seed as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+                    for _ in 0..80 {
+                        let own = Position::<K>::of(&pos);
+                        let mover = K::Mover::of_for(&own, true, true);
+                        let legal = pos.legal_moves();
+                        if legal.is_empty() {
+                            break;
+                        }
+                        for &m in &legal {
+                            let short = packed(m);
+                            let mut after = pos.clone();
+                            after.play_unchecked(m);
+                            let gives_check = after.is_check();
+                            let plain = K::plain(&mover, short);
+                            if gives_check {
+                                assert!(!plain, "missed check {} at {}", m, fen(&pos));
+                                checks += 1;
+                            }
+                            if short.dropped().is_some()
+                                || (!short.is_castle()
+                                    && !short.is_en_passant()
+                                    && short.promotion().is_none())
+                            {
+                                assert_eq!(
+                                    plain,
+                                    !gives_check,
+                                    "plain mismatch for {} at {}",
+                                    m,
+                                    fen(&pos)
+                                );
+                                if short.dropped().is_some() {
+                                    drops += 1;
+                                }
+                            }
+                            checked += 1;
+                        }
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        pos.play_unchecked(legal[(state % legal.len() as u64) as usize]);
+                    }
+                }
+            }
+            assert!(checked > 10_000 && checks > 100, "{checked} {checks}");
+            if K::DROPS {
+                assert!(drops > 500, "{drops}");
+            }
+        }
+        check_kind::<Standard>(&[
+            START,
+            "r3k2r/pPppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        ]);
+        check_kind::<Chess960>(&["rk2r1nb/pppppppp/8/8/8/8/PPPPPPPP/RK2R1NB w AEae - 0 1"]);
+        check_kind::<ThreeChecks>(&[
+            START,
+            "r3k2r/pPppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 3+3 0 1",
+        ]);
+        check_kind::<Crazy>(&[
+            START,
+            "r3k2r/pPppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R[QNqn] w KQkq - 0 1",
+        ]);
+    }
+
+    #[test]
+    fn antichess_has_capture_matches_shakmaty() {
+        let mut checked = 0usize;
+        let mut with_cap = 0usize;
+        let mut without_cap = 0usize;
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        for fen in [
+            START,
+            "8/8/8/3pP3/8/8/8/8 w - d6 0 1",
+            "8/8/8/8/3kK3/8/8/8 w - - 0 1",
+            "8/1P6/2n5/8/8/5N2/6p1/8 w - - 0 1",
+            "7k/8/8/8/8/8/p7/7K b - - 0 1",
+        ] {
+            let start = parse_fen::<Antichess>(fen).unwrap();
+            for _ in 0..80 {
+                let mut pos = start.clone();
+                for _ in 0..60 {
+                    let legal = pos.legal_moves();
+                    if legal.is_empty() {
+                        break;
+                    }
+                    let fast = Position::<Anti>::of(&pos);
+                    let expected = !pos.capture_moves().is_empty();
+                    assert_eq!(fast.has_capture(), expected, "fen={:?}", pos.board());
+                    if !expected {
+                        assert!(fast.has_quiet_move(), "fen={:?}", pos.board());
+                    }
+                    checked += 1;
+                    if expected {
+                        with_cap += 1;
+                    } else {
+                        without_cap += 1;
+                    }
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    pos.play_unchecked(legal[(state % legal.len() as u64) as usize]);
+                }
+            }
+        }
+        assert!(checked > 2_000 && with_cap > 400 && without_cap > 400);
+        // Stalemate: blocked White pawn has neither captures nor quiet moves.
+        let stalemate = parse_fen::<Antichess>("8/8/8/8/4p3/4P3/8/8 w - - 0 1").unwrap();
+        let fast = Position::<Anti>::of(&stalemate);
+        assert!(!fast.has_capture());
+        assert!(!fast.has_quiet_move());
+    }
+
+    #[test]
+    fn null_move_matches_shakmaty_key_and_clears_ep() {
+        for fen in [
+            START,
+            "r3k2r/pPppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/8/8/3pP3/8/8/8/R3K2R w KQkq d6 0 1",
+            "r3k2r/8/8/3pP3/8/8/8/R3K2R b KQkq - 42 25",
+            "6k1/5ppp/8/8/8/8/5PPP/4R1K1 w - - 98 60",
+        ] {
+            let pos = parse_fen::<Chess>(fen).unwrap();
+            let fast = Position::<Standard>::of(&pos);
+            let passed = fast.null_move();
+            let mut setup = pos.to_setup(shakmaty::EnPassantMode::Legal);
+            setup.turn = !setup.turn;
+            setup.ep_square = None;
+            setup.halfmoves = setup.halfmoves.saturating_add(1);
+            let expected: Chess = setup
+                .position(shakmaty::CastlingMode::Standard)
+                .or_else(shakmaty::PositionError::ignore_too_much_material)
+                .unwrap();
+            assert_eq!(passed.key(), key(&expected), "{fen}");
+            assert_eq!(passed.turn(), expected.turn(), "{fen}");
+            assert_eq!(passed.ep, None, "{fen}");
+            assert_eq!(passed.halfmoves(), expected.halfmoves(), "{fen}");
+            assert_eq!(passed.is_check(), expected.is_check(), "{fen}");
+            assert_eq!(passed.count(), expected.legal_moves().len(), "{fen}");
+        }
+    }
+
+    #[test]
+    fn is_legal_matches_legal_moves_across_positions() {
+        use crate::board::Move;
+        let fens = [
+            START,
+            "r3k2r/pPppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/8/8/3pP3/8/8/8/R3K2R w KQkq d6 0 1",
+            // Single check with pin and capture/block/evasion options.
+            "4k3/8/8/1b6/2N5/3B4/4r3/4K2R w K - 0 1",
+            // Double check (only king moves legal).
+            "4k3/8/8/8/4b3/5n2/8/4K2R w K - 0 1",
+            // Promotions on rank 7 (capture + push + pinned pawn).
+            "2n1r3/1P1P4/8/8/8/8/6k1/3RK3 w - - 0 1",
+        ];
+        let mut corpus: Vec<Move> = Vec::new();
+        for fen in fens {
+            let pos = parse_fen::<Chess>(fen).unwrap();
+            let fast = Position::<Standard>::of(&pos);
+            corpus.extend_from_slice(fast.moves().as_slice());
+        }
+        // Also probe every normal (from, to) and promotion combination across the positions.
+        for fen in fens {
+            let pos = parse_fen::<Chess>(fen).unwrap();
+            let fast = Position::<Standard>::of(&pos);
+            let legal = fast.moves();
+            let legal = legal.as_slice();
+            for &m in legal {
+                assert!(fast.is_legal(m), "missed legal move {m:?} in {fen}");
+            }
+            for &m in &corpus {
+                assert_eq!(fast.is_legal(m), legal.contains(&m), "{m:?} in {fen}");
+            }
+            for from in shakmaty::Square::ALL {
+                for to in shakmaty::Square::ALL {
+                    if from == to {
+                        continue;
+                    }
+                    let normal = Move::normal(from, to);
+                    assert_eq!(
+                        fast.is_legal(normal),
+                        legal.contains(&normal),
+                        "{normal:?} in {fen}"
+                    );
+                    for role in [
+                        Role::Knight,
+                        Role::Bishop,
+                        Role::Rook,
+                        Role::Queen,
+                        Role::King,
+                    ] {
+                        let promo = Move::promote(from, to, role);
+                        assert_eq!(
+                            fast.is_legal(promo),
+                            legal.contains(&promo),
+                            "{promo:?} in {fen}"
+                        );
+                    }
+                }
+            }
+        }
+        // Chess960 castling + normal moves.
+        let pos960 = parse_fen_as::<Chess>(
+            "rk2r1nb/pppppppp/8/8/8/8/PPPPPPPP/RK2R1NB w AEae - 0 1",
+            true,
+        )
+        .unwrap();
+        let fast960 = Position::<Chess960>::of(&pos960);
+        let legal960 = fast960.moves();
+        let legal960 = legal960.as_slice();
+        for &m in legal960 {
+            assert!(fast960.is_legal(m), "missed 960 legal move {m:?}");
+        }
+        for &m in &corpus {
+            assert_eq!(fast960.is_legal(m), legal960.contains(&m));
+        }
     }
 }

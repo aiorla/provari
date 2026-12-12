@@ -42,8 +42,6 @@ absolute() {
 }
 # The games the module proves, as `--variant` names them.
 games="atomic chess chess960 3check crazyhouse antichess"
-# The games that may be given a network.
-networked="atomic chess chess960 3check crazyhouse antichess"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 model=
@@ -56,10 +54,10 @@ while [ $# -gt 0 ]; do
       [ $# -gt 1 ] || usage
       game=${2%%=*}
       file=${2#*=}
-      case " $networked " in
+      case " $games " in
         *" $game "*) ;;
         *)
-          echo "--network is for one of: $networked" >&2
+          echo "--network is for one of: $games" >&2
           exit 2
           ;;
       esac
@@ -85,7 +83,7 @@ done
 cd "$(dirname "$0")/.."
 out=${out:-$PWD/web/dist}
 out=${out%/}
-for game in $networked; do
+for game in $games; do
   if [ -f "$work/network-$game" ] && [ ! -f "$(cat "$work/network-$game")" ]; then
     echo "no such file: $(cat "$work/network-$game")" >&2
     exit 1

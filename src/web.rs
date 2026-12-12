@@ -42,9 +42,9 @@ use crate::clock::Instant;
 use crate::dfpn::{self, Dfpn, Guide};
 use crate::lines::{self, Verdicts};
 use crate::model::Model;
-use crate::nnue::{Network, WHOLE};
+use crate::nnue::{Evaluated, Network, WHOLE};
 use crate::tablebase::{Memory, Tablebase, Verdict};
-use crate::variant::{self, AntichessLayer, Guided};
+use crate::variant;
 use crate::{format, position};
 
 #[link(wasm_import_module = "provari")]
@@ -57,10 +57,10 @@ unsafe extern "C" {
 }
 
 /// Varifish's network for a game, read whole.
-type Whole<G> = Network<<G as Networks>::Kind, WHOLE>;
+type Whole<G> = Network<<<G as Networks>::Kind as Evaluated>::Net, WHOLE>;
 
 /// What a worker loads once: Atomic's network, model and tables (apart for
-/// the checker), and the other games' networks.
+/// the checker), and the other games' networks (Chess and Chess960 share one).
 #[derive(Default)]
 struct Inputs {
     network: Option<Network>,
@@ -68,7 +68,6 @@ struct Inputs {
     tables: Option<Tablebase>,
     checker_tables: Option<shakmaty_syzygy::Tablebase<Atomic>>,
     chess: Option<Whole<variant::Chess>>,
-    chess960: Option<Whole<variant::Chess960>>,
     three_check: Option<Whole<variant::ThreeCheck>>,
     crazyhouse: Option<Whole<variant::Crazyhouse>>,
     antichess: Option<crate::antichess::aid::Guide>,
@@ -180,9 +179,8 @@ pub unsafe extern "C" fn load_network(
             let inputs = &mut state.inputs;
             match name.as_str() {
                 variant::Atomic::NAME => inputs.network = Some(Network::from_bytes(&bytes)?),
-                variant::Chess::NAME => inputs.chess = Some(Network::from_bytes(&bytes)?),
-                variant::Chess960::NAME => {
-                    inputs.chess960 = Some(Network::from_bytes(&bytes)?);
+                variant::Chess::NAME | variant::Chess960::NAME => {
+                    inputs.chess = Some(Network::from_bytes(&bytes)?);
                 }
                 variant::ThreeCheck::NAME => {
                     inputs.three_check = Some(Network::from_bytes(&bytes)?);
@@ -190,7 +188,7 @@ pub unsafe extern "C" fn load_network(
                 variant::Crazyhouse::NAME => {
                     inputs.crazyhouse = Some(Network::from_bytes(&bytes)?);
                 }
-                AntichessLayer::NAME => {
+                variant::Antichess::NAME => {
                     inputs.antichess = Some(crate::antichess::aid::Guide::from_bytes(&bytes)?);
                 }
                 other => return Err(format!("provari has no network for {other}")),
@@ -347,12 +345,14 @@ trait Searched: Rules<Pos: Shown> {
     ) -> Result<Dfpn<'a, Self>, TryReserveError> {
         let mut search = Dfpn::for_rules(root.turn(), memory, threads)?;
         search.set_deadline(deadline);
-        Self::equip(&mut search, inputs);
+        Self::equip(&mut search, inputs)?;
         Ok(search)
     }
 
     /// Gives a new search the game's guide.
-    fn equip<'a>(_: &mut Dfpn<'a, Self>, _: &'a Inputs) {}
+    fn equip<'a>(_: &mut Dfpn<'a, Self>, _: &'a Inputs) -> Result<(), TryReserveError> {
+        Ok(())
+    }
 
     /// The proof a search found, in the game's proof format: its header and
     /// its file.
@@ -361,8 +361,9 @@ trait Searched: Rules<Pos: Shown> {
         root: &Self::Pos,
         _attacker: Color,
         _tables: Option<&Tablebase>,
+        length: u32,
     ) -> Result<(Header, Vec<u8>), String> {
-        let proof = crate::chess::format::from_search(search, root, format::MOST)?;
+        let proof = crate::chess::format::from_search(search, root, length)?;
         Ok((proof.header, proof.bytes))
     }
 }
@@ -395,41 +396,39 @@ impl Searched for variant::Atomic {
         root: &Atomic,
         attacker: Color,
         tables: Option<&Tablebase>,
+        length: u32,
     ) -> Result<(Header, Vec<u8>), String> {
-        let proof = format::write(root, attacker, format::MOST, tables, |pos| {
+        let tables = tables.filter(|_| search.tablebase_wins());
+        let proof = format::write(root, attacker, length, tables, |pos| {
             let board = crate::board::Position::of(pos);
-            search
-                .proof_move(&board, false)
-                .map(|m| board.to_shakmaty(m))
+            search.proof_move(&board).map(|m| board.to_shakmaty(m))
         })?;
         Ok((proof.header, proof.bytes))
     }
 }
 
-impl Searched for variant::Chess {}
-impl Searched for variant::Chess960 {}
-impl Searched for variant::ThreeCheck {}
-impl Searched for variant::Crazyhouse {}
 /// Antichess's search on the layer, guided by varifish's network for it once
 /// loaded, as `--network` guides it.
-impl Searched for AntichessLayer {
-    fn equip<'a>(search: &mut Dfpn<'a, Self>, inputs: &'a Inputs) {
+impl Searched for variant::Antichess {
+    fn equip<'a>(search: &mut Dfpn<'a, Self>, inputs: &'a Inputs) -> Result<(), TryReserveError> {
         if let Some(guide) = &inputs.antichess {
-            search.aid().set_network(guide);
+            search.aid().try_set_network(guide)?;
         }
+        Ok(())
     }
 }
 
-/// Chess, Chess960, Three-check and Crazyhouse guided by varifish's network
-/// for the game.
-impl<G: Networks<Pos: Shown>> Searched for Guided<G>
+/// Chess, Chess960, Three-check and Crazyhouse, guided by varifish's network
+/// for the game once loaded.
+impl<G: Networks<Pos: Shown>> Searched for G
 where
     Inputs: Has<G>,
 {
-    fn equip<'a>(search: &mut Dfpn<'a, Self>, inputs: &'a Inputs) {
+    fn equip<'a>(search: &mut Dfpn<'a, Self>, inputs: &'a Inputs) -> Result<(), TryReserveError> {
         if let Some(network) = inputs.network_of() {
             search.aid().set_network(network);
         }
+        Ok(())
     }
 }
 
@@ -446,7 +445,7 @@ impl Has<variant::Chess> for Inputs {
 
 impl Has<variant::Chess960> for Inputs {
     fn network_of(&self) -> Option<&Whole<variant::Chess960>> {
-        self.chess960.as_ref()
+        self.chess.as_ref()
     }
 }
 
@@ -489,27 +488,13 @@ pub unsafe extern "C" fn prove(ptr: *mut u8, len: usize) -> u64 {
     answer(request(bytes).and_then(|request| {
         STATE.with_borrow_mut(|state| {
             let State { inputs, proof, .. } = state;
-            // A game with its network loaded is searched with it, a search
-            // of its own.
             let (result, file) = match game(&request)? {
                 variant::Atomic::NAME => search::<variant::Atomic>(inputs, &request),
-                variant::Chess::NAME if inputs.chess.is_some() => {
-                    search::<Guided<variant::Chess>>(inputs, &request)
-                }
                 variant::Chess::NAME => search::<variant::Chess>(inputs, &request),
-                variant::Chess960::NAME if inputs.chess960.is_some() => {
-                    search::<Guided<variant::Chess960>>(inputs, &request)
-                }
                 variant::Chess960::NAME => search::<variant::Chess960>(inputs, &request),
-                variant::ThreeCheck::NAME if inputs.three_check.is_some() => {
-                    search::<Guided<variant::ThreeCheck>>(inputs, &request)
-                }
                 variant::ThreeCheck::NAME => search::<variant::ThreeCheck>(inputs, &request),
-                variant::Crazyhouse::NAME if inputs.crazyhouse.is_some() => {
-                    search::<Guided<variant::Crazyhouse>>(inputs, &request)
-                }
                 variant::Crazyhouse::NAME => search::<variant::Crazyhouse>(inputs, &request),
-                AntichessLayer::NAME => search::<AntichessLayer>(inputs, &request),
+                variant::Antichess::NAME => search::<variant::Antichess>(inputs, &request),
                 other => Err(format!("provari does not prove {other}")),
             }?;
             if let Some(file) = file {
@@ -564,6 +549,7 @@ fn search<R: Searched>(
         None => None,
     };
     let shorten = request["shorten"].as_bool().unwrap_or(false);
+    let tablebase_wins = request["tablebase_wins"].as_bool().unwrap_or(false);
     let threads = match request["threads"].as_u64() {
         Some(threads) => usize::try_from(threads)
             .ok()
@@ -582,6 +568,7 @@ fn search<R: Searched>(
         .map_err(|_| format!("This browser cannot give a search {memory} MB."))?;
     search.set_attacker(attacker);
     search.set_stop(&STOP);
+    search.set_tablebase_wins(tablebase_wins);
     if let Some(nodes) = nodes {
         search.set_limit(nodes);
     }
@@ -613,7 +600,7 @@ fn search<R: Searched>(
         let waiting = handoff.clone();
         search.set_progress_hook(Box::new(move |search| {
             if let Some(handoff) = waiting.borrow_mut().as_mut()
-                && handoff.waiting
+                && handoff.length < handoff.handed
                 && handoff.due()
             {
                 // Handed with the reply if not now.
@@ -630,7 +617,7 @@ fn search<R: Searched>(
             attacker,
             tables,
             handed: u32::MAX,
-            waiting: false,
+            length,
             started,
             walked: Duration::ZERO,
         };
@@ -638,10 +625,10 @@ fn search<R: Searched>(
         let first_moves = first.handed;
         *handoff.borrow_mut() = Some(first);
         let mut mate_ms = first_ms;
-        let shortening = search.shorten(&root, length, |_, _| {
+        let shortening = search.shorten(&root, length.min(first_moves), |_, length| {
             mate_ms = started.elapsed().as_millis() as u64;
             if let Some(handoff) = handoff.borrow_mut().as_mut() {
-                handoff.waiting = true;
+                handoff.length = length;
             }
         });
         found = Some(shortening.length);
@@ -691,8 +678,8 @@ fn search<R: Searched>(
         result["shortest"] = json!(shortening.shortest);
     }
     let mut file = None;
-    if found.is_some() {
-        let (header, written) = R::written(&search, &root, attacker, tables)?;
+    if let Some(length) = found {
+        let (header, written) = R::written(&search, &root, attacker, tables, length)?;
         result["mate"] = json!(header.moves);
         result["proof_moves"] = json!(header.positions);
         file = Some(written);
@@ -721,8 +708,8 @@ struct Handoff<'a, R: Rules> {
     tables: Option<&'a Tablebase>,
     /// The shortest win handed, as written.
     handed: u32,
-    /// Whether the search has found a win since the last walk.
-    waiting: bool,
+    /// The latest bound proved by the search, also for deferred walks.
+    length: u32,
     /// When the search started, and how long its walks have taken.
     started: Instant,
     walked: Duration,
@@ -738,10 +725,9 @@ impl<R: Searched> Handoff<'_, R> {
     /// handed before; one whose walk fails still waits.
     fn hand(&mut self, search: &Dfpn<'_, R>) -> Result<(), String> {
         let began = Instant::now();
-        let written = R::written(search, &self.root, self.attacker, self.tables);
+        let written = R::written(search, &self.root, self.attacker, self.tables, self.length);
         self.walked += began.elapsed();
         let (header, file) = written?;
-        self.waiting = false;
         if header.moves < self.handed {
             self.handed = header.moves;
             hand(&file);
@@ -905,7 +891,7 @@ pub unsafe extern "C" fn show_position(ptr: *mut u8, len: usize) -> u64 {
             variant::Chess960::NAME => shown(&Chess::read_as(fen, true)?, None, tables, true),
             variant::ThreeCheck::NAME => shown(&ThreeCheck::read(fen)?, None, tables, false),
             variant::Crazyhouse::NAME => shown(&Crazyhouse::read(fen)?, None, tables, false),
-            AntichessLayer::NAME => shown(&Antichess::read(fen)?, None, tables, false),
+            variant::Antichess::NAME => shown(&Antichess::read(fen)?, None, tables, false),
             other => Err(format!("provari does not play {other}")),
         }
     }))

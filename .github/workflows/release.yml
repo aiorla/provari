@@ -27,29 +27,37 @@ jobs:
         include:
           # Pinned, so that the C library the binary needs stays known.
           - os: ubuntu-24.04
-            platform: linux-x86_64
+            platform: linux-x86-64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
           - os: macos-latest
-            platform: macos-arm64
+            platform: macos-apple-silicon
           - os: windows-latest
-            platform: windows-x86_64
+            platform: windows-x86-64
     runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v7
-      - run: rustup update --no-self-update stable
+      - name: The pinned toolchain
+        run: |
+          extra=()
+          if [ "$RUNNER_OS" = Windows ]; then extra+=(--component llvm-tools); fi
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" \
+            --profile minimal "${extra[@]}"
       - run: cargo build --release --locked
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
       - name: On Linux, glibc 2.34 or later, as the README says
         if: runner.os == 'Linux'
         run: |
           needs=$(objdump -T target/release/provari | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1)
           echo "needs $needs"
           test "$(printf '%s\n' "$needs" GLIBC_2.34 | sort -V | tail -n 1)" = GLIBC_2.34
-      - name: On Windows, no DLL of the C runtime, which .cargo/config.toml builds in
+      - name: On Windows, no DLL of the C runtime, which +crt-static builds in
         if: runner.os == 'Windows'
         run: |
-          rustup component add llvm-tools
           objdump=$(cygpath -u "$(rustc --print sysroot)")/lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-objdump.exe
           "$objdump" -p target/release/provari.exe | grep 'DLL Name' | tee dlls.txt
           if grep -iE 'vcruntime|msvcp|ucrtbase|api-ms-win-crt' dlls.txt; then
@@ -59,8 +67,9 @@ jobs:
       - name: Package the binary with the license, the README, the guide, the format and the networks' fetcher
         run: |
           name=provari-$GITHUB_REF_NAME-${{ matrix.platform }}
-          mkdir "$name"
-          cp LICENSE README.md USAGE.md FORMAT.md data/fetch.sh data/networks.txt "$name"/
+          mkdir -p "$name/docs"
+          cp LICENSE README.md data/fetch.sh data/networks.txt "$name"/
+          cp docs/USAGE.md docs/FORMAT.md docs/BENCHMARKS.md "$name/docs/"
           if [ "$RUNNER_OS" = Windows ]; then
             cp target/release/provari.exe "$name"/
             "$name"/provari.exe --version

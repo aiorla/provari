@@ -16,8 +16,8 @@ const CHUNKS: usize = LAYER / 4;
 #[repr(C, align(64))]
 pub struct Transformed {
     pub values: [u8; LAYER],
-    chunks: [[u16; CHUNKS / 2]; 2],
-    counts: [usize; 2],
+    pub(super) chunks: [[u16; CHUNKS / 2]; 2],
+    pub(super) counts: [usize; 2],
 }
 
 impl Default for Transformed {
@@ -41,43 +41,59 @@ impl Transformed {
 
     /// Lists the nonzero chunks of `values`, which a network writes: eight
     /// chunks at a time.
+    #[cfg(test)]
     pub(super) fn list(&mut self) {
+        self.list_half::<LAYER>();
+    }
+
+    /// Lists the nonzero chunks of a network with `H` first-layer values a
+    /// side (so each side's active outputs sit in the first `H / 2` bytes of
+    /// its 512-byte half, with the rest zero).
+    pub(super) fn list_half<const H: usize>(&mut self) {
+        const { assert!(H.is_multiple_of(64) && H <= LAYER) };
         #[cfg(target_arch = "aarch64")]
-        self.list_neon();
+        self.list_neon::<H>();
         #[cfg(target_feature = "simd128")]
-        simd128::list(self);
+        simd128::list::<H>(self);
         #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: the processor has AVX2.
-            unsafe { avx2::list(self) };
+            unsafe { avx2::list::<H>(self) };
             return;
         }
         #[cfg(not(any(target_arch = "aarch64", target_feature = "simd128")))]
-        self.list_portable();
+        self.list_portable::<H>();
     }
 
     #[cfg_attr(
         any(target_arch = "aarch64", target_feature = "simd128"),
         allow(dead_code)
     )]
-    fn list_portable(&mut self) {
+    fn list_portable<const H: usize>(&mut self) {
         self.counts = [0; 2];
-        for (index, chunk) in self.values.as_chunks::<4>().0.iter().enumerate() {
-            let parity = index % 2;
-            self.chunks[parity][self.counts[parity]] = index as u16;
-            self.counts[parity] += usize::from(u32::from_ne_bytes(*chunk) != 0);
+        let chunks = self.values.as_chunks::<4>().0;
+        let per_side = H / 8;
+        let half_chunks = CHUNKS / 2;
+        for start in [0, half_chunks] {
+            for (index, chunk) in chunks.iter().enumerate().skip(start).take(per_side) {
+                let parity = index % 2;
+                self.chunks[parity][self.counts[parity]] = index as u16;
+                self.counts[parity] += usize::from(u32::from_ne_bytes(*chunk) != 0);
+            }
         }
     }
 
-    /// `list` with NEON, 32 outputs at a time: their eight chunks' nonzero
-    /// bits looked up as indices.
+    /// `list_half` with NEON, 32 outputs at a time: their eight chunks'
+    /// nonzero bits looked up as indices.
     #[cfg(target_arch = "aarch64")]
-    fn list_neon(&mut self) {
+    fn list_neon<const H: usize>(&mut self) {
         use std::arch::aarch64::{
             vadd_u16, vaddvq_u32, vandq_u32, vdup_n_u16, vld1_u16, vld1q_u8, vld1q_u32, vorrq_u32,
             vreinterpretq_u32_u8, vst1_u16, vtstq_u32,
         };
         let mut counts = [0; 2];
+        let per_side = H / 64;
+        let half_groups = LAYER / 64;
         // SAFETY: every aarch64 processor has NEON. The loads read 32 bytes
         // inside `values`, and the stores write four indices inside each
         // list of `chunks`: before a group's indices are written, at most
@@ -85,20 +101,22 @@ impl Transformed {
         unsafe {
             let low = vld1q_u32([1, 2, 4, 8].as_ptr());
             let high = vld1q_u32([16, 32, 64, 128].as_ptr());
-            for group in 0..LAYER / 32 {
-                let values = self.values.as_ptr().add(group * 32);
-                let first = vreinterpretq_u32_u8(vld1q_u8(values));
-                let second = vreinterpretq_u32_u8(vld1q_u8(values.add(16)));
-                let bits = vorrq_u32(
-                    vandq_u32(vtstq_u32(first, first), low),
-                    vandq_u32(vtstq_u32(second, second), high),
-                );
-                let byte = vaddvq_u32(bits) as usize;
-                let base = vdup_n_u16((group * 8) as u16);
-                for (parity, count) in counts.iter_mut().enumerate() {
-                    let indices = vadd_u16(vld1_u16(SET_BITS[byte][parity].as_ptr()), base);
-                    vst1_u16(self.chunks[parity].as_mut_ptr().add(*count), indices);
-                    *count += usize::from(SET_COUNTS[byte][parity]);
+            for start in [0, half_groups] {
+                for group in start..start + per_side {
+                    let values = self.values.as_ptr().add(group * 32);
+                    let first = vreinterpretq_u32_u8(vld1q_u8(values));
+                    let second = vreinterpretq_u32_u8(vld1q_u8(values.add(16)));
+                    let bits = vorrq_u32(
+                        vandq_u32(vtstq_u32(first, first), low),
+                        vandq_u32(vtstq_u32(second, second), high),
+                    );
+                    let byte = vaddvq_u32(bits) as usize;
+                    let base = vdup_n_u16((group * 8) as u16);
+                    for (parity, count) in counts.iter_mut().enumerate() {
+                        let indices = vadd_u16(vld1_u16(SET_BITS[byte][parity].as_ptr()), base);
+                        vst1_u16(self.chunks[parity].as_mut_ptr().add(*count), indices);
+                        *count += usize::from(SET_COUNTS[byte][parity]);
+                    }
                 }
             }
         }
@@ -112,7 +130,7 @@ impl Transformed {
     target_arch = "x86_64",
     target_feature = "simd128"
 ))]
-static SET_COUNTS: [[u8; 2]; 256] = {
+pub(super) static SET_COUNTS: [[u8; 2]; 256] = {
     let mut table = [[0; 2]; 256];
     let mut byte = 0;
     while byte < 256 {
@@ -132,7 +150,7 @@ static SET_COUNTS: [[u8; 2]; 256] = {
     target_arch = "x86_64",
     target_feature = "simd128"
 ))]
-static SET_BITS: [[[u16; 4]; 2]; 256] = {
+pub(super) static SET_BITS: [[[u16; 4]; 2]; 256] = {
     let mut table = [[[0; 4]; 2]; 256];
     let mut byte = 0;
     while byte < 256 {
@@ -168,24 +186,28 @@ mod avx2 {
     ///
     /// The processor must have AVX2.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn list(transformed: &mut Transformed) {
+    pub unsafe fn list<const H: usize>(transformed: &mut Transformed) {
         let mut counts = [0; 2];
         let zero = _mm256_setzero_si256();
-        for group in 0..LAYER / 32 {
-            // SAFETY: the load reads 32 bytes inside `values`, and the
-            // stores write four indices inside each list of `chunks`:
-            // before a group's indices are written, at most four per
-            // earlier group are, so at most CHUNKS / 2 - 4.
-            unsafe {
-                let values = transformed.values.as_ptr().add(group * 32);
-                let zeros = _mm256_cmpeq_epi32(_mm256_loadu_si256(values.cast()), zero);
-                let byte = !_mm256_movemask_ps(_mm256_castsi256_ps(zeros)) as usize & 0xff;
-                let base = _mm_set1_epi16((group * 8) as i16);
-                for (parity, count) in counts.iter_mut().enumerate() {
-                    let bits = _mm_loadl_epi64(SET_BITS[byte][parity].as_ptr().cast());
-                    let at = transformed.chunks[parity].as_mut_ptr().add(*count);
-                    _mm_storel_epi64(at.cast(), _mm_add_epi16(bits, base));
-                    *count += usize::from(SET_COUNTS[byte][parity]);
+        let per_side = H / 64;
+        let half_groups = LAYER / 64;
+        for start in [0, half_groups] {
+            for group in start..start + per_side {
+                // SAFETY: the load reads 32 bytes inside `values`, and the
+                // stores write four indices inside each list of `chunks`:
+                // before a group's indices are written, at most four per
+                // earlier group are, so at most CHUNKS / 2 - 4.
+                unsafe {
+                    let values = transformed.values.as_ptr().add(group * 32);
+                    let zeros = _mm256_cmpeq_epi32(_mm256_loadu_si256(values.cast()), zero);
+                    let byte = !_mm256_movemask_ps(_mm256_castsi256_ps(zeros)) as usize & 0xff;
+                    let base = _mm_set1_epi16((group * 8) as i16);
+                    for (parity, count) in counts.iter_mut().enumerate() {
+                        let bits = _mm_loadl_epi64(SET_BITS[byte][parity].as_ptr().cast());
+                        let at = transformed.chunks[parity].as_mut_ptr().add(*count);
+                        _mm_storel_epi64(at.cast(), _mm_add_epi16(bits, base));
+                        *count += usize::from(SET_COUNTS[byte][parity]);
+                    }
                 }
             }
         }
@@ -204,29 +226,33 @@ mod simd128 {
 
     use super::{LAYER, SET_BITS, SET_COUNTS, Transformed};
 
-    /// `Transformed::list`, 32 outputs at a time: their eight chunks' nonzero
-    /// bits looked up as indices.
-    pub fn list(transformed: &mut Transformed) {
+    /// `Transformed::list_half`, 32 outputs at a time: their eight chunks'
+    /// nonzero bits looked up as indices.
+    pub fn list<const H: usize>(transformed: &mut Transformed) {
         let mut counts = [0; 2];
         let zero = i32x4_splat(0);
-        for group in 0..LAYER / 32 {
-            // SAFETY: the loads read 32 bytes inside `values`, and the
-            // stores write four indices inside each list of `chunks`:
-            // before a group's indices are written, at most four per
-            // earlier group are, so at most CHUNKS / 2 - 4.
-            unsafe {
-                let values = transformed.values.as_ptr().add(group * 32);
-                let first = v128_load(values.cast());
-                let second = v128_load(values.add(16).cast());
-                let byte = i32x4_bitmask(i32x4_ne(first, zero))
-                    | i32x4_bitmask(i32x4_ne(second, zero)) << 4;
-                let byte = usize::from(byte);
-                let base = u16x8_splat((group * 8) as u16);
-                for (parity, count) in counts.iter_mut().enumerate() {
-                    let bits = v128_load64_zero(SET_BITS[byte][parity].as_ptr().cast());
-                    let at = transformed.chunks[parity].as_mut_ptr().add(*count);
-                    v128_store64_lane::<0>(u16x8_add(bits, base), at.cast());
-                    *count += usize::from(SET_COUNTS[byte][parity]);
+        let per_side = H / 64;
+        let half_groups = LAYER / 64;
+        for start in [0, half_groups] {
+            for group in start..start + per_side {
+                // SAFETY: the loads read 32 bytes inside `values`, and the
+                // stores write four indices inside each list of `chunks`:
+                // before a group's indices are written, at most four per
+                // earlier group are, so at most CHUNKS / 2 - 4.
+                unsafe {
+                    let values = transformed.values.as_ptr().add(group * 32);
+                    let first = v128_load(values.cast());
+                    let second = v128_load(values.add(16).cast());
+                    let byte = i32x4_bitmask(i32x4_ne(first, zero))
+                        | i32x4_bitmask(i32x4_ne(second, zero)) << 4;
+                    let byte = usize::from(byte);
+                    let base = u16x8_splat((group * 8) as u16);
+                    for (parity, count) in counts.iter_mut().enumerate() {
+                        let bits = v128_load64_zero(SET_BITS[byte][parity].as_ptr().cast());
+                        let at = transformed.chunks[parity].as_mut_ptr().add(*count);
+                        v128_store64_lane::<0>(u16x8_add(bits, base), at.cast());
+                        *count += usize::from(SET_COUNTS[byte][parity]);
+                    }
                 }
             }
         }
@@ -288,8 +314,29 @@ pub(crate) mod tests {
                 values: layer.values,
                 ..Default::default()
             };
-            portable.list_portable();
+            portable.list_portable::<{ super::LAYER }>();
             assert_eq!(portable.nonzero(), layer.nonzero());
+        }
+        for half in [256usize, 384, 512, 1024] {
+            let mut layer = random.layer(75);
+            layer.values[half / 2..512].fill(0);
+            layer.values[512 + half / 2..1024].fill(0);
+            let mut full = Transformed {
+                values: layer.values,
+                ..Default::default()
+            };
+            full.list();
+            let mut pruned = Transformed {
+                values: layer.values,
+                ..Default::default()
+            };
+            match half {
+                256 => pruned.list_half::<256>(),
+                384 => pruned.list_half::<384>(),
+                512 => pruned.list_half::<512>(),
+                _ => pruned.list_half::<1024>(),
+            }
+            assert_eq!(pruned.nonzero(), full.nonzero(), "half={half}");
         }
     }
 }

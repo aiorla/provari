@@ -32,8 +32,9 @@ pub enum Known {
         disproof: u32,
     },
     /// The attacker cannot win from here: on any line, or only while the
-    /// position with these check bits is on the line, and from this 50-move
-    /// counter upward.
+    /// single repeated ancestor with these check bits is on the line, and from
+    /// this 50-move counter upward. Refutations relying on more than one
+    /// ancestor are never cached in the table (avoiding GHI false refutations).
     Refuted {
         cycle: Option<u32>,
         from: u32,
@@ -52,8 +53,9 @@ pub fn check(hash: u64) -> u32 {
 /// One entry, in two words: the check bits and the first number, then the
 /// disproof number and the meta, the work behind the entry, saturating,
 /// above the refutation's counter. The first number is the proof number, for
-/// a refutation (disproof zero) the repeated position's check bits, and for a
-/// mate in one zero, with its move's bits as the disproof number.
+/// a refutation (disproof zero) the single repeated ancestor's check bits (or
+/// zero for any line), and for a mate in one zero, with its move's bits as the
+/// disproof number.
 #[derive(Default)]
 #[repr(C)]
 struct Slot {
@@ -228,7 +230,10 @@ impl Table {
                 debug_assert!(proof != 0, "a win is a mate in one or kept as a proof");
                 (proof, disproof.max(1), 0)
             }
-            Known::Refuted { cycle, from } => (cycle.unwrap_or(0), 0, from.min(0xff)),
+            Known::Refuted { cycle, from } => {
+                debug_assert_ne!(cycle, Some(0), "table::check is never zero");
+                (cycle.unwrap_or(0), 0, from.min(0xff))
+            }
             // A move's bits are never zero.
             Known::Mate(m) => (0, u32::from(m), 0),
         };
@@ -241,15 +246,31 @@ impl Table {
         };
         let head = u64::from(kept) | u64::from(first) << 32;
         let slots = &self.clusters[self.index(hash)].slots;
-        let target = match slots.iter().position(|slot| self.check_of(slot) == check) {
-            Some(same) => same,
-            None => (0..slots.len())
-                .min_by_key(|&i| {
-                    let slot = &slots[i];
-                    (self.check_of(slot) != 0, work_of(slot.tail.load(Relaxed)))
-                })
-                .unwrap_or(0),
-        };
+        let mut target = 0;
+        let mut best_key = (true, u32::MAX);
+        for (i, slot) in slots.iter().enumerate() {
+            let head = slot.head.load(Relaxed) as u32;
+            let (slot_check, tail) = if self.shared {
+                let tail = slot.tail.load(Relaxed);
+                (head ^ mix(tail), tail)
+            } else {
+                (head, 0)
+            };
+            if slot_check == check {
+                target = i;
+                break;
+            }
+            let tail = if self.shared {
+                tail
+            } else {
+                slot.tail.load(Relaxed)
+            };
+            let rank = (slot_check != 0, work_of(tail));
+            if rank < best_key {
+                best_key = rank;
+                target = i;
+            }
+        }
         slots[target].head.store(head, Relaxed);
         slots[target].tail.store(tail, Relaxed);
         let filtering = self.insert(check, filtering);

@@ -2,6 +2,9 @@
 # The networks and the model that data/fetch.sh fetches
 /data/*
 !/data/fetch.sh
+!/data/high200.jsonl
+!/data/antichess-e3-v1.jsonl
+!/data/antichess-e3-v1.manifest.json
 !/data/networks.txt
 # The browser build, from web/build.sh
 /web/dist/

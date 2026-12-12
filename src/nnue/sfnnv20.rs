@@ -51,13 +51,15 @@ use std::path::Path;
 use shakmaty::{Bitboard, Color, Role, Square, attacks};
 
 use super::layer::Transformed;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use super::layer::{SET_BITS, SET_COUNTS};
 use crate::board::Atom;
 use crate::chess::position::{Crazy, Kind, Position, Standard, ThreeChecks};
 
 /// The version varifish's files start with.
-pub(super) const VERSION: u32 = 0x6A44_8AFA;
+pub(crate) const VERSION: u32 = 0x6A44_8AFA;
 /// The version provari's pruned files start with: "PRV2" read backwards.
-pub(super) const PRUNED: u32 = 0x5052_5632;
+pub(crate) const PRUNED: u32 = 0x5052_5632;
 /// The first layer's values a side in varifish's networks.
 const FILE_HALF: usize = 1024;
 /// The same, as the width of a network of varifish's own, read whole.
@@ -104,11 +106,7 @@ const CHUNKS: usize = INPUTS / 4;
 /// them before they are stored, so that the values are read and written once
 /// however many rows change. `$widen` reads `$lanes` weights as values. Every
 /// row must lie inside `$weights`.
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "x86_64",
-    target_feature = "simd128"
-))]
+#[cfg(any(target_arch = "x86_64", target_feature = "simd128"))]
 macro_rules! change_rows_in_tiles {
     (
         $half:expr, $lanes:expr, $registers:expr, $load:ident, $store:ident, $add:ident,
@@ -117,7 +115,11 @@ macro_rules! change_rows_in_tiles {
         const LANES: usize = $lanes;
         const REGISTERS: usize = $registers;
         const { assert!($half.is_multiple_of(LANES * REGISTERS)) };
-        let (weights, from, to) = ($weights.as_ptr(), $from.as_ptr(), $to.as_mut_ptr());
+        let (weights, from, to) = (
+            $weights.as_ptr(),
+            $from.as_ptr(),
+            $to.as_mut_ptr().cast::<i16>(),
+        );
         for tile in (0..$half).step_by(LANES * REGISTERS) {
             let mut sums = [$load(from.add(tile).cast()); REGISTERS];
             for (register, sum) in sums.iter_mut().enumerate().skip(1) {
@@ -144,7 +146,7 @@ macro_rules! change_rows_in_tiles {
 
 /// A game whose networks varifish trains in this design, with what sets
 /// them apart from chess's: a network reads the positions of its own game.
-pub trait Inputs: Kind {
+pub trait Inputs: Evaluated<Net = Self> {
     /// The word the hashes of its files carry, so that no game's network
     /// reads as another's: none in chess's.
     const WORD: u32;
@@ -170,21 +172,52 @@ pub trait Inputs: Kind {
     fn vectors(_more: &Self::More, _side: Color, _add: impl FnMut(usize)) {}
 }
 
+/// Maps a board `Kind` to the varifish network `Inputs` that evaluates it:
+/// Chess960 shares `Standard`'s network without duplicating weights or
+/// monomorphizations.
+pub trait Evaluated: Kind {
+    type Net: Inputs;
+
+    fn net_more(more: &Self::More) -> &<Self::Net as Kind>::More;
+}
+
 impl Inputs for Standard {
     const WORD: u32 = 0;
     const NAME: &'static str = "chess";
 }
 
-/// Chess960 reads chess's networks.
-impl Inputs for crate::chess::position::Chess960 {
-    const WORD: u32 = 0;
-    const NAME: &'static str = "chess";
+impl Evaluated for Standard {
+    type Net = Standard;
+
+    #[inline(always)]
+    fn net_more(more: &()) -> &() {
+        more
+    }
+}
+
+/// Chess960 shares standard chess's network (`Network<Standard, WHOLE>`).
+impl Evaluated for crate::chess::position::Chess960 {
+    type Net = Standard;
+
+    #[inline(always)]
+    fn net_more(_: &Self::More) -> &() {
+        &()
+    }
 }
 
 /// "Atom".
 impl Inputs for Atom {
     const WORD: u32 = 0x4174_6F6D;
     const NAME: &'static str = "Atomic";
+}
+
+impl Evaluated for Atom {
+    type Net = Atom;
+
+    #[inline(always)]
+    fn net_more(more: &Self::More) -> &Self::More {
+        more
+    }
 }
 
 /// "3Chk". A vector for each of the nine pairs of checks the two sides have
@@ -205,6 +238,15 @@ impl Inputs for ThreeChecks {
     }
 }
 
+impl Evaluated for ThreeChecks {
+    type Net = ThreeChecks;
+
+    #[inline(always)]
+    fn net_more(more: &[u8; 2]) -> &[u8; 2] {
+        more
+    }
+}
+
 /// One of nine by the checks `side` has left to give, three, two or one,
 /// and the other side's. A position where a side has none left has ended.
 fn checks_left(more: &[u8; 2], side: Color) -> usize {
@@ -212,9 +254,9 @@ fn checks_left(more: &[u8; 2], side: Color) -> usize {
     left(side) * 3 + left(!side)
 }
 
-/// The band of a board's count of pieces, eight to a band.
+/// Four bands of eight pieces. Composed positions with extra material use the last.
 fn band(pieces: usize) -> usize {
-    (pieces.max(1) - 1) / 8
+    (pieces.clamp(1, 32) - 1) / 8
 }
 
 /// One of four by which sides have a queen, the side to move's first.
@@ -242,7 +284,7 @@ impl Inputs for Crazy {
             1..=2 => 1,
             _ => 2,
         };
-        (band(pieces).min(3) * 4 + both(queens)) * 9 + many(ours) * 3 + many(theirs)
+        (band(pieces) * 4 + both(queens)) * 9 + many(ours) * 3 + many(theirs)
     }
 
     fn vectors(more: &Self::More, side: Color, mut add: impl FnMut(usize)) {
@@ -254,6 +296,15 @@ impl Inputs for Crazy {
                 }
             }
         }
+    }
+}
+
+impl Evaluated for Crazy {
+    type Net = Crazy;
+
+    #[inline(always)]
+    fn net_more(more: &Self::More) -> &Self::More {
+        more
     }
 }
 
@@ -612,15 +663,12 @@ impl Board {
         (pawns & self.white, pawns & !self.white)
     }
 
-    /// The squares a square's piece threatens: the pieces it attacks that
-    /// its role has inputs with. Kings threaten nothing and nothing
-    /// threatens them, a pawn only knights and rooks, and bishops and rooks
-    /// no queens.
-    fn row(&self, square: usize) -> u64 {
+    /// The squares a square's piece threatens, using precomputed `occupied` and
+    /// `lesser` (`pawn | knight | bishop | rook`) bitboards.
+    #[inline(always)]
+    fn row_with(&self, square: usize, occupied: Bitboard, lesser: u64) -> u64 {
         let code = self.squares[square];
         let at = Square::new(square as u32);
-        let occupied = Bitboard(self.occupied());
-        let lesser = self.roles[PAWN] | self.roles[KNIGHT] | self.roles[BISHOP] | self.roles[ROOK];
         match usize::from(code & 7) {
             PAWN => {
                 let color = Color::from_white(code & 8 != 0);
@@ -642,16 +690,27 @@ impl Board {
     fn attackers(&self, targets: u64) -> u64 {
         let occupied = Bitboard(self.occupied());
         let (white_pawns, black_pawns) = self.pawns();
+        let knights = self.roles[KNIGHT];
         let diagonal = self.roles[BISHOP] | self.roles[QUEEN];
         let straight = self.roles[ROOK] | self.roles[QUEEN];
         let mut attackers = 0;
         for target in squares(targets) {
             let at = Square::new(target as u32);
-            attackers |= attacks::knight_attacks(at).0 & self.roles[KNIGHT]
-                | attacks::pawn_attacks(Color::White, at).0 & black_pawns
-                | attacks::pawn_attacks(Color::Black, at).0 & white_pawns
-                | attacks::bishop_attacks(at, occupied).0 & diagonal
-                | attacks::rook_attacks(at, occupied).0 & straight;
+            if knights != 0 {
+                attackers |= attacks::knight_attacks(at).0 & knights;
+            }
+            if black_pawns != 0 {
+                attackers |= attacks::pawn_attacks(Color::White, at).0 & black_pawns;
+            }
+            if white_pawns != 0 {
+                attackers |= attacks::pawn_attacks(Color::Black, at).0 & white_pawns;
+            }
+            if diagonal != 0 {
+                attackers |= attacks::bishop_attacks(at, occupied).0 & diagonal;
+            }
+            if straight != 0 {
+                attackers |= attacks::rook_attacks(at, occupied).0 & straight;
+            }
         }
         attackers
     }
@@ -747,7 +806,7 @@ impl<'a> Reader<'a> {
 /// below 16, so a byte of two codes' difference plus 127 has its high bit set
 /// if they differ and carries nothing into the next byte: no branch depends
 /// on which squares changed.
-fn changed_squares(before: &[u8; 64], after: &[u8; 64]) -> u64 {
+pub(crate) fn changed_squares(before: &[u8; 64], after: &[u8; 64]) -> u64 {
     let (before, _) = before.as_chunks::<8>();
     let (after, _) = after.as_chunks::<8>();
     let mut changed = 0;
@@ -800,14 +859,14 @@ impl<K: Inputs, const H: usize> Network<K, H> {
 
     /// The evaluation for the side to move, in run3b's units (208 to a
     /// pawn), computed from scratch.
-    pub fn evaluate(&self, pos: &Position<K>) -> i32 {
+    pub fn evaluate<P: Evaluated<Net = K>>(&self, pos: &Position<P>) -> i32 {
         let mut accumulator = Accumulator::default();
         self.refresh(pos, &mut accumulator);
         self.output(&accumulator, pos)
     }
 
     /// The first layer for the side to move, computed from scratch.
-    pub fn evaluate_layer(&self, pos: &Position<K>) -> [u8; INPUTS] {
+    pub fn evaluate_layer<P: Evaluated<Net = K>>(&self, pos: &Position<P>) -> [u8; INPUTS] {
         let mut accumulator = Accumulator::default();
         self.refresh(pos, &mut accumulator);
         let mut transformed = Transformed::default();
@@ -816,7 +875,11 @@ impl<K: Inputs, const H: usize> Network<K, H> {
     }
 
     /// The evaluation for the side to move from a position's first layer.
-    pub fn output(&self, accumulator: &Accumulator<H>, pos: &Position<K>) -> i32 {
+    pub fn output<P: Evaluated<Net = K>>(
+        &self,
+        accumulator: &Accumulator<H>,
+        pos: &Position<P>,
+    ) -> i32 {
         let mut transformed = Transformed::default();
         self.transform_at(accumulator, pos, &mut transformed);
         self.output_at(&transformed, accumulator, pos)
@@ -864,7 +927,11 @@ impl<K: Inputs, const H: usize> Network<K, H> {
     /// own, as a search calls it once, at its root: compiled into the loop
     /// that grades the moves, it cost that loop a register.
     #[inline(never)]
-    pub fn refresh(&self, pos: &Position<K>, accumulator: &mut Accumulator<H>) {
+    pub fn refresh<P: Evaluated<Net = K>>(
+        &self,
+        pos: &Position<P>,
+        accumulator: &mut Accumulator<H>,
+    ) {
         accumulator.board = Board::of(pos);
         self.restart(accumulator, None);
     }
@@ -875,10 +942,10 @@ impl<K: Inputs, const H: usize> Network<K, H> {
     /// cache's entry for the king's square, and one whose king crossed the
     /// middle of the board, which mirrors its inputs, sums its threats and
     /// pairs again.
-    pub fn update(
+    pub fn update<P: Evaluated<Net = K>>(
         &self,
         parent: &Accumulator<H>,
-        pos: &Position<K>,
+        pos: &Position<P>,
         accumulator: &mut Accumulator<H>,
         cache: &mut RefreshCache<H>,
     ) {
@@ -939,8 +1006,14 @@ impl<K: Inputs, const H: usize> Network<K, H> {
         // the move attacked another before it, the one that stood in its
         // way or the one it left.
         accumulator.rows = parent.rows;
+        let after_occ = Bitboard(after.occupied());
+        let after_lesser =
+            after.roles[PAWN] | after.roles[KNIGHT] | after.roles[BISHOP] | after.roles[ROOK];
         for from in squares(changed | before.attackers(changed)) {
-            let (old, new) = (parent.rows[from], after.row(from));
+            let (old, new) = (
+                parent.rows[from],
+                after.row_with(from, after_occ, after_lesser),
+            );
             accumulator.rows[from] = new;
             // A threat stays if neither of its squares changed.
             let stays = if changed >> from & 1 != 0 {
@@ -986,13 +1059,17 @@ impl<K: Inputs, const H: usize> Network<K, H> {
         }
         for side in 0..2 {
             if follows[side] {
-                change_rows(
-                    &self.threats,
-                    &parent.threats[side],
-                    &mut accumulator.threats[side],
-                    removed[side].as_slice(),
-                    added[side].as_slice(),
-                );
+                // SAFETY: `threat()` and `pairs()` only push rows below
+                // `THREATS + PAIRS`, matching `self.threats.len()`.
+                unsafe {
+                    change_rows(
+                        &self.threats,
+                        &parent.threats[side],
+                        &mut accumulator.threats[side],
+                        removed[side].as_slice(),
+                        added[side].as_slice(),
+                    );
+                }
             } else {
                 self.sum_threats(side, accumulator);
             }
@@ -1009,13 +1086,17 @@ impl<K: Inputs, const H: usize> Network<K, H> {
                 removed.push_if(start + piece_square(side, king, square, old), old != 0);
                 added.push_if(start + piece_square(side, king, square, new), new != 0);
             }
-            change_rows(
-                &self.piece_squares,
-                &parent.piece_squares[side],
-                &mut accumulator.piece_squares[side],
-                removed.as_slice(),
-                added.as_slice(),
-            );
+            // SAFETY: `block < BLOCKS` and `piece_square < BLOCK`, matching
+            // `self.piece_squares.len()`.
+            unsafe {
+                change_rows(
+                    &self.piece_squares,
+                    &parent.piece_squares[side],
+                    &mut accumulator.piece_squares[side],
+                    removed.as_slice(),
+                    added.as_slice(),
+                );
+            }
         }
     }
 
@@ -1023,8 +1104,12 @@ impl<K: Inputs, const H: usize> Network<K, H> {
     /// attacked squares, the threats and pairs summed, and the piece-square
     /// sums from the cache, if there is one.
     fn restart(&self, accumulator: &mut Accumulator<H>, mut cache: Option<&mut RefreshCache<H>>) {
+        let board = &accumulator.board;
+        let occupied = Bitboard(board.occupied());
+        let lesser =
+            board.roles[PAWN] | board.roles[KNIGHT] | board.roles[BISHOP] | board.roles[ROOK];
         for square in 0..64 {
-            accumulator.rows[square] = accumulator.board.row(square);
+            accumulator.rows[square] = accumulator.board.row_with(square, occupied, lesser);
         }
         for side in 0..2 {
             self.sum_threats(side, accumulator);
@@ -1055,13 +1140,17 @@ impl<K: Inputs, const H: usize> Network<K, H> {
             THREATS,
             &mut rows,
         );
-        change_rows(
-            &self.threats,
-            &[0; H],
-            &mut accumulator.threats[side],
-            &[],
-            rows.as_slice(),
-        );
+        // SAFETY: `threat()` and `pairs()` only push rows below
+        // `THREATS + PAIRS`, matching `self.threats.len()`.
+        unsafe {
+            change_rows(
+                &self.threats,
+                &[0; H],
+                &mut accumulator.threats[side],
+                &[],
+                rows.as_slice(),
+            );
+        }
     }
 
     /// A side's piece-square sums without its parent's: from the cache's
@@ -1087,13 +1176,17 @@ impl<K: Inputs, const H: usize> Network<K, H> {
             removed.push_if(start + piece_square(side, king, square, old), old != 0);
             added.push_if(start + piece_square(side, king, square, new), new != 0);
         }
-        change_rows(
-            &self.piece_squares,
-            from,
-            &mut accumulator.piece_squares[side],
-            removed.as_slice(),
-            added.as_slice(),
-        );
+        // SAFETY: `block < BLOCKS` and `piece_square < BLOCK`, matching
+        // `self.piece_squares.len()`.
+        unsafe {
+            change_rows(
+                &self.piece_squares,
+                from,
+                &mut accumulator.piece_squares[side],
+                removed.as_slice(),
+                added.as_slice(),
+            );
+        }
         if let Some(entry) = &mut entry {
             entry.values = accumulator.piece_squares[side];
             entry.squares = board.squares;
@@ -1103,11 +1196,11 @@ impl<K: Inputs, const H: usize> Network<K, H> {
     /// `output_for` for a position of the game, which chooses its layer
     /// stack by more than its board in a game with stacks of its own.
     #[inline(always)]
-    pub fn output_at(
+    pub fn output_at<P: Evaluated<Net = K>>(
         &self,
         transformed: &Transformed,
         accumulator: &Accumulator<H>,
-        pos: &Position<K>,
+        pos: &Position<P>,
     ) -> i32 {
         let us = pos.turn();
         if K::VECTORS == 0 {
@@ -1116,17 +1209,17 @@ impl<K: Inputs, const H: usize> Network<K, H> {
         let board = &accumulator.board;
         let queen = |side: Color| board.roles[QUEEN] & board.of_side(side as usize) != 0;
         let pieces = board.occupied().count_ones() as usize;
-        let stack = K::stack(pieces, [queen(us), queen(!us)], &pos.more, us);
+        let stack = K::stack(pieces, [queen(us), queen(!us)], P::net_more(&pos.more), us);
         self.output_of(stack, transformed)
     }
 
     /// `transform_for` for a position of the game, which adds its vectors
     /// in a game that has them.
     #[inline(always)]
-    pub fn transform_at(
+    pub fn transform_at<P: Evaluated<Net = K>>(
         &self,
         accumulator: &Accumulator<H>,
-        pos: &Position<K>,
+        pos: &Position<P>,
         out: &mut Transformed,
     ) {
         if K::VECTORS == 0 {
@@ -1137,29 +1230,51 @@ impl<K: Inputs, const H: usize> Network<K, H> {
 
     /// `transform_for` in a game with vectors: each side's are added to the
     /// sums of its threats and pairs first, wrapping as the sums do.
-    fn transform_with(
+    fn transform_with<P: Evaluated<Net = K>>(
         &self,
         accumulator: &Accumulator<H>,
-        pos: &Position<K>,
+        pos: &Position<P>,
         out: &mut Transformed,
     ) {
         let us = pos.turn();
         for (half, side) in [us, !us].into_iter().enumerate() {
-            let mut sums = accumulator.threats[side as usize];
-            K::vectors(&pos.more, side, |vector| {
+            let base = &accumulator.threats[side as usize];
+            let mut scratch = [MaybeUninit::<i16>::uninit(); H];
+            let mut has_vectors = false;
+            K::vectors(P::net_more(&pos.more), side, |vector| {
                 let row = &self.vectors[vector * H..(vector + 1) * H];
-                for (sum, &value) in sums.iter_mut().zip(row) {
-                    *sum = sum.wrapping_add(value);
+                if !has_vectors {
+                    for (slot, (&base_val, &value)) in scratch.iter_mut().zip(base.iter().zip(row))
+                    {
+                        slot.write(base_val.wrapping_add(value));
+                    }
+                    has_vectors = true;
+                } else {
+                    // SAFETY: `has_vectors` is true, so every element of `scratch`
+                    // was initialized on the first vector.
+                    let dst = unsafe { &mut *(&raw mut scratch).cast::<[i16; H]>() };
+                    for (sum, &value) in dst.iter_mut().zip(row) {
+                        *sum = sum.wrapping_add(value);
+                    }
                 }
             });
+            let threats = if has_vectors {
+                // SAFETY: `has_vectors` is true, so every element of `scratch`
+                // has been initialized.
+                unsafe { &*(&raw const scratch).cast::<[i16; H]>() }
+            } else {
+                base
+            };
             let place: &mut [u8; INPUTS / 2] = (&mut out.values
                 [half * (INPUTS / 2)..(half + 1) * (INPUTS / 2)])
                 .try_into()
                 .expect("a side's places");
-            products(&accumulator.piece_squares[side as usize], &sums, place);
-            place[H / 2..].fill(0);
+            products(&accumulator.piece_squares[side as usize], threats, place);
+            if H < INPUTS {
+                place[H / 2..].fill(0);
+            }
         }
-        out.list();
+        out.list_half::<H>();
     }
 
     /// `output_from` for a position with `us` to move, whose pieces the
@@ -1203,9 +1318,11 @@ impl<K: Inputs, const H: usize> Network<K, H> {
                 &accumulator.threats[side],
                 place,
             );
-            place[H / 2..].fill(0);
+            if H < INPUTS {
+                place[H / 2..].fill(0);
+            }
         }
-        out.list();
+        out.list_half::<H>();
     }
 }
 
@@ -1313,31 +1430,61 @@ fn placed(layers: Stack, half: usize) -> Stack {
     Stack { w0, ..layers }
 }
 
-/// The dense layers of a file of varifish's whose first layer another
-/// reader reads, as Antichess's, whose inputs are its own: its layer stacks
-/// and which of them each of the game's uses.
+/// The dense layers of a file of varifish's (or a pruned one for provari)
+/// whose first layer another reader reads, as Antichess's, whose inputs are
+/// its own: its layer stacks, which of them each of the game's uses, and its
+/// output scale.
 pub(crate) struct Dense {
     stacks: Vec<Stack>,
     stored: [u16; STACKS],
+    scale: (i64, i64),
 }
 
 impl Dense {
-    /// Reads a whole file of a game named `name`, whose first layer has the
-    /// hash `first` and is read by `read`, between the table of its `stacks`
-    /// layer stacks and the stacks themselves.
+    /// Reads the leading version and file hash from `bytes`, if present.
+    pub(crate) fn file_header(bytes: &[u8]) -> Option<(u32, u32)> {
+        let version = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?);
+        let hash = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
+        Some((version, hash))
+    }
+
+    /// The expected file hash for a first layer hash `first` and width `half`.
+    pub(crate) const fn file_hash(first: u32, half: usize) -> u32 {
+        first ^ stack_hash(half) ^ TABLE_HASH
+    }
+
+    /// Reads a whole (`VERSION`) or pruned (`PRUNED`) file of a game named
+    /// `name`, whose first layer has width `half` and hash `first` and is read
+    /// by `read`, between the table of its `stacks` layer stacks and the
+    /// stacks themselves.
     pub(crate) fn read<T>(
         bytes: &[u8],
         name: &str,
+        version: u32,
+        half: usize,
         first: u32,
         stacks: usize,
         read: impl FnOnce(&mut Reader) -> Result<T, String>,
     ) -> Result<(T, Dense), String> {
         let mut file = Reader::new(bytes);
-        if file.u32()? != VERSION || file.u32()? != first ^ stack_hash(FILE_HALF) ^ TABLE_HASH {
-            return Err(format!("not an SFNNv20 {name} network of varifish's"));
+        if file.u32()? != version || file.u32()? != Self::file_hash(first, half) {
+            return Err(if version == VERSION {
+                format!("not an SFNNv20 {name} network of varifish's")
+            } else {
+                format!("not an SFNNv20 {name} network pruned for provari")
+            });
         }
         let length = file.u32()? as usize;
         file.skip(length)?;
+        let scale = if version == PRUNED {
+            let (numerator, denominator) = (file.i32()?, file.i32()?);
+            if denominator <= 0 {
+                return Err("an unexpected output scale".into());
+            }
+            (i64::from(numerator), i64::from(denominator))
+        } else {
+            (1, 1)
+        };
         let (count, stored, _) = read_table(&mut file, stacks)?;
         if file.u32()? != first {
             return Err("an unexpected feature transformer".into());
@@ -1345,37 +1492,179 @@ impl Dense {
         let layer = read(&mut file)?;
         let mut stacks = Vec::with_capacity(count);
         for _ in 0..count {
-            stacks.push(placed(read_stack(&mut file, FILE_HALF)?, FILE_HALF));
+            stacks.push(placed(read_stack(&mut file, half)?, half));
         }
         if !file.is_empty() {
             return Err("the network file has trailing bytes".into());
         }
-        Ok((layer, Dense { stacks, stored }))
+        Ok((
+            layer,
+            Dense {
+                stacks,
+                stored,
+                scale,
+            },
+        ))
+    }
+
+    /// Prunes a whole (`VERSION`) file whose first layer has `rows` rows of
+    /// `FILE_HALF` weights into a `PRUNED` file keeping only the outputs in
+    /// `keep` (each taking two lanes of every row and its weights in each
+    /// stack's first dense layer).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prune_file(
+        bytes: &[u8],
+        name: &str,
+        first_whole: u32,
+        first_pruned: u32,
+        stacks: usize,
+        rows: usize,
+        keep: &[usize],
+        scale: (i32, i32),
+        description: &str,
+    ) -> Result<Vec<u8>, String> {
+        let outputs = FILE_HALF / 2;
+        let half = keep.len() * 2;
+        if keep.is_empty()
+            || !half.is_multiple_of(128)
+            || half >= FILE_HALF
+            || keep.iter().any(|&output| output >= outputs)
+            || keep.iter().collect::<std::collections::HashSet<_>>().len() != keep.len()
+        {
+            return Err(format!(
+                "keep a multiple of 64 distinct outputs below {outputs}"
+            ));
+        }
+        if scale.1 <= 0 {
+            return Err("the factor's denominator must be positive".into());
+        }
+        let mut file = Reader::new(bytes);
+        if file.u32()? != VERSION || file.u32()? != Self::file_hash(first_whole, FILE_HALF) {
+            return Err(format!("not an SFNNv20 {name} network of varifish's"));
+        }
+        let length = file.u32()? as usize;
+        file.skip(length)?;
+        let (count, _, fallbacks) = read_table(&mut file, stacks)?;
+        if file.u32()? != first_whole {
+            return Err("an unexpected feature transformer".into());
+        }
+        let lanes: Vec<usize> = keep
+            .iter()
+            .copied()
+            .chain(keep.iter().map(|&output| output + outputs))
+            .collect();
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        let u32s = |out: &mut Vec<u8>, values: &[u32]| {
+            for value in values {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        };
+        let description = description.as_bytes();
+        u32s(
+            &mut out,
+            &[
+                PRUNED,
+                Self::file_hash(first_pruned, half),
+                description.len() as u32,
+            ],
+        );
+        out.extend_from_slice(description);
+        out.extend_from_slice(&scale.0.to_le_bytes());
+        out.extend_from_slice(&scale.1.to_le_bytes());
+        u32s(&mut out, &[TABLE_HASH, stacks as u32, count as u32]);
+        for fallback in &fallbacks {
+            out.extend_from_slice(&fallback.to_le_bytes());
+        }
+        u32s(&mut out, &[first_pruned]);
+        let biases = file.many(FILE_HALF, i16::from_le_bytes)?;
+        for &lane in &lanes {
+            out.extend_from_slice(&biases[lane].to_le_bytes());
+        }
+        for _ in 0..rows {
+            let row = file.many(FILE_HALF, u8::from_le_bytes)?;
+            out.extend(lanes.iter().map(|&lane| row[lane]));
+        }
+        for _ in 0..count {
+            let stack = read_stack(&mut file, FILE_HALF)?;
+            u32s(&mut out, &[stack_hash(half)]);
+            for bias in stack.b0 {
+                out.extend_from_slice(&bias.to_le_bytes());
+            }
+            for row in stack.w0.as_chunks::<FILE_HALF>().0 {
+                out.extend(keep.iter().map(|&output| row[output] as u8));
+                out.extend(keep.iter().map(|&output| row[outputs + output] as u8));
+            }
+            for bias in stack.b1 {
+                out.extend_from_slice(&bias.to_le_bytes());
+            }
+            out.extend(stack.w1.iter().map(|&weight| weight as u8));
+            out.extend_from_slice(&stack.b2.to_le_bytes());
+            out.extend(stack.w2.iter().map(|&weight| weight as u8));
+        }
+        if !file.is_empty() {
+            return Err("the network file has trailing bytes".into());
+        }
+        Ok(out)
+    }
+
+    /// Adds each first-layer output's L1 contribution to `fc0` (`value *
+    /// ||w0[:, o]||_1`, summed over both sides) for `stack` into `impact`.
+    pub(crate) fn accumulate_impact(
+        &self,
+        stack: usize,
+        transformed: &Transformed,
+        impact: &mut [u64; INPUTS / 2],
+    ) {
+        let stack = &self.stacks[usize::from(self.stored[stack])];
+        for side in [0, INPUTS / 2] {
+            for (output, total) in impact.iter_mut().enumerate() {
+                let value = u64::from(transformed.values[side + output]);
+                if value == 0 {
+                    continue;
+                }
+                let input = side + output;
+                let base = (input / 4) * FC0 * 4 + (input % 4);
+                let mut norm = 0u64;
+                for out in 0..FC0 {
+                    norm += u64::from(i32::from(stack.w0[base + out * 4]).unsigned_abs());
+                }
+                *total += value * norm;
+            }
+        }
     }
 
     /// The evaluation by the layer stack `stack` of the game's, in
-    /// varifish's units.
+    /// varifish's units (scaled by `scale` if pruned with a non-unit factor).
     pub(crate) fn output(&self, stack: usize, transformed: &Transformed) -> i32 {
         let stack = &self.stacks[usize::from(self.stored[stack])];
         let mut sums = stack.b0;
         first_layer(&stack.w0, transformed, &mut sums);
         let total = later_layers(stack, &sums);
-        ((i64::from(total) * (600 * 16) / (128 * 64 * 2)) as i32) / 16
+        let value = ((i64::from(total) * (600 * 16) / (128 * 64 * 2)) as i32) / 16;
+        let (numerator, denominator) = self.scale;
+        if numerator == denominator {
+            value
+        } else {
+            (i64::from(value) * numerator / denominator) as i32
+        }
     }
 }
 
 /// The first layer as the dense layers read it, into `out`, from each
-/// side's values, the side to move's first, of a network read whole.
-pub(crate) fn transform_whole(sides: [&[i16; FILE_HALF]; 2], out: &mut Transformed) {
-    const NONE: [i16; FILE_HALF] = [0; FILE_HALF];
+/// side's combined first-layer sums, the side to move's first, of a
+/// network of width `H`.
+pub(crate) fn transform_single<const H: usize>(sides: [&[i16; H]; 2], out: &mut Transformed) {
     for (half, values) in sides.into_iter().enumerate() {
         let place: &mut [u8; INPUTS / 2] = (&mut out.values
             [half * (INPUTS / 2)..(half + 1) * (INPUTS / 2)])
             .try_into()
             .expect("a side's places");
-        products(values, &NONE, place);
+        products_single(values, place);
+        if H < INPUTS {
+            place[H / 2..].fill(0);
+        }
     }
-    out.list();
+    out.list_half::<H>();
 }
 
 /// Reads a layer stack of a first layer of `half` values a side, its first
@@ -1559,14 +1848,18 @@ impl<const H: usize> Default for Accumulator<H> {
 /// A side's values, `to`: those of `from` less the rows `removed` plus the
 /// rows `added`, of H weights each. Sums wrap, so the values are those of
 /// applying the rows one after the other, in any order.
-pub(crate) fn change_rows<const H: usize>(
+///
+/// # Safety
+///
+/// Every row index in `removed` and `added` must satisfy `(row + 1) * H <= weights.len()`.
+pub(crate) unsafe fn change_rows<const H: usize>(
     weights: &[i8],
     from: &[i16; H],
     to: &mut [i16; H],
     removed: &[u32],
     added: &[u32],
 ) {
-    assert!(
+    debug_assert!(
         removed
             .iter()
             .chain(added)
@@ -1576,12 +1869,37 @@ pub(crate) fn change_rows<const H: usize>(
     // SAFETY: every aarch64 processor has NEON, and every row lies inside
     // `weights`.
     unsafe {
-        use std::arch::aarch64::{vaddq_s16, vld1_s8, vld1q_s16, vmovl_s8, vst1q_s16, vsubq_s16};
-        let widened = |row: *const i8| vmovl_s8(vld1_s8(row));
-        change_rows_in_tiles!(
-            H, 8, 16, vld1q_s16, vst1q_s16, vaddq_s16, vsubq_s16, widened, weights, from, to,
-            removed, added
-        );
+        use std::arch::aarch64::{
+            vaddq_s16, vget_low_s8, vld1q_s8, vld1q_s16, vmovl_high_s8, vmovl_s8, vst1q_s16,
+            vsubq_s16,
+        };
+        const { assert!(H.is_multiple_of(128)) };
+        let (weights, from, to) = (weights.as_ptr(), from.as_ptr(), to.as_mut_ptr());
+        for tile in (0..H).step_by(128) {
+            let mut sums = [vld1q_s16(from.add(tile)); 16];
+            for (register, sum) in sums.iter_mut().enumerate().skip(1) {
+                *sum = vld1q_s16(from.add(tile + register * 8));
+            }
+            for &row in removed {
+                let row = weights.add(row as usize * H + tile);
+                for pair in 0..8 {
+                    let v = vld1q_s8(row.add(pair * 16));
+                    sums[2 * pair] = vsubq_s16(sums[2 * pair], vmovl_s8(vget_low_s8(v)));
+                    sums[2 * pair + 1] = vsubq_s16(sums[2 * pair + 1], vmovl_high_s8(v));
+                }
+            }
+            for &row in added {
+                let row = weights.add(row as usize * H + tile);
+                for pair in 0..8 {
+                    let v = vld1q_s8(row.add(pair * 16));
+                    sums[2 * pair] = vaddq_s16(sums[2 * pair], vmovl_s8(vget_low_s8(v)));
+                    sums[2 * pair + 1] = vaddq_s16(sums[2 * pair + 1], vmovl_high_s8(v));
+                }
+            }
+            for (register, sum) in sums.iter().enumerate() {
+                vst1q_s16(to.add(tile + register * 8), *sum);
+            }
+        }
     }
     #[cfg(target_feature = "simd128")]
     // SAFETY: every row lies inside `weights`.
@@ -1717,6 +2035,224 @@ fn products_portable<const H: usize>(
     }
 }
 
+/// Fuses `change_rows` + `products_single` + `Transformed::list_half` for both
+/// sides (`from[0]` is the side to move, `from[1]` is the opponent) without
+/// writing an intermediate accumulator buffer or re-reading `out.values`.
+///
+/// # Safety
+///
+/// Every row index in `removed` and `added` must satisfy `(row + 1) * H <= weights.len()`.
+pub(crate) unsafe fn change_and_transform<const H: usize>(
+    weights: &[i8],
+    from: [&[i16; H]; 2],
+    removed: [&[u32]; 2],
+    added: [&[u32]; 2],
+    out: &mut Transformed,
+) {
+    const { assert!(H.is_multiple_of(128) && H <= INPUTS) };
+    debug_assert!(
+        removed
+            .iter()
+            .chain(added.iter())
+            .flat_map(|rows| rows.iter())
+            .all(|&row| (row as usize + 1) * H <= weights.len())
+    );
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: every aarch64 processor has NEON, and every row lies inside
+    // `weights`.
+    unsafe {
+        change_and_transform_neon::<H>(weights, from, removed, added, out);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2, and every row lies inside `weights`.
+        unsafe { avx2::change_and_transform::<H>(weights, from, removed, added, out) };
+        return;
+    }
+    #[cfg(target_feature = "simd128")]
+    {
+        use std::arch::wasm32::{
+            i16x8_add, i16x8_load_extend_i8x8, i16x8_sub, v128_load, v128_store,
+        };
+        let mut sides = [const { std::mem::MaybeUninit::<[i16; H]>::uninit() }; 2];
+        // SAFETY: `change_rows_in_tiles!` writes every `i16` of `sides[half]`
+        // via raw pointer stores without forming `&mut [i16; H]` to
+        // uninitialized memory, and every row index lies inside `weights`.
+        let refs = unsafe {
+            for half in 0..2 {
+                change_rows_in_tiles!(
+                    H,
+                    8,
+                    8,
+                    v128_load,
+                    v128_store,
+                    i16x8_add,
+                    i16x8_sub,
+                    i16x8_load_extend_i8x8,
+                    weights,
+                    from[half],
+                    sides[half],
+                    removed[half],
+                    added[half]
+                );
+            }
+            [sides[0].assume_init_ref(), sides[1].assume_init_ref()]
+        };
+        transform_single(refs, out);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "simd128")))]
+    {
+        let mut sides = [[0i16; H]; 2];
+        for half in 0..2 {
+            // SAFETY: caller guarantees every row index lies inside `weights`.
+            unsafe {
+                change_rows(
+                    weights,
+                    from[half],
+                    &mut sides[half],
+                    removed[half],
+                    added[half],
+                );
+            }
+        }
+        transform_single([&sides[0], &sides[1]], out);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn change_and_transform_neon<const H: usize>(
+    weights: &[i8],
+    from: [&[i16; H]; 2],
+    removed: [&[u32]; 2],
+    added: [&[u32]; 2],
+    out: &mut Transformed,
+) {
+    use std::arch::aarch64::{
+        vadd_u16, vaddq_s16, vaddvq_u32, vandq_u32, vcombine_u8, vdup_n_u16, vget_low_s8, vld1_u16,
+        vld1q_s8, vld1q_s16, vld1q_u32, vmovl_high_s8, vmovl_s8, vmull_u8, vorrq_u32, vqmovun_s16,
+        vreinterpretq_u32_u8, vshr_n_u8, vshrn_n_u16, vst1_u16, vst1q_u8, vsubq_s16, vtstq_u32,
+    };
+    let weights_ptr = weights.as_ptr();
+    let values_ptr = out.values.as_mut_ptr();
+    let mut counts = [0usize; 2];
+    // SAFETY: every aarch64 processor has NEON; every row lies inside
+    // `weights`; `tile` stays below `H / 2 <= INPUTS / 2`; and `group` stays
+    // below `INPUTS / 32`, writing at most 4 indices per group into `chunks`.
+    unsafe {
+        let low_mask = vld1q_u32([1, 2, 4, 8].as_ptr());
+        let high_mask = vld1q_u32([16, 32, 64, 128].as_ptr());
+        for half in 0..2 {
+            let from_ptr = from[half].as_ptr();
+            let base_group = half * (INPUTS / 64);
+            for tile in (0..H / 2).step_by(64) {
+                let mut lo = [vld1q_s16(from_ptr.add(tile)); 8];
+                let mut hi = [vld1q_s16(from_ptr.add(tile + H / 2)); 8];
+                for r in 1..8 {
+                    lo[r] = vld1q_s16(from_ptr.add(tile + r * 8));
+                    hi[r] = vld1q_s16(from_ptr.add(tile + H / 2 + r * 8));
+                }
+                for &row in removed[half] {
+                    let r0 = weights_ptr.add(row as usize * H + tile);
+                    let r1 = r0.add(H / 2);
+                    for p in 0..4 {
+                        let v0 = vld1q_s8(r0.add(p * 16));
+                        lo[2 * p] = vsubq_s16(lo[2 * p], vmovl_s8(vget_low_s8(v0)));
+                        lo[2 * p + 1] = vsubq_s16(lo[2 * p + 1], vmovl_high_s8(v0));
+                        let v1 = vld1q_s8(r1.add(p * 16));
+                        hi[2 * p] = vsubq_s16(hi[2 * p], vmovl_s8(vget_low_s8(v1)));
+                        hi[2 * p + 1] = vsubq_s16(hi[2 * p + 1], vmovl_high_s8(v1));
+                    }
+                }
+                for &row in added[half] {
+                    let r0 = weights_ptr.add(row as usize * H + tile);
+                    let r1 = r0.add(H / 2);
+                    for p in 0..4 {
+                        let v0 = vld1q_s8(r0.add(p * 16));
+                        lo[2 * p] = vaddq_s16(lo[2 * p], vmovl_s8(vget_low_s8(v0)));
+                        lo[2 * p + 1] = vaddq_s16(lo[2 * p + 1], vmovl_high_s8(v0));
+                        let v1 = vld1q_s8(r1.add(p * 16));
+                        hi[2 * p] = vaddq_s16(hi[2 * p], vmovl_s8(vget_low_s8(v1)));
+                        hi[2 * p + 1] = vaddq_s16(hi[2 * p + 1], vmovl_high_s8(v1));
+                    }
+                }
+                for g in 0..2 {
+                    let i = g * 4;
+                    let prod = |k: usize| {
+                        let p = vmull_u8(vqmovun_s16(lo[k]), vqmovun_s16(hi[k]));
+                        vshr_n_u8::<1>(vshrn_n_u16::<8>(p))
+                    };
+                    let q0 = vcombine_u8(prod(i), prod(i + 1));
+                    let q1 = vcombine_u8(prod(i + 2), prod(i + 3));
+                    let group = base_group + tile / 32 + g;
+                    let dst = values_ptr.add(group * 32);
+                    vst1q_u8(dst, q0);
+                    vst1q_u8(dst.add(16), q1);
+                    let first = vreinterpretq_u32_u8(q0);
+                    let second = vreinterpretq_u32_u8(q1);
+                    let bits = vorrq_u32(
+                        vandq_u32(vtstq_u32(first, first), low_mask),
+                        vandq_u32(vtstq_u32(second, second), high_mask),
+                    );
+                    let byte = vaddvq_u32(bits) as usize;
+                    let base = vdup_n_u16((group * 8) as u16);
+                    for (parity, count) in counts.iter_mut().enumerate() {
+                        let indices = vadd_u16(vld1_u16(SET_BITS[byte][parity].as_ptr()), base);
+                        vst1_u16(out.chunks[parity].as_mut_ptr().add(*count), indices);
+                        *count += usize::from(SET_COUNTS[byte][parity]);
+                    }
+                }
+            }
+        }
+    }
+    out.counts = counts;
+}
+
+/// Pairwise clipped products of one combined first-layer array (`H` values a
+/// side), where piece-square and attack sums are already merged.
+fn products_single<const H: usize>(values: &[i16; H], output: &mut [u8; INPUTS / 2]) {
+    const { assert!(H.is_multiple_of(64) && H <= INPUTS) };
+    #[cfg(target_arch = "aarch64")]
+    products_single_neon(values, output);
+    #[cfg(target_feature = "simd128")]
+    simd128::products_single(values, output);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2.
+        unsafe { avx2::products_single(values, output) };
+        return;
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "simd128")))]
+    products_single_portable(values, output);
+}
+
+#[cfg(target_arch = "aarch64")]
+fn products_single_neon<const H: usize>(values: &[i16; H], output: &mut [u8; INPUTS / 2]) {
+    use std::arch::aarch64::{vld1q_s16, vmull_u8, vqmovun_s16, vshr_n_u8, vshrn_n_u16, vst1_u8};
+    // SAFETY: every aarch64 processor has NEON. The loads read eight values
+    // inside `values` at `at` and `at + H / 2`, and the store writes eight
+    // bytes inside `output`, whose places are no fewer.
+    unsafe {
+        let values = values.as_ptr();
+        let value = |at: usize| vqmovun_s16(vld1q_s16(values.add(at)));
+        for at in (0..H / 2).step_by(8) {
+            let product = vmull_u8(value(at), value(at + H / 2));
+            let halved = vshr_n_u8::<1>(vshrn_n_u16::<8>(product));
+            vst1_u8(output.as_mut_ptr().add(at), halved);
+        }
+    }
+}
+
+#[cfg_attr(
+    any(target_arch = "aarch64", target_feature = "simd128"),
+    allow(dead_code)
+)]
+fn products_single_portable<const H: usize>(values: &[i16; H], output: &mut [u8; INPUTS / 2]) {
+    let value = |index: usize| values[index].clamp(0, 255) as u32;
+    for (index, output) in output[..H / 2].iter_mut().enumerate() {
+        *output = (value(index) * value(index + H / 2) / 512) as u8;
+    }
+}
+
 /// The first dense layer, over the first layer's nonzero chunks only: a
 /// chunk of zeros adds nothing to any output.
 #[inline]
@@ -1760,10 +2296,10 @@ unsafe fn first_layer_dotprod(weights: &[i8], transformed: &Transformed, sums: &
     // four outputs each.
     let products = |totals: &mut [int32x4_t; FC0 / 4], chunk: u16| {
         let chunk = usize::from(chunk);
-        assert!(chunk < CHUNKS);
-        // SAFETY: the chunk is below CHUNKS, so the loads read 4 bytes
-        // inside `values`, aligned since `values` is aligned to 64 bytes,
-        // and 128 inside `weights`.
+        debug_assert!(chunk < CHUNKS);
+        // SAFETY: `Transformed::nonzero()` only yields chunk indices below
+        // `CHUNKS`, so the loads read 4 bytes inside `values` (aligned since
+        // `values` is 64-byte aligned) and 128 inside `weights`.
         unsafe {
             let inputs = transformed.values.as_ptr().add(chunk * 4).cast();
             let x = vreinterpretq_s8_u32(vld1q_dup_u32(inputs));
@@ -1829,27 +2365,102 @@ fn later_layers_portable(stack: &Stack, sums: &[i32; FC0]) -> i32 {
     later_layers_with(stack, sums, dot)
 }
 
-/// `later_layers` with the dot-product instruction: sixteen inputs in one.
-/// Inputs are at most 127, so they read as signed bytes.
+/// Both activations of 32 `i32` sums into 64 bytes on NEON: `squared` first,
+/// then `clipped` (`BITS` = 7 or 6, `SQ_SHIFT` = `2 * BITS + 7` = 21 or 19).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn activations_neon<const BITS: i32, const SQ_SHIFT: i32>(
+    sums: &[i32; FC0],
+    output: &mut [u8],
+) {
+    use std::arch::aarch64::{
+        vcombine_u16, vdup_n_u8, vget_low_u16, vld1q_s32, vmin_u8, vmull_high_u16, vmull_u16,
+        vqabsq_s16, vqmovn_high_s32, vqmovn_s32, vqmovn_u16, vqmovn_u32, vqmovun_s16,
+        vreinterpretq_u16_s16, vshrq_n_s32, vshrq_n_u32, vst1_u8,
+    };
+    let sums_ptr = sums.as_ptr();
+    let out_ptr = output.as_mut_ptr();
+    // SAFETY: `sums` has 32 elements and `output` has 64 bytes.
+    unsafe {
+        let cap = vdup_n_u8(127);
+        for eight in (0..FC0).step_by(8) {
+            let s0 = vld1q_s32(sums_ptr.add(eight));
+            let s1 = vld1q_s32(sums_ptr.add(eight + 4));
+            let w16 = vqmovn_high_s32(vqmovn_s32(s0), s1);
+            let u16 = vreinterpretq_u16_s16(vqabsq_s16(w16));
+            let sq_lo = vqmovn_u32(vshrq_n_u32::<SQ_SHIFT>(vmull_u16(
+                vget_low_u16(u16),
+                vget_low_u16(u16),
+            )));
+            let sq_hi = vqmovn_u32(vshrq_n_u32::<SQ_SHIFT>(vmull_high_u16(u16, u16)));
+            let sq8 = vmin_u8(vqmovn_u16(vcombine_u16(sq_lo, sq_hi)), cap);
+            vst1_u8(out_ptr.add(eight), sq8);
+
+            let c0 = vshrq_n_s32::<BITS>(s0);
+            let c1 = vshrq_n_s32::<BITS>(s1);
+            let c16 = vqmovn_high_s32(vqmovn_s32(c0), c1);
+            let c8 = vmin_u8(vqmovun_s16(c16), cap);
+            vst1_u8(out_ptr.add(FC0 + eight), c8);
+        }
+    }
+}
+
+/// `later_layers` with the dot-product instruction: vectorized activations,
+/// 4-row unrolled `fc1` reusing the loaded 64-byte input vector, and 2-way
+/// unrolled `fc2`. Inputs are at most 127, so they read as signed bytes.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
+#[inline]
 unsafe fn later_layers_dotprod(stack: &Stack, sums: &[i32; FC0]) -> i32 {
-    use std::arch::aarch64::{vaddvq_s32, vdotq_s32, vdupq_n_s32, vld1q_s8};
-    later_layers_with(stack, sums, |weights, inputs| {
-        assert!(weights.len() == inputs.len() && weights.len().is_multiple_of(16));
-        let mut total = vdupq_n_s32(0);
-        for at in (0..weights.len()).step_by(16) {
-            // SAFETY: sixteen bytes from `at` lie inside both.
-            total = unsafe {
-                vdotq_s32(
-                    total,
-                    vld1q_s8(weights.as_ptr().add(at)),
-                    vld1q_s8(inputs.as_ptr().add(at).cast()),
-                )
-            };
+    use std::arch::aarch64::{
+        vaddq_s32, vaddvq_s32, vdotq_s32, vdupq_n_s32, vld1q_s8, vld1q_s32, vpaddq_s32, vst1q_s32,
+    };
+    assert_eq!(stack.w1.len(), FC1 * 2 * FC0);
+    let mut inputs = [0u8; LAST];
+    let mut second = [0i32; FC1];
+    // SAFETY: `inputs` has `LAST` (128) bytes, `second` and `b1` have `FC1`
+    // (32) elements, and `w1` has `FC1 * 64` bytes.
+    let output = unsafe {
+        activations_neon::<7, 21>(sums, &mut inputs[..2 * FC0]);
+        let in_ptr = inputs.as_ptr().cast::<i8>();
+        let x0 = vld1q_s8(in_ptr);
+        let x1 = vld1q_s8(in_ptr.add(16));
+        let x2 = vld1q_s8(in_ptr.add(32));
+        let x3 = vld1q_s8(in_ptr.add(48));
+        let zero = vdupq_n_s32(0);
+        for four in 0..FC1 / 4 {
+            let rows = stack.w1.as_ptr().add(four * 4 * 2 * FC0);
+            let mut t = [zero; 4];
+            for (r, acc) in t.iter_mut().enumerate() {
+                let row = rows.add(r * 2 * FC0);
+                let mut s = vdotq_s32(zero, vld1q_s8(row), x0);
+                s = vdotq_s32(s, vld1q_s8(row.add(16)), x1);
+                s = vdotq_s32(s, vld1q_s8(row.add(32)), x2);
+                *acc = vdotq_s32(s, vld1q_s8(row.add(48)), x3);
+            }
+            let p01 = vpaddq_s32(t[0], t[1]);
+            let p23 = vpaddq_s32(t[2], t[3]);
+            let summed = vpaddq_s32(p01, p23);
+            let bias = vld1q_s32(stack.b1.as_ptr().add(four * 4));
+            vst1q_s32(second.as_mut_ptr().add(four * 4), vaddq_s32(summed, bias));
         }
-        vaddvq_s32(total)
-    })
+        activations_neon::<6, 19>(&second, &mut inputs[2 * FC0..]);
+        let w2 = stack.w2.as_ptr();
+        let mut t0 = vdotq_s32(zero, vld1q_s8(w2), x0);
+        let mut t1 = vdotq_s32(zero, vld1q_s8(w2.add(16)), x1);
+        t0 = vdotq_s32(t0, vld1q_s8(w2.add(32)), x2);
+        t1 = vdotq_s32(t1, vld1q_s8(w2.add(48)), x3);
+        t0 = vdotq_s32(t0, vld1q_s8(w2.add(64)), vld1q_s8(in_ptr.add(64)));
+        t1 = vdotq_s32(t1, vld1q_s8(w2.add(80)), vld1q_s8(in_ptr.add(80)));
+        t0 = vdotq_s32(t0, vld1q_s8(w2.add(96)), vld1q_s8(in_ptr.add(96)));
+        t1 = vdotq_s32(t1, vld1q_s8(w2.add(112)), vld1q_s8(in_ptr.add(112)));
+        vaddvq_s32(vaddq_s32(t0, t1))
+    };
+    stack
+        .b2
+        .wrapping_add(output)
+        .wrapping_add(sums[FC0 - 2])
+        .wrapping_sub(sums[FC0 - 1])
 }
 
 /// `later_layers` with the sum `dot` gives of weights times inputs, of 64
@@ -1898,18 +2509,21 @@ fn squared(sum: i32, bits: u32) -> u8 {
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use std::arch::x86_64::{
-        __m256i, _mm_add_epi32, _mm_cvtsi32_si128, _mm_cvtsi128_si32, _mm_loadu_si128,
-        _mm_shuffle_epi32, _mm_storeu_si128, _mm256_add_epi16, _mm256_add_epi32,
-        _mm256_castsi256_si128, _mm256_cvtepi8_epi16, _mm256_extracti128_si256, _mm256_hadd_epi32,
-        _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_max_epi8,
-        _mm256_max_epi16, _mm256_min_epi16, _mm256_mulhi_epi16, _mm256_packs_epi16,
-        _mm256_packs_epi32, _mm256_packus_epi16, _mm256_permute4x64_epi64,
-        _mm256_permutevar8x32_epi32, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi32,
-        _mm256_setzero_si256, _mm256_slli_epi16, _mm256_sra_epi32, _mm256_srl_epi16,
-        _mm256_storeu_si256, _mm256_sub_epi16,
+        __m256i, _mm_add_epi16, _mm_add_epi32, _mm_cvtsi32_si128, _mm_cvtsi128_si32,
+        _mm_loadl_epi64, _mm_loadu_si128, _mm_set1_epi16, _mm_shuffle_epi32, _mm_storel_epi64,
+        _mm_storeu_si128, _mm256_add_epi16, _mm256_add_epi32, _mm256_castsi256_ps,
+        _mm256_castsi256_si128, _mm256_cmpeq_epi32, _mm256_cvtepi8_epi16, _mm256_extracti128_si256,
+        _mm256_hadd_epi32, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
+        _mm256_max_epi8, _mm256_max_epi16, _mm256_min_epi16, _mm256_movemask_ps,
+        _mm256_mulhi_epi16, _mm256_packs_epi16, _mm256_packs_epi32, _mm256_packus_epi16,
+        _mm256_permute4x64_epi64, _mm256_permutevar8x32_epi32, _mm256_set1_epi16,
+        _mm256_set1_epi32, _mm256_setr_epi32, _mm256_setzero_si256, _mm256_slli_epi16,
+        _mm256_sra_epi32, _mm256_srl_epi16, _mm256_storeu_si256, _mm256_sub_epi16,
     };
 
-    use super::{CHUNKS, FC0, FC1, INPUTS, LAST, Stack, Transformed, WEIGHT_SCALE_BITS};
+    use super::{
+        CHUNKS, FC0, FC1, INPUTS, LAST, SET_BITS, SET_COUNTS, Stack, Transformed, WEIGHT_SCALE_BITS,
+    };
 
     /// Sixteen weights as values.
     ///
@@ -1957,6 +2571,80 @@ mod avx2 {
         }
     }
 
+    /// Fused `change_rows` + `products_single` + `Transformed::list_half`,
+    /// 64 outputs (4 low + 4 high `ymm` registers) at a time.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX2, and every row must lie inside `weights`.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn change_and_transform<const H: usize>(
+        weights: &[i8],
+        from: [&[i16; H]; 2],
+        removed: [&[u32]; 2],
+        added: [&[u32]; 2],
+        out: &mut Transformed,
+    ) {
+        let (floor, ceiling) = (_mm256_setzero_si256(), _mm256_set1_epi16(255));
+        let weights_ptr = weights.as_ptr();
+        let values_ptr = out.values.as_mut_ptr();
+        let mut counts = [0usize; 2];
+        // SAFETY: caller keeps every row inside `weights`; `tile` stays below
+        // `H / 2 <= INPUTS / 2`; and `group` stays below `INPUTS / 32`.
+        unsafe {
+            for half in 0..2 {
+                let from_ptr = from[half].as_ptr();
+                let base_group = half * (INPUTS / 64);
+                for tile in (0..H / 2).step_by(64) {
+                    let mut lo = [_mm256_loadu_si256(from_ptr.add(tile).cast()); 4];
+                    let mut hi = [_mm256_loadu_si256(from_ptr.add(tile + H / 2).cast()); 4];
+                    for r in 1..4 {
+                        lo[r] = _mm256_loadu_si256(from_ptr.add(tile + r * 16).cast());
+                        hi[r] = _mm256_loadu_si256(from_ptr.add(tile + H / 2 + r * 16).cast());
+                    }
+                    for &row in removed[half] {
+                        let r0 = weights_ptr.add(row as usize * H + tile);
+                        let r1 = r0.add(H / 2);
+                        for r in 0..4 {
+                            lo[r] = _mm256_sub_epi16(lo[r], widened(r0.add(r * 16)));
+                            hi[r] = _mm256_sub_epi16(hi[r], widened(r1.add(r * 16)));
+                        }
+                    }
+                    for &row in added[half] {
+                        let r0 = weights_ptr.add(row as usize * H + tile);
+                        let r1 = r0.add(H / 2);
+                        for r in 0..4 {
+                            lo[r] = _mm256_add_epi16(lo[r], widened(r0.add(r * 16)));
+                            hi[r] = _mm256_add_epi16(hi[r], widened(r1.add(r * 16)));
+                        }
+                    }
+                    for g in 0..2 {
+                        let i = g * 2;
+                        let prod = |k: usize| {
+                            let l = _mm256_min_epi16(_mm256_max_epi16(lo[k], floor), ceiling);
+                            let h = _mm256_min_epi16(_mm256_max_epi16(hi[k], floor), ceiling);
+                            _mm256_mulhi_epi16(_mm256_slli_epi16::<7>(l), h)
+                        };
+                        let packed = _mm256_packus_epi16(prod(i), prod(i + 1));
+                        let ordered = _mm256_permute4x64_epi64::<0b11_01_10_00>(packed);
+                        let group = base_group + tile / 32 + g;
+                        _mm256_storeu_si256(values_ptr.add(group * 32).cast(), ordered);
+                        let zeros = _mm256_cmpeq_epi32(ordered, floor);
+                        let byte = !_mm256_movemask_ps(_mm256_castsi256_ps(zeros)) as usize & 0xff;
+                        let base = _mm_set1_epi16((group * 8) as i16);
+                        for (parity, count) in counts.iter_mut().enumerate() {
+                            let bits = _mm_loadl_epi64(SET_BITS[byte][parity].as_ptr().cast());
+                            let at = out.chunks[parity].as_mut_ptr().add(*count);
+                            _mm_storel_epi64(at.cast(), _mm_add_epi16(bits, base));
+                            *count += usize::from(SET_COUNTS[byte][parity]);
+                        }
+                    }
+                }
+            }
+        }
+        out.counts = counts;
+    }
+
     /// `products`, 32 outputs at a time: a value times 128 times its pair,
     /// both clipped, has the product over 512 in its high 16 bits.
     ///
@@ -1996,6 +2684,37 @@ mod avx2 {
         }
     }
 
+    /// `products_single`, 32 outputs at a time, without adding a second array.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn products_single<const H: usize>(
+        values: &[i16; H],
+        output: &mut [u8; INPUTS / 2],
+    ) {
+        let (floor, ceiling) = (_mm256_setzero_si256(), _mm256_set1_epi16(255));
+        let values = values.as_ptr();
+        // SAFETY: the loads read 16 values inside `values`, from an index
+        // below H / 2 or one H / 2 on, and the store writes 32 bytes inside
+        // `output`, whose places are no fewer.
+        unsafe {
+            let value = |at: usize| {
+                let v = _mm256_loadu_si256(values.add(at).cast());
+                _mm256_min_epi16(_mm256_max_epi16(v, floor), ceiling)
+            };
+            let product = |at: usize| {
+                _mm256_mulhi_epi16(_mm256_slli_epi16::<7>(value(at)), value(at + H / 2))
+            };
+            for at in (0..H / 2).step_by(32) {
+                let packed = _mm256_packus_epi16(product(at), product(at + 16));
+                let ordered = _mm256_permute4x64_epi64::<0b11_01_10_00>(packed);
+                _mm256_storeu_si256(output.as_mut_ptr().add(at).cast(), ordered);
+            }
+        }
+    }
+
     /// `first_layer`: each nonzero chunk's four inputs, repeated, against its
     /// 32 outputs' weights, eight outputs a register, the even chunks and the
     /// odd ones into separate sums, so that they need not wait on each other.
@@ -2017,9 +2736,10 @@ mod avx2 {
         // the pairs in fours.
         let products = |totals: &mut [__m256i; FC0 / 8], chunk: u16| {
             let chunk = usize::from(chunk);
-            assert!(chunk < CHUNKS);
-            // SAFETY: the chunk is below CHUNKS, so the loads read 4 bytes
-            // inside `values` and 128 inside `weights`.
+            debug_assert!(chunk < CHUNKS);
+            // SAFETY: `Transformed::nonzero()` only yields chunk indices below
+            // `CHUNKS`, so the loads read 4 bytes inside `values` and 128 inside
+            // `weights`.
             unsafe {
                 let inputs = transformed.values.as_ptr().add(chunk * 4).cast::<i32>();
                 let x = _mm256_set1_epi32(inputs.read_unaligned());
@@ -2208,10 +2928,30 @@ mod simd128 {
         }
     }
 
+    /// `products_single`, 16 outputs at a time, without adding a second array.
+    pub fn products_single<const H: usize>(values: &[i16; H], output: &mut [u8; INPUTS / 2]) {
+        let (floor, ceiling) = (i16x8_splat(0), i16x8_splat(255));
+        let values = values.as_ptr();
+        // SAFETY: the loads read eight values inside `values`, from an index
+        // below H / 2 or one H / 2 on, and the store writes sixteen bytes
+        // inside `output`, whose places are no fewer.
+        unsafe {
+            let value = |at: usize| {
+                let v = v128_load(values.add(at).cast());
+                i16x8_min(i16x8_max(v, floor), ceiling)
+            };
+            let product = |at: usize| u16x8_shr(i16x8_mul(value(at), value(at + H / 2)), 9);
+            for at in (0..H / 2).step_by(16) {
+                let bytes = u8x16_narrow_i16x8(product(at), product(at + 8));
+                v128_store(output.as_mut_ptr().add(at).cast(), bytes);
+            }
+        }
+    }
+
     /// `first_layer`: each nonzero chunk's four inputs, widened to 16 bits
-    /// and repeated, against its 32 outputs' weights, four outputs in each of
-    /// eight registers' pairs; an output's two half sums are added at the
-    /// end.
+    /// and repeated, against its 32 outputs' weights in two passes of 16
+    /// outputs (eight accumulator registers at a time, four pairs); each
+    /// output's two half sums are added at the end of its pass.
     #[cfg(not(target_feature = "relaxed-simd"))]
     pub fn first_layer(weights: &[i8], transformed: &Transformed, sums: &mut [i32; FC0]) {
         use std::arch::wasm32::{
@@ -2219,33 +2959,40 @@ mod simd128 {
             u16x8_extend_low_u8x16,
         };
         assert_eq!(weights.len(), CHUNKS * FC0 * 4);
-        let [even, odd] = transformed.nonzero();
-        let mut totals = [[i32x4_splat(0); 2]; FC0 / 4];
-        for &chunk in even.iter().chain(odd) {
-            let chunk = usize::from(chunk);
-            assert!(chunk < CHUNKS);
-            // SAFETY: the chunk is below CHUNKS, so its four inputs lie inside
-            // `values` and its 128 weights inside `weights`.
-            unsafe {
-                let inputs = v128_load32_splat(transformed.values.as_ptr().add(chunk * 4).cast());
-                let x = u16x8_extend_low_u8x16(inputs);
-                let rows = weights.as_ptr().add(chunk * FC0 * 4);
-                for (row, [low, high]) in totals.iter_mut().enumerate() {
-                    let w = v128_load(rows.add(row * 16).cast());
-                    *low = i32x4_add(*low, i32x4_dot_i16x8(i16x8_extend_low_i8x16(w), x));
-                    *high = i32x4_add(*high, i32x4_dot_i16x8(i16x8_extend_high_i8x16(w), x));
+        let lists = transformed.nonzero();
+        for base_row in [0usize, FC0 / 8] {
+            let mut totals = [[i32x4_splat(0); 2]; FC0 / 8];
+            for list in lists {
+                for &chunk in list {
+                    let chunk = usize::from(chunk);
+                    debug_assert!(chunk < CHUNKS);
+                    // SAFETY: `Transformed::nonzero()` only yields chunk indices
+                    // below `CHUNKS`, so its four inputs lie inside `values` and
+                    // its 128 weights inside `weights`.
+                    unsafe {
+                        let inputs =
+                            v128_load32_splat(transformed.values.as_ptr().add(chunk * 4).cast());
+                        let x = u16x8_extend_low_u8x16(inputs);
+                        let rows = weights.as_ptr().add(chunk * FC0 * 4 + base_row * 16);
+                        for (row, [low, high]) in totals.iter_mut().enumerate() {
+                            let w = v128_load(rows.add(row * 16).cast());
+                            *low = i32x4_add(*low, i32x4_dot_i16x8(i16x8_extend_low_i8x16(w), x));
+                            *high =
+                                i32x4_add(*high, i32x4_dot_i16x8(i16x8_extend_high_i8x16(w), x));
+                        }
+                    }
                 }
             }
-        }
-        for (row, [low, high]) in totals.into_iter().enumerate() {
-            let sum = i32x4_add(
-                i32x4_shuffle::<0, 2, 4, 6>(low, high),
-                i32x4_shuffle::<1, 3, 5, 7>(low, high),
-            );
-            // SAFETY: `sums` has 32 values, four per row.
-            unsafe {
-                let at = sums.as_mut_ptr().add(row * 4).cast::<v128>();
-                v128_store(at, i32x4_add(v128_load(at), sum));
+            for (row, [low, high]) in totals.into_iter().enumerate() {
+                let sum = i32x4_add(
+                    i32x4_shuffle::<0, 2, 4, 6>(low, high),
+                    i32x4_shuffle::<1, 3, 5, 7>(low, high),
+                );
+                // SAFETY: `sums` has 32 values, four per row.
+                unsafe {
+                    let at = sums.as_mut_ptr().add((base_row + row) * 4).cast::<v128>();
+                    v128_store(at, i32x4_add(v128_load(at), sum));
+                }
             }
         }
     }
@@ -2267,9 +3014,10 @@ mod simd128 {
         // `totals`, four outputs each.
         let products = |totals: &mut [v128; FC0 / 4], chunk: u16| {
             let chunk = usize::from(chunk);
-            assert!(chunk < CHUNKS);
-            // SAFETY: the chunk is below CHUNKS, so its four inputs lie inside
-            // `values` and its 128 weights inside `weights`.
+            debug_assert!(chunk < CHUNKS);
+            // SAFETY: `Transformed::nonzero()` only yields chunk indices below
+            // `CHUNKS`, so its four inputs lie inside `values` and its 128
+            // weights inside `weights`.
             unsafe {
                 let x = v128_load32_splat(transformed.values.as_ptr().add(chunk * 4).cast());
                 let rows = weights.as_ptr().add(chunk * FC0 * 4);
@@ -2336,6 +3084,94 @@ impl Accumulator {
     }
 }
 
+/// Whether a value of a generated test network's first 512 is one of the three
+/// chunks in four whose bias keeps it below zero, so that its output is always
+/// zero.
+fn dead_test_lane(index: usize) -> bool {
+    index < FILE_HALF / 2 && !(index / 4).is_multiple_of(4)
+}
+
+/// A file of varifish's of generated weights: a first layer of `rows` rows
+/// under the hash `transformer`, after it a game's vectors under theirs, and
+/// `stacks` layer stacks of which every third is stored.
+pub(crate) fn file_with(
+    transformer: u32,
+    stacks: usize,
+    rows: usize,
+    vectors: Option<(u32, usize)>,
+) -> Vec<u8> {
+    let hash = transformer ^ vectors.map_or(0, |(hash, _)| hash);
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut file = Vec::with_capacity(140_000_000);
+    let u32s = |file: &mut Vec<u8>, values: &[u32]| {
+        for value in values {
+            file.extend_from_slice(&value.to_le_bytes());
+        }
+    };
+    let description = b"provari's test network";
+    u32s(
+        &mut file,
+        &[
+            VERSION,
+            hash ^ stack_hash(FILE_HALF) ^ TABLE_HASH,
+            description.len() as u32,
+        ],
+    );
+    file.extend_from_slice(description);
+    u32s(&mut file, &[TABLE_HASH, stacks as u32, stacks as u32 / 3]);
+    for stack in 0..stacks as u16 {
+        file.extend_from_slice(&(stack - stack % 3).to_le_bytes());
+    }
+    u32s(&mut file, &[transformer]);
+    for index in 0..FILE_HALF {
+        let bias = if dead_test_lane(index) {
+            -2000 - (next() % 500) as i16
+        } else {
+            64 + (next() % 192) as i16
+        };
+        file.extend_from_slice(&bias.to_le_bytes());
+    }
+    // Bytes shifted down, as signed ones, by `shift` bits.
+    let mut bytes = |file: &mut Vec<u8>, count: usize, shift: u32| {
+        for _ in 0..count.div_ceil(8) {
+            file.extend(
+                next()
+                    .to_le_bytes()
+                    .map(|byte| ((byte as i8) >> shift) as u8),
+            );
+        }
+        file.truncate(file.len() - (count.div_ceil(8) * 8 - count));
+    };
+    bytes(&mut file, rows * FILE_HALF, 3);
+    if let Some((hash, vectors)) = vectors {
+        u32s(&mut file, &[hash]);
+        bytes(&mut file, 2 * vectors * FILE_HALF, 0);
+        for value in file.rchunks_exact_mut(2).take(vectors * FILE_HALF) {
+            let bits = u16::from_le_bytes([value[0], value[1]]);
+            value.copy_from_slice(&((bits % 129) as i16 - 64).to_le_bytes());
+        }
+    }
+    for _ in 0..stacks / 3 {
+        file.extend_from_slice(&stack_hash(FILE_HALF).to_le_bytes());
+        // Each layer's biases, within 4096 of zero, then its weights.
+        for (outputs, inputs, shift) in [(FC0, FILE_HALF, 2), (FC1, 2 * FC0, 3), (1, LAST, 0)] {
+            bytes(&mut file, 4 * outputs, 0);
+            for bias in file.rchunks_exact_mut(4).take(outputs) {
+                let bits = u32::from_le_bytes([bias[0], bias[1], bias[2], bias[3]]);
+                bias.copy_from_slice(&((bits % 8193) as i32 - 4096).to_le_bytes());
+            }
+            bytes(&mut file, outputs * inputs, shift);
+        }
+    }
+    file
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::OnceLock;
@@ -2365,94 +3201,11 @@ pub(crate) mod tests {
         file_with(transformer, K::STACKS, rows, vectors)
     }
 
-    /// A file of varifish's of generated weights: a first layer of `rows`
-    /// rows under the hash `transformer`, after it a game's vectors under
-    /// theirs, and `stacks` layer stacks of which every third is stored.
-    pub(crate) fn file_with(
-        transformer: u32,
-        stacks: usize,
-        rows: usize,
-        vectors: Option<(u32, usize)>,
-    ) -> Vec<u8> {
-        let hash = transformer ^ vectors.map_or(0, |(hash, _)| hash);
-        let mut random = Random(0x9e37_79b9_7f4a_7c15);
-        let mut file = Vec::with_capacity(140_000_000);
-        let u32s = |file: &mut Vec<u8>, values: &[u32]| {
-            for value in values {
-                file.extend_from_slice(&value.to_le_bytes());
-            }
-        };
-        let description = b"provari's test network";
-        u32s(
-            &mut file,
-            &[
-                VERSION,
-                hash ^ stack_hash(FILE_HALF) ^ TABLE_HASH,
-                description.len() as u32,
-            ],
-        );
-        file.extend_from_slice(description);
-        u32s(&mut file, &[TABLE_HASH, stacks as u32, stacks as u32 / 3]);
-        for stack in 0..stacks as u16 {
-            file.extend_from_slice(&(stack - stack % 3).to_le_bytes());
-        }
-        u32s(&mut file, &[transformer]);
-        for index in 0..FILE_HALF {
-            let dead = dead(index);
-            let bias = if dead {
-                -2000 - (random.next() % 500) as i16
-            } else {
-                64 + (random.next() % 192) as i16
-            };
-            file.extend_from_slice(&bias.to_le_bytes());
-        }
-        // Bytes shifted down, as signed ones, by `shift` bits.
-        let mut bytes = |file: &mut Vec<u8>, count: usize, shift: u32| {
-            for _ in 0..count.div_ceil(8) {
-                file.extend(
-                    random
-                        .next()
-                        .to_le_bytes()
-                        .map(|byte| ((byte as i8) >> shift) as u8),
-                );
-            }
-            file.truncate(file.len() - (count.div_ceil(8) * 8 - count));
-        };
-        bytes(&mut file, rows * FILE_HALF, 3);
-        if let Some((hash, vectors)) = vectors {
-            u32s(&mut file, &[hash]);
-            bytes(&mut file, 2 * vectors * FILE_HALF, 0);
-            for value in file.rchunks_exact_mut(2).take(vectors * FILE_HALF) {
-                let bits = u16::from_le_bytes([value[0], value[1]]);
-                value.copy_from_slice(&((bits % 129) as i16 - 64).to_le_bytes());
-            }
-        }
-        for _ in 0..stacks / 3 {
-            file.extend_from_slice(&stack_hash(FILE_HALF).to_le_bytes());
-            // Each layer's biases, within 4096 of zero, then its weights.
-            for (outputs, inputs, shift) in [(FC0, FILE_HALF, 2), (FC1, 2 * FC0, 3), (1, LAST, 0)] {
-                bytes(&mut file, 4 * outputs, 0);
-                for bias in file.rchunks_exact_mut(4).take(outputs) {
-                    let bits = u32::from_le_bytes([bias[0], bias[1], bias[2], bias[3]]);
-                    bias.copy_from_slice(&((bits % 8193) as i32 - 4096).to_le_bytes());
-                }
-                bytes(&mut file, outputs * inputs, shift);
-            }
-        }
-        file
-    }
-
-    /// Whether a value of the test network's first 512 is one of the three
-    /// chunks in four whose bias keeps it below zero, so that its output is
-    /// always zero.
-    fn dead(index: usize) -> bool {
-        index < FILE_HALF / 2 && !(index / 4).is_multiple_of(4)
-    }
-
     /// The outputs the test network keeps: the 128 that are not always
     /// zero, then 128 that are.
     fn kept() -> Vec<usize> {
-        let (live, dead): (Vec<usize>, Vec<usize>) = (0..FILE_HALF / 2).partition(|&o| !dead(o));
+        let (live, dead): (Vec<usize>, Vec<usize>) =
+            (0..FILE_HALF / 2).partition(|&o| !dead_test_lane(o));
         live.into_iter().chain(dead).take(HALF / 2).collect()
     }
 
@@ -2627,6 +3380,18 @@ pub(crate) mod tests {
         assert!(Network::<Standard, FILE_HALF>::from_bytes(&file).is_err());
         assert!(Network::<Atom, FILE_HALF>::from_bytes(&file).is_err());
         assert!(Network::<K, FILE_HALF>::from_bytes(&file_of::<Standard>()).is_err());
+    }
+
+    #[test]
+    fn three_check_stacks_cover_every_board_size() {
+        // Both queens and three checks each select the last stack of a band.
+        for pieces in 1..=64 {
+            let stack = ThreeChecks::stack(pieces, [true; 2], &[3; 2], Color::White);
+            assert!(stack < ThreeChecks::STACKS, "{pieces} pieces");
+            if pieces >= 25 {
+                assert_eq!(stack, ThreeChecks::STACKS - 1, "{pieces} pieces");
+            }
+        }
     }
 
     #[test]
@@ -3206,6 +3971,8 @@ pub(crate) mod tests {
     #[test]
     fn kernels_as_portable() {
         let mut random = Random(0x2545_f491_4f6c_dd1d);
+        first_layer_kernels::<256>(&mut random);
+        first_layer_kernels::<384>(&mut random);
         first_layer_kernels::<HALF>(&mut random);
         first_layer_kernels::<FILE_HALF>(&mut random);
         dense_kernels(&mut random);
@@ -3216,6 +3983,7 @@ pub(crate) mod tests {
         let weights: Vec<i8> = (0..rows * H).map(|_| random.next() as i8).collect();
         for trial in 0..300 {
             let from: [i16; H] = std::array::from_fn(|_| random.next() as i16);
+            let from_other: [i16; H] = std::array::from_fn(|_| random.next() as i16);
             let mut list = |most: u64| -> Vec<u32> {
                 let count = random.next() % (most + 1);
                 (0..count)
@@ -3223,10 +3991,50 @@ pub(crate) mod tests {
                     .collect()
             };
             let (removed, added) = (list(trial % 50), list(trial % 70));
+            let (rem_other, add_other) = (list(trial % 40), list(trial % 40));
             let (mut vector, mut plain) = ([0; H], [0; H]);
-            change_rows(&weights, &from, &mut vector, &removed, &added);
+            // SAFETY: `removed` and `added` only contain row indices below `rows`.
+            unsafe { change_rows(&weights, &from, &mut vector, &removed, &added) };
             change_rows_portable(&weights, &from, &mut plain, &removed, &added);
             assert_eq!(vector, plain, "trial {trial}");
+
+            // Fused `change_and_transform` matches `change_rows` + `transform_single`
+            // (active values and nonzero chunk lists) even from a dirty buffer.
+            let mut plain_other = [0; H];
+            change_rows_portable(
+                &weights,
+                &from_other,
+                &mut plain_other,
+                &rem_other,
+                &add_other,
+            );
+            let mut expected = Transformed::default();
+            transform_single([&plain, &plain_other], &mut expected);
+            let mut fused = Transformed {
+                values: [0x5a; INPUTS],
+                ..Default::default()
+            };
+            // SAFETY: all row indices are below `rows`.
+            unsafe {
+                change_and_transform(
+                    &weights,
+                    [&from, &from_other],
+                    [&removed, &rem_other],
+                    [&added, &add_other],
+                    &mut fused,
+                );
+            }
+            assert_eq!(
+                fused.values[..H / 2],
+                expected.values[..H / 2],
+                "fused lo {trial}"
+            );
+            assert_eq!(
+                fused.values[INPUTS / 2..INPUTS / 2 + H / 2],
+                expected.values[INPUTS / 2..INPUTS / 2 + H / 2],
+                "fused hi {trial}"
+            );
+            assert_eq!(fused.nonzero(), expected.nonzero(), "fused chunks {trial}");
         }
         for trial in 0..2000 {
             // Sums around the clipped range, far from it, and wrapping.
@@ -3243,6 +4051,11 @@ pub(crate) mod tests {
             products_portable(&piece_squares, &threats, &mut plain);
             assert_eq!(vector, plain, "trial {trial}");
             assert!(plain[H / 2..].iter().all(|&place| place == 7));
+            let (mut single_vec, mut single_plain) = ([7; INPUTS / 2], [7; INPUTS / 2]);
+            products_single(&piece_squares, &mut single_vec);
+            products_single_portable(&piece_squares, &mut single_plain);
+            assert_eq!(single_vec, single_plain, "single trial {trial}");
+            assert!(single_plain[H / 2..].iter().all(|&place| place == 7));
         }
     }
 
@@ -3282,6 +4095,34 @@ pub(crate) mod tests {
                 "trial {trial}"
             );
         }
+        // Boundary sums around saturation thresholds of `squared` and `clipped`.
+        const EDGES: [i32; 16] = [
+            i32::MIN,
+            -100_000,
+            -32_768,
+            -32_767,
+            -16_320,
+            -16_319,
+            -8_160,
+            -128,
+            -1,
+            0,
+            1,
+            127,
+            8_160,
+            16_319,
+            32_767,
+            i32::MAX,
+        ];
+        let mut edge_sums = [0i32; FC0];
+        for (i, slot) in edge_sums.iter_mut().enumerate() {
+            *slot = EDGES[i % EDGES.len()];
+        }
+        assert_eq!(
+            later_layers(&stack, &edge_sums),
+            later_layers_portable(&stack, &edge_sums),
+            "edge sums"
+        );
     }
 
     /// The stack of a position, by its pieces, queens, pawns and officers.
