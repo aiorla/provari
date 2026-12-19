@@ -22,10 +22,12 @@
 //! the flag's cache line from the other threads' caches, as a write does.
 
 use std::collections::TryReserveError;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// What the table knows about a position.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Known {
     Open {
         proof: u32,
@@ -108,8 +110,14 @@ impl Table {
     /// to share or not, unless its memory cannot be had.
     pub fn new(megabytes: usize, shared: bool) -> Result<Table, TryReserveError> {
         let clusters = (megabytes.saturating_mul(1 << 20) / size_of::<Cluster>()).max(1);
+        Table::with_clusters(clusters, shared)
+    }
+
+    /// A table of `clusters` clusters (clamped to the indexable range), for
+    /// threads to share or not, unless its memory cannot be had.
+    pub fn with_clusters(clusters: usize, shared: bool) -> Result<Table, TryReserveError> {
         // No more than `index` reaches, 2^32 (256 GB).
-        let clusters = clusters.min(usize::try_from(1u64 << 32).unwrap_or(usize::MAX));
+        let clusters = clusters.clamp(1, usize::try_from(1u64 << 32).unwrap_or(usize::MAX));
         let turn = if clusters.is_power_of_two() {
             clusters.trailing_zeros()
         } else {
@@ -125,6 +133,16 @@ impl Table {
             filtering: AtomicBool::new(true),
             shared,
         })
+    }
+
+    /// How many clusters the table holds.
+    pub fn clusters_len(&self) -> usize {
+        self.clusters.len()
+    }
+
+    /// Bytes taken by `clusters` clusters.
+    pub fn bytes_for_clusters(clusters: usize) -> usize {
+        clusters.saturating_mul(size_of::<Cluster>())
     }
 
     /// Forgets every entry, as a new table of the same size.
@@ -368,6 +386,145 @@ impl Table {
 
     fn cluster(&self, hash: u64) -> &Cluster {
         &self.clusters[self.index(hash)]
+    }
+
+    /// Bitmask of occupied slots in a cluster (`bit i` set when slot `i` holds
+    /// an entry).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cluster_mask(cluster: &Cluster) -> u8 {
+        let mut mask = 0u8;
+        for (bit, slot) in cluster.slots.iter().enumerate() {
+            if slot.head.load(Relaxed) != 0 || slot.tail.load(Relaxed) != 0 {
+                mask |= 1 << bit;
+            }
+        }
+        mask
+    }
+
+    /// Streams occupied slots in canonical (unmixed, little-endian) form as
+    /// dense cluster runs, terminated by a `(0, 0)` sentinel. Shared, only
+    /// while no other thread writes to the table.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn write_entries(&self, out: &mut impl Write) -> io::Result<()> {
+        let total = self.clusters.len();
+        let mut i = 0;
+        while i < total {
+            let start = i;
+            while i < total && Self::cluster_mask(&self.clusters[i]) == 0 {
+                i += 1;
+            }
+            let skip = (i - start) as u64;
+            if i == total {
+                break;
+            }
+            let run_start = i;
+            while i < total && Self::cluster_mask(&self.clusters[i]) != 0 {
+                i += 1;
+            }
+            let run = (i - run_start) as u64;
+            out.write_all(&skip.to_le_bytes())?;
+            out.write_all(&run.to_le_bytes())?;
+            for cluster in &self.clusters[run_start..i] {
+                let mut mask = 0u8;
+                let mut buf = [0u8; 1 + 4 * 16];
+                let mut pos = 1;
+                for (bit, slot) in cluster.slots.iter().enumerate() {
+                    let (mut head, tail) = (slot.head.load(Relaxed), slot.tail.load(Relaxed));
+                    if head == 0 && tail == 0 {
+                        continue;
+                    }
+                    if self.shared {
+                        head ^= u64::from(mix(tail));
+                    }
+                    mask |= 1 << bit;
+                    buf[pos..pos + 8].copy_from_slice(&head.to_le_bytes());
+                    buf[pos + 8..pos + 16].copy_from_slice(&tail.to_le_bytes());
+                    pos += 16;
+                }
+                buf[0] = mask;
+                out.write_all(&buf[..pos])?;
+            }
+        }
+        out.write_all(&0u64.to_le_bytes())?;
+        out.write_all(&0u64.to_le_bytes())
+    }
+
+    /// Reads canonical dense cluster runs written by `write_entries` into a
+    /// freshly allocated table (applying `mix` when `self.shared`), or skips
+    /// applying them while still validating the stream when `skip_apply` is
+    /// true. Leaves `filtering` false so the caller can rebuild or drop the
+    /// filter once `Proofs` are also loaded.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_entries(
+        &mut self,
+        input: &mut impl Read,
+        saved_clusters: usize,
+        skip_apply: bool,
+    ) -> Result<(), String> {
+        if !skip_apply && saved_clusters != self.clusters.len() {
+            return Err(format!(
+                "table size mismatch: checkpoint has {saved_clusters} clusters, expected {}",
+                self.clusters.len()
+            ));
+        }
+        let damaged = |error: io::Error| format!("damaged checkpoint table: {error}");
+        let mut index = 0usize;
+        let mut pair = [0u8; 16];
+        loop {
+            input.read_exact(&mut pair).map_err(damaged)?;
+            let skip = u64::from_le_bytes(pair[0..8].try_into().unwrap());
+            let run = u64::from_le_bytes(pair[8..16].try_into().unwrap());
+            if run == 0 {
+                if skip != 0 {
+                    return Err("damaged checkpoint table: invalid sentinel".into());
+                }
+                break;
+            }
+            let skip =
+                usize::try_from(skip).map_err(|_| "damaged checkpoint table: skip overflow")?;
+            let run = usize::try_from(run).map_err(|_| "damaged checkpoint table: run overflow")?;
+            index = index
+                .checked_add(skip)
+                .ok_or("damaged checkpoint table: index overflow")?;
+            let end = index
+                .checked_add(run)
+                .ok_or("damaged checkpoint table: run exceeds table")?;
+            if end > saved_clusters {
+                return Err("damaged checkpoint table: cluster index out of range".into());
+            }
+            for cluster_idx in index..end {
+                let mut mask = [0u8; 1];
+                input.read_exact(&mut mask).map_err(damaged)?;
+                let mask = mask[0];
+                if mask == 0 || mask > 0x0f {
+                    return Err("damaged checkpoint table: invalid cluster mask".into());
+                }
+                let mut raw = [0u8; 16];
+                for bit in 0..4 {
+                    if mask & (1 << bit) == 0 {
+                        continue;
+                    }
+                    input.read_exact(&mut raw).map_err(damaged)?;
+                    let mut head = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                    let tail = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                    if head as u32 == 0 {
+                        return Err("damaged checkpoint table: zero check bits".into());
+                    }
+                    if !skip_apply {
+                        if self.shared {
+                            head ^= u64::from(mix(tail));
+                        }
+                        let slot = &self.clusters[cluster_idx].slots[bit];
+                        slot.head.store(head, Relaxed);
+                        slot.tail.store(tail, Relaxed);
+                    }
+                }
+            }
+            index = end;
+        }
+        *self.inserted.get_mut() = 0;
+        *self.filtering.get_mut() = false;
+        Ok(())
     }
 }
 
@@ -841,6 +998,91 @@ mod tests {
         assert!(table.filtering() && !table.filter_is_dense());
         for position in 4096..4096 + threads * each {
             assert!(table.may_hold(hash(position), true));
+        }
+    }
+
+    /// Entries stream out in canonical form and reload identically across both
+    /// single-threaded and shared tables, preserving open numbers, refutations
+    /// and mate hints.
+    #[test]
+    fn round_trips_entries_across_shared_modes() {
+        let entries = [
+            (
+                hash(7) | 0x0001_2345,
+                Known::Open {
+                    proof: 13,
+                    disproof: 29,
+                },
+                500,
+            ),
+            (
+                hash(8) | 0x0001_2345,
+                Known::Refuted {
+                    cycle: Some(42),
+                    from: 17,
+                },
+                9,
+            ),
+            (
+                hash(9) | 0x0001_2345,
+                Known::Refuted {
+                    cycle: None,
+                    from: 0,
+                },
+                0,
+            ),
+            (hash(10) | 0x0001_2345, Known::Mate(0x1234), 1),
+            (
+                hash(11) | 0xdead_beef,
+                Known::Open {
+                    proof: 1,
+                    disproof: 999,
+                },
+                123_456,
+            ),
+        ];
+        for saved_shared in [false, true] {
+            let src = Table::new(1, saved_shared).unwrap();
+            for &(h, known, work) in &entries {
+                src.put(h, known, work, true);
+            }
+            let mut bytes = Vec::new();
+            src.write_entries(&mut bytes).unwrap();
+            for loaded_shared in [false, true] {
+                let mut dst = Table::with_clusters(src.clusters_len(), loaded_shared).unwrap();
+                dst.read_entries(&mut &bytes[..], src.clusters_len(), false)
+                    .unwrap();
+                let filtering = dst.rebuild_filter(std::iter::empty(), 0);
+                assert!(filtering);
+                for &(h, expected, _) in &entries {
+                    let got = dst.get(h, filtering);
+                    match (got, expected) {
+                        (
+                            Some(Known::Open {
+                                proof: p1,
+                                disproof: d1,
+                            }),
+                            Known::Open {
+                                proof: p2,
+                                disproof: d2,
+                            },
+                        ) => assert_eq!((p1, d1), (p2, d2)),
+                        (
+                            Some(Known::Refuted {
+                                cycle: c1,
+                                from: f1,
+                            }),
+                            Known::Refuted {
+                                cycle: c2,
+                                from: f2,
+                            },
+                        ) => assert_eq!((c1, f1), (c2, f2)),
+                        (Some(Known::Mate(m1)), Known::Mate(m2)) => assert_eq!(m1, m2),
+                        other => panic!("mismatch for {saved_shared}->{loaded_shared}: {other:?}"),
+                    }
+                }
+                assert!(dst.get(hash(999), filtering).is_none());
+            }
         }
     }
 }

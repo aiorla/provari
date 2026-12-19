@@ -283,6 +283,21 @@ impl<S: Variant> Syzygy<S> {
         self.store.max_pieces as usize
     }
 
+    /// Maximum piece count at which these tables may terminate proof lines
+    /// under `--tablebase-wins`.
+    #[inline(always)]
+    pub fn proof_pieces(&self) -> u32 {
+        self.proof_pieces
+    }
+
+    /// Validates that every WDL table eligible to end proof lines under
+    /// `--tablebase-wins` opens and decodes cleanly, returning the canonical
+    /// SHA-256 hex digest of their sorted material keys (empty when none are
+    /// eligible).
+    pub fn wdl_fingerprint(&self) -> Result<String, String> {
+        self.store.wdl_fingerprint(self.proof_pieces)
+    }
+
     /// The highest piece count among the registered DTZ tables (`0` if none).
     #[inline(always)]
     pub fn max_dtz_pieces(&self) -> u32 {
@@ -572,8 +587,14 @@ impl<S: Variant> Syzygy<S> {
 
         let mut threats_found = false;
         if threats || pos.pieces() >= 6 {
+            let enemy = pos.pseudo_attacks(!us);
+            let skip_non_offers = (enemy & pos.by_color(us)).is_empty();
             for &m in pos.moves().as_slice() {
                 if pos.role_at(m.from()) != Some(Role::Pawn) {
+                    if skip_non_offers && !enemy.contains(m.to()) {
+                        debug_assert!(!pos.play(m).has_pseudo_capture());
+                        continue;
+                    }
                     let after = pos.play(m);
                     if after.has_pseudo_capture() {
                         let v_plus = if pos.by_color(us).count() == 1 {
@@ -860,6 +881,25 @@ impl<S: Variant> Syzygy<S> {
             bound.unwrap_or(0),
             S::MOVES_LOSE || tablebase_wins,
         )
+    }
+
+    /// Whether `pos` (already known to be a WDL win for the attacker) is
+    /// guaranteed by DTZ to win within the 50-move rule from `halfmoves`.
+    #[inline(always)]
+    pub(crate) fn can_playout_dtz<K: Kind>(
+        &self,
+        pos: &Position<K>,
+        key: u64,
+        wdl: Wdl,
+        attacking: bool,
+        halfmoves: u32,
+    ) -> bool {
+        halfmoves == 0
+            || self
+                .probe_dtz_bounds_cached(pos, key, Some(wdl))
+                .is_some_and(|(dtz_wdl, _, upper)| {
+                    dtz_wins_within_fifty(dtz_wdl, upper, attacking, halfmoves)
+                })
     }
 
     /// The verdict for a position the caller knows the tables should hold:
@@ -1187,6 +1227,71 @@ mod tests {
 
     fn table(directory: &Path, name: &str) {
         std::fs::write(directory.join(name), [0; 16]).unwrap();
+    }
+
+    #[test]
+    fn dtz_playout_limits_across_games() {
+        use crate::board::Atom;
+        use crate::chess::position::{Anti, Chess960, Kind, Position, Standard};
+        use crate::chess::{Aid, Rules, parse_fen};
+        use crate::dfpn::Dfpn;
+        use crate::variant;
+        use shakmaty::{Color, FromSetup};
+
+        fn check<K, R>(
+            extension: &str,
+            lone_attacker: bool,
+            attach: impl for<'a> Fn(&mut Dfpn<'a, R>, &'a Syzygy<K::Shakmaty>),
+        ) where
+            K: Kind<Shakmaty: super::Variant + FromSetup>,
+            R: Rules<Board = Position<K>, Pos = K::Shakmaty>,
+        {
+            // Seed a win for either material balance to test the decision
+            // to play it out. Only the directory and cache are needed.
+            let mut files = super::Memory::default();
+            for suffix in ["w", "z"] {
+                files.add(&format!("KRvK.{extension}{suffix}"), vec![0; 16]);
+            }
+            let tb = Syzygy::<K::Shakmaty>::from_memory(files.into()).unwrap();
+            for (fen, auto_interior) in [
+                ("7k/8/8/8/8/8/R7/4K3 w - - 0 1", true),
+                ("6kr/8/8/8/8/8/8/K7 w - - 0 1", lone_attacker),
+            ] {
+                let pos = Position::<K>::of(&parse_fen(fen).unwrap());
+                tb.wdl_cache_put(pos.key(), Some(Wdl::Win));
+                for (level, cap, bound, expected) in [
+                    (0, None, None, true),
+                    (1, None, None, auto_interior),
+                    (1, Some(3), None, true),
+                    (1, Some(2), None, false),
+                    (0, Some(0), None, false),
+                    (0, Some(3), Some(20), false),
+                ] {
+                    let mut search = Dfpn::<R>::for_rules(Color::White, (1, 1), 1).unwrap();
+                    attach(&mut search, &tb);
+                    search.set_bound(bound);
+                    search.set_tablebase_playout(cap);
+                    // Stop at the first attacker node, before selecting a move.
+                    search.set_limit(1);
+                    let remaining = bound.unwrap_or(u32::MAX);
+                    let value =
+                        R::Aid::settle(&mut search, &pos, pos.key(), true, remaining, level);
+                    assert_eq!(
+                        search.nodes,
+                        u64::from(expected),
+                        "{} {fen} {level} {cap:?} {bound:?}",
+                        R::NAME
+                    );
+                    assert!(value.is_none());
+                    assert!(search.proof(pos.key(), 0).is_none());
+                }
+            }
+        }
+
+        check::<Standard, variant::Chess>("rtb", false, |s, tb| s.aid().set_tablebase(tb));
+        check::<Chess960, variant::Chess960>("rtb", false, |s, tb| s.aid().set_tablebase(tb));
+        check::<Atom, variant::Atomic>("atb", false, |s, tb| s.aid().set_tablebase(tb));
+        check::<Anti, variant::Antichess>("stb", true, |s, tb| s.aid().set_syzygy(tb));
     }
 
     #[test]

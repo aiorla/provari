@@ -28,20 +28,32 @@ use crate::chess::{self, Aid, Ending, Entry, Listed, Mover, Play, Rules, Start, 
 use crate::clock::Instant;
 use crate::proofs::Proof;
 
-/// Nodes a single proof-simulation replay may spend before giving up, matching
-/// Atomic's Kawano simulation budget (`dfpn::atomic::SIMULATION`).
+/// Nodes a single proof-simulation replay may spend before giving up.
 const SIMULATION: u32 = 64;
 
-/// Maximum attacker nodes a DTZ-guided mate playout may spend before falling
-/// back to df-pn, for roots (`level == 0`) and interior nodes (`level > 0`),
-/// split between `<= 4` pieces (small branching, e.g. `KBNvK`) and `>= 5`
-/// pieces. Under `auto` (`tablebase_playout == None`), interior playout runs
-/// on `<= 4` pieces so larger searches keep full df-pn NPS; roots run on all
-/// loaded DTZ piece counts.
-pub(crate) const DTZ_ROOT_BUDGET_SMALL: u32 = 16_384;
-pub(crate) const DTZ_ROOT_BUDGET_LARGE: u32 = 1_024;
-pub(crate) const DTZ_PLAYOUT_BUDGET_SMALL: u32 = 256;
-pub(crate) const DTZ_PLAYOUT_BUDGET_LARGE: u32 = 32;
+/// Attacker nodes a DTZ playout may spend before falling back to df-pn.
+/// Each game decides when to try one. All allow more work at the root
+/// and in small endings such as KBNvK.
+#[inline(always)]
+pub(super) const fn dtz_playout_budget(level: usize, pieces: u32) -> u32 {
+    match (level == 0, pieces <= 4) {
+        (true, true) => 16_384,
+        (true, false) => 1_024,
+        (false, true) => 256,
+        (false, false) => 32,
+    }
+}
+
+/// Attacker moves remaining after a move from a node with `remaining` left,
+/// preserving the `u32::MAX` unbounded sentinel.
+#[inline(always)]
+const fn remaining_after(remaining: u32, attacking: bool) -> u32 {
+    if remaining == u32::MAX {
+        u32::MAX
+    } else {
+        remaining.saturating_sub(attacking as u32)
+    }
+}
 
 /// Whether `score` computed the position's guide step, or deferred it because
 /// no child started from fresh numbers when scoring.
@@ -103,6 +115,43 @@ impl<'a, R: Rules> State<'a, R> {
         R::Aid::clear(&mut self.aid);
         self.line.clear();
     }
+
+    /// Writes move history and any persistent aid caches to a checkpoint
+    /// stream.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn write_checkpoint(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        let len = self.history[0].len() as u32;
+        out.write_all(&len.to_le_bytes())?;
+        for table in &self.history {
+            for &count in table {
+                out.write_all(&count.to_le_bytes())?;
+            }
+        }
+        R::Aid::write_checkpoint(&self.aid, out)
+    }
+
+    /// Reads move history and persistent aid caches written by
+    /// `write_checkpoint`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn read_checkpoint(&mut self, input: &mut dyn std::io::Read) -> Result<(), String> {
+        let damaged = |error: std::io::Error| format!("damaged checkpoint state: {error}");
+        let mut raw = [0u8; 4];
+        input.read_exact(&mut raw).map_err(damaged)?;
+        let len = u32::from_le_bytes(raw) as usize;
+        if len != self.history[0].len() {
+            return Err(format!(
+                "damaged checkpoint state: history length {len}, expected {}",
+                self.history[0].len()
+            ));
+        }
+        for table in &mut self.history {
+            for slot in table.iter_mut() {
+                input.read_exact(&mut raw).map_err(damaged)?;
+                *slot = u32::from_le_bytes(raw);
+            }
+        }
+        R::Aid::read_checkpoint(&mut self.aid, input)
+    }
 }
 
 impl<'a, R: Rules> Dfpn<'a, R> {
@@ -117,6 +166,26 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         // No deadline until one is set.
         let deadline = Instant::now() + Duration::from_secs(100 * 365 * 86_400);
         Dfpn::with_threads(attacker, Default::default(), deadline, memory, threads)
+    }
+
+    /// As `for_rules`, sizing the table and proofs by exact cluster and place
+    /// counts (for resuming a checkpoint).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn for_rules_exact(
+        attacker: Color,
+        table_clusters: usize,
+        proofs_places: usize,
+        threads: usize,
+    ) -> Result<Dfpn<'a, R>, TryReserveError> {
+        let deadline = Instant::now() + Duration::from_secs(100 * 365 * 86_400);
+        Dfpn::with_threads_exact(
+            attacker,
+            Default::default(),
+            deadline,
+            table_clusters,
+            proofs_places,
+            threads,
+        )
     }
 
     /// What this thread keeps of what the game's search is given beyond its
@@ -187,9 +256,9 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         remaining: u32,
         children: &mut Vec<Child>,
     ) -> Step {
-        let left = remaining - u32::from(attacking);
+        let left = remaining_after(remaining, attacking);
         let level = self.path.len();
-        let rated = R::Aid::expands(&mut self.var.aid, pos, level, remaining) && !attacking;
+        R::Aid::expands(&mut self.var.aid, pos, level, remaining);
         // With one move left, skip plain moves unless the tables can
         // settle them. Recording root features still needs every move.
         let last = R::SHORTCUT && attacking && left == 0 && !self.record;
@@ -212,7 +281,16 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         self.mark(pos);
         children.clear();
         for listed in &scratch {
-            children.push(R::child(self, pos, &mover, listed, attacking, left, rated));
+            let child = R::child(self, pos, &mover, listed, attacking, left);
+            let stop = R::EARLY_REFUTATION
+                && !attacking
+                && self.most.is_some()
+                && !self.record
+                && child.is_unconditional_refutation();
+            children.push(child);
+            if stop {
+                break;
+            }
         }
         self.var.scratch = scratch;
         if last {
@@ -222,7 +300,7 @@ impl<'a, R: Rules> Dfpn<'a, R> {
             }
             return Step::Done(None);
         }
-        if let Some(proof) = R::GROUP
+        if let Some(base) = R::GROUP
             && held > 0
         {
             let key = self.key(pos.hash(), remaining) ^ GROUP;
@@ -235,13 +313,17 @@ impl<'a, R: Rules> Dfpn<'a, R> {
                 m: Move::default(),
                 hash: key,
                 counter,
-                value: known.unwrap_or(Value::open(Numbers { proof, disproof })),
+                value: known.unwrap_or_else(|| {
+                    let proof = R::Aid::group_proof(&self.var.aid, pos, left, base);
+                    Value::open(Numbers { proof, disproof })
+                }),
                 exploded: false,
                 winning: false,
                 score: 0,
-                simulated: false,
+                simulated: 0,
                 fresh: known.is_none(),
                 group: true,
+                weight: 1,
             });
         }
         if !<R::Aid as Aid<R>>::STEPS || !R::Aid::active(&self.var.aid) {
@@ -283,7 +365,7 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         step: Step,
     ) {
         let first = children.len();
-        let left = remaining.saturating_sub(1);
+        let left = remaining_after(remaining, true);
         let mover = pos.mover_for(true, true);
         let mut scratch = std::mem::take(&mut self.var.scratch);
         self.list(pos, &mover, left, &mut scratch, |m| {
@@ -295,7 +377,7 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         });
         self.mark(pos);
         for listed in &scratch {
-            children.push(R::child(self, pos, &mover, listed, true, left, false));
+            children.push(R::child(self, pos, &mover, listed, true, left));
         }
         self.var.scratch = scratch;
         let plain = &mut children[first..];
@@ -383,7 +465,6 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         &(m, hash, counter, seen): &Entry<R>,
         attacking: bool,
         left: u32,
-        rated: bool,
     ) -> Child {
         let fifty = <R::Pos as chess::Game>::FIFTY;
         let back = if fifty { counter } else { u32::MAX };
@@ -411,7 +492,7 @@ impl<'a, R: Rules> Dfpn<'a, R> {
             match known {
                 Some(value) => value,
                 None => {
-                    let value = self.start(pos, m, hash, counter, left, rated);
+                    let value = self.start(pos, m, hash, counter, left);
                     // Starting numbers, for the parent's evaluation to scale,
                     // in a game whose aid evaluates.
                     fresh = <R::Aid as Aid<R>>::STEPS
@@ -435,28 +516,51 @@ impl<'a, R: Rules> Dfpn<'a, R> {
             exploded: false,
             winning: false,
             score,
-            simulated: false,
+            simulated: 0,
             fresh,
             group: false,
+            weight: 1,
         }
     }
 
     /// The value of a child the search knows nothing of, the position after
     /// `m`, of this key, at this 50-move counter, with `left` attacker moves:
     /// its game's end, the draws that end a line, or its starting numbers,
-    /// which the game's aid may settle or scale (`chess::Aid`), `rated` for
-    /// it or not.
-    fn start(
-        &mut self,
-        pos: &R::Board,
-        m: Listed<R>,
-        hash: u64,
-        counter: u32,
-        left: u32,
-        rated: bool,
-    ) -> Value {
+    /// which the game's aid may settle or scale (`chess::Aid`).
+    fn start(&mut self, pos: &R::Board, m: Listed<R>, hash: u64, counter: u32, left: u32) -> Value {
+        let packed = R::Board::packed(m);
+        let defender_reply = pos.turn() != self.attacker;
+        let tb_wins_possible = !self.exact && counter == 0 && <R::Aid as Aid<R>>::TABLEBASE_WINS;
+        // When a defender moves in a game where moves cannot lose and the
+        // attacker has no moves left, the position can never be won for the
+        // attacker unless it immediately lands in a zeroing tablebase win.
+        if left == 0
+            && defender_reply
+            && !<R::Pos as chess::Game>::MOVES_LOSE
+            && !tb_wins_possible
+            && counter <= LAST
+        {
+            return Value::DRAWN;
+        }
         let after = pos.after(m, hash);
-        let moves = after.moves();
+        let attacking = after.turn() == self.attacker;
+        if self.exact && left < 16 && R::cannot_win_within(&after, self.attacker, left) {
+            return Value::DRAWN;
+        }
+        // A defence costs no attacker move. It may lose the game itself
+        // or be forced to reach a tablebase win for the attacker.
+        let spent = left == 0
+            && (attacking
+                || (!<R::Pos as chess::Game>::MOVES_LOSE
+                    && !R::Aid::last_keeps(self, pos, packed)));
+        let only_ending = spent && !tb_wins_possible;
+        let (moves, king_flights) = if only_ending {
+            (usize::from(after.has_move()), None)
+        } else if !attacking && <R::Aid as Aid<R>>::STARTS {
+            after.moves_and_king()
+        } else {
+            (after.moves(), None)
+        };
         match after.ending(moves) {
             Ending::Won(winner) if winner == self.attacker => return Value::WON,
             Ending::Won(_) | Ending::Drawn => return Value::DRAWN,
@@ -471,20 +575,9 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         }
         // Under `--tablebase-wins`, a zeroing move into a verified tablebase
         // win settles immediately even with zero moves left after this one.
-        let attacking = after.turn() == self.attacker;
-        if !self.exact
-            && counter == 0
-            && <R::Aid as Aid<R>>::TABLEBASE_WINS
-            && <R::Aid as Aid<R>>::tablebase_win(self, &after, hash, attacking)
-        {
+        if tb_wins_possible && <R::Aid as Aid<R>>::tablebase_win(self, &after, hash, attacking) {
             return Value::WON;
         }
-        // A defence costs no attacker move. It may lose the game itself
-        // or be forced to reach a tablebase win for the attacker.
-        let spent = left == 0
-            && (attacking
-                || (!<R::Pos as chess::Game>::MOVES_LOSE
-                    && !R::Aid::last_keeps(self, pos, R::Board::packed(m))));
         if spent || after.cannot_win(self.attacker) {
             return Value::DRAWN;
         }
@@ -505,11 +598,11 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         }
         let start = Start {
             hash,
+            counter,
             attacking,
             left,
-            level: self.path.len(),
-            rated,
             seed: self.seed,
+            king_flights,
             numbers,
         };
         match R::Aid::starts(&mut self.var.aid, &after, start) {
@@ -589,14 +682,39 @@ where
         remaining: u32,
         children: &mut [Child],
     ) {
+        if self.stopped || self.full {
+            return;
+        }
+        if K::ANTI
+            && self
+                .proof_at(next.hash(), next.halfmoves())
+                .is_none_or(|p| p.m.is_none())
+        {
+            return;
+        }
+        let best_m = children[best].m;
+        let best_role = pos.role_at(best_m.from());
+        let retry_role = (!pos.is_capture(best_m))
+            .then_some(best_role)
+            .flatten()
+            .filter(|&r| K::ANTI || r != shakmaty::Role::King);
         for (index, sibling) in children.iter_mut().enumerate() {
+            if self.stopped || self.full {
+                break;
+            }
             let open = sibling.value.numbers.proof != 0 && sibling.value.numbers.disproof != 0;
-            if index == best || sibling.simulated || !open {
+            if index == best || !open {
                 continue;
             }
-            sibling.simulated = true;
-            let position = pos.play_to(sibling.m, sibling.hash);
+            let same_quiet_role =
+                retry_role.is_some() && pos.role_at(sibling.m.from()) == retry_role;
+            let limit = if same_quiet_role { 3 } else { 2 };
+            if sibling.simulated >= limit {
+                continue;
+            }
             let mut budget = SIMULATION;
+            sibling.simulated = sibling.simulated.saturating_add(1);
+            let position = pos.play_to(sibling.m, sibling.hash);
             let mut line = std::mem::take(&mut self.var.line);
             let reached =
                 self.simulate_attacker(&position, next, remaining, &mut budget, &mut line);
@@ -624,7 +742,7 @@ where
         remaining: u32,
         children: &mut [Child],
     ) {
-        if remaining == 0 || pos.is_check() || children.is_empty() {
+        if self.stopped || self.full || remaining == 0 || pos.is_check() || children.is_empty() {
             return;
         }
         let passed = pos.null_move();
@@ -636,7 +754,7 @@ where
             .proof_at(passed.hash(), counter)
             .is_some_and(|proof| proof.length <= remaining);
         if !has_proof {
-            let left = remaining - 1;
+            let left = remaining_after(remaining, true);
             let mover = passed.mover_for(true, true);
             let mut scratch = std::mem::take(&mut self.var.scratch);
             self.list(&passed, &mover, left, &mut scratch, |m| {
@@ -669,7 +787,7 @@ where
                     continue;
                 }
                 let after = passed.play_to(m, hash);
-                let moves = after.count();
+                let moves = usize::from(after.has_legal_move());
                 if matches!(after.ending(moves), Ending::Won(w) if w == self.attacker) {
                     win = Some(Proof {
                         m: Some(m),
@@ -686,6 +804,9 @@ where
             self.add_proof(passed.hash(), proof);
         }
         for child in children.iter_mut() {
+            if self.stopped || self.full {
+                break;
+            }
             if child.value.numbers.proof == 0 || child.value.numbers.disproof == 0 {
                 continue;
             }
@@ -697,7 +818,7 @@ where
             self.var.line = line;
             if reached.is_some_and(|(length, _)| length <= remaining) {
                 child.value = Value::WON;
-                child.simulated = true;
+                child.simulated = u8::MAX;
             } else if child.fresh {
                 child.value.numbers.disproof = (child.value.numbers.disproof / 2).max(1);
             }
@@ -712,25 +833,80 @@ where
         budget: &mut u32,
         line: &mut Vec<u64>,
     ) -> Option<(u32, u32)> {
+        if self.stopped || self.full {
+            return None;
+        }
         let counter = pos.halfmoves();
+        if K::ANTI && !pos.has_legal_move() {
+            return Some((0, u32::MAX));
+        }
         if let Some(proof) = self.proof_at(pos.hash(), counter)
             && proof.length <= remaining
+        {
+            return Some((proof.length, proof.limit));
+        }
+        if K::ANTI
+            && let Some(proof) = R::Aid::proof(&self.var.aid, pos, true)
+            && proof.length <= remaining
+            && proof.limit >= counter
         {
             return Some((proof.length, proof.limit));
         }
         if counter > LAST || *budget == 0 || remaining == 0 || self.on_line(pos.hash(), line) {
             return None;
         }
-        *budget -= 1;
-        self.nodes += 1;
-        let m = self.proof_at(guide.hash(), guide.halfmoves())?.m?;
+        if K::ANTI
+            && self.exact
+            && remaining < 16
+            && pos.cannot_win_within(self.attacker, remaining)
+        {
+            return None;
+        }
+        if !K::ANTI {
+            *budget -= 1;
+            self.tick();
+        }
+        let guide_proof = self.proof_at(guide.hash(), guide.halfmoves())?;
+        let m = guide_proof.m?;
         if !pos.is_legal(m) {
             return None;
         }
+        if K::ANTI {
+            *budget -= 1;
+            self.tick();
+        }
         let after = pos.play(m);
-        line.push(pos.hash());
-        let reached = self.simulate_defender(&after, &guide.play(m), remaining - 1, budget, line);
-        line.pop();
+        let next_remaining = remaining_after(remaining, true);
+        let reached = if guide_proof.length == 1
+            || (remaining == 1 && !<R::Pos as chess::Game>::MOVES_LOSE)
+        {
+            let has = usize::from(after.has_legal_move());
+            match after.ending(has) {
+                Ending::Won(winner) if winner == self.attacker => Some((0, u32::MAX)),
+                Ending::Won(_) | Ending::Drawn => None,
+                Ending::Open if remaining == 1 && !<R::Pos as chess::Game>::MOVES_LOSE => self
+                    .proof_at(after.hash(), after.halfmoves())
+                    .filter(|proof| proof.length == 0)
+                    .map(|proof| (proof.length, proof.limit)),
+                Ending::Open => {
+                    line.push(pos.hash());
+                    let r = self.simulate_defender(
+                        &after,
+                        &guide.play(m),
+                        next_remaining,
+                        budget,
+                        line,
+                    );
+                    line.pop();
+                    r
+                }
+            }
+        } else {
+            line.push(pos.hash());
+            let r = self.simulate_defender(&after, &guide.play(m), next_remaining, budget, line);
+            line.pop();
+            r
+        };
         let (length, child_limit) = reached?;
         let limit = before(after.halfmoves(), child_limit);
         if limit < counter {
@@ -753,9 +929,19 @@ where
         budget: &mut u32,
         line: &mut Vec<u64>,
     ) -> Option<(u32, u32)> {
+        if self.stopped || self.full {
+            return None;
+        }
         let counter = pos.halfmoves();
         if let Some(proof) = self.proof_at(pos.hash(), counter)
             && proof.length <= remaining
+        {
+            return Some((proof.length, proof.limit));
+        }
+        if K::ANTI
+            && let Some(proof) = R::Aid::proof(&self.var.aid, pos, false)
+            && proof.length <= remaining
+            && proof.limit >= counter
         {
             return Some((proof.length, proof.limit));
         }
@@ -769,10 +955,18 @@ where
         if counter > LAST || self.on_line(pos.hash(), line) || pos.cannot_win(self.attacker) {
             return None;
         }
+        if K::ANTI
+            && self.exact
+            && remaining < 16
+            && pos.cannot_win_within(self.attacker, remaining)
+        {
+            return None;
+        }
         let mut length = 0u32;
         let mut limit = LAST;
         line.push(pos.hash());
         let mut answered = true;
+        let mut guide_moves: Option<position::Moves> = None;
         for &reply in replies {
             let next = pos.play(reply);
             let reached = if let Some(proof) = self
@@ -782,6 +976,50 @@ where
                 Some((proof.length, proof.limit))
             } else if guide.is_legal(reply) {
                 self.simulate_attacker(&next, &guide.play(reply), remaining, budget, line)
+            } else if *budget > 0 {
+                let role = pos.role_at(reply.from());
+                if !K::ANTI && role == Some(shakmaty::Role::King) {
+                    None
+                } else {
+                    let greplies = guide_moves.get_or_insert_with(|| guide.moves()).as_slice();
+                    let mut tries = [Move::default(); 3];
+                    let mut ntries = 0usize;
+                    if let Some(&g) = greplies
+                        .iter()
+                        .find(|&&g| g.to() == reply.to() && guide.role_at(g.from()) == role)
+                    {
+                        tries[ntries] = g;
+                        ntries += 1;
+                    }
+                    for &g in greplies {
+                        if guide.role_at(g.from()) == role && !tries[..ntries].contains(&g) {
+                            tries[ntries] = g;
+                            ntries += 1;
+                            if ntries >= 2 {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(&g) = greplies.first()
+                        && ntries < 3
+                        && !tries[..ntries].contains(&g)
+                    {
+                        tries[ntries] = g;
+                        ntries += 1;
+                    }
+                    let mut got = None;
+                    for &g in &tries[..ntries] {
+                        if *budget == 0 {
+                            break;
+                        }
+                        got =
+                            self.simulate_attacker(&next, &guide.play(g), remaining, budget, line);
+                        if got.is_some() {
+                            break;
+                        }
+                    }
+                    got
+                }
             } else {
                 None
             };
@@ -823,13 +1061,7 @@ where
         syzygy: &crate::tablebase::Syzygy<S>,
         level: usize,
     ) -> Option<(u32, u32)> {
-        let pieces = pos.pieces();
-        let mut budget = match (level == 0, pieces <= 4) {
-            (true, true) => DTZ_ROOT_BUDGET_SMALL,
-            (true, false) => DTZ_ROOT_BUDGET_LARGE,
-            (false, true) => DTZ_PLAYOUT_BUDGET_SMALL,
-            (false, false) => DTZ_PLAYOUT_BUDGET_LARGE,
-        };
+        let mut budget = dtz_playout_budget(level, pos.pieces());
         let mut line = std::mem::take(&mut self.var.line);
         let reached = if attacking {
             self.playout_dtz_attacker(pos, syzygy, &mut budget, &mut line)
@@ -847,6 +1079,9 @@ where
         budget: &mut u32,
         line: &mut Vec<u64>,
     ) -> Option<(u32, u32)> {
+        if self.stopped || self.full {
+            return None;
+        }
         let counter = pos.halfmoves();
         if let Some(proof) = self.proof_at(pos.hash(), counter) {
             return Some((proof.length, proof.limit));
@@ -887,7 +1122,7 @@ where
         let mut quiet_wins: Vec<(Move, Position<K>, bool)> = Vec::new();
         for &m in moves.as_slice() {
             let after = pos.play(m);
-            let after_moves = after.count();
+            let after_moves = usize::from(after.has_legal_move());
             if matches!(after.ending(after_moves), Ending::Won(winner) if winner == self.attacker) {
                 let limit = before(after.halfmoves(), u32::MAX);
                 if limit >= counter {
@@ -989,6 +1224,9 @@ where
         budget: &mut u32,
         line: &mut Vec<u64>,
     ) -> Option<(u32, u32)> {
+        if self.stopped || self.full {
+            return None;
+        }
         let counter = pos.halfmoves();
         if let Some(proof) = self.proof_at(pos.hash(), counter) {
             return Some((proof.length, proof.limit));
@@ -1047,10 +1285,18 @@ mod tests {
 
     use shakmaty::{Chess, Color};
 
-    use super::Dfpn;
+    use super::{Dfpn, dtz_playout_budget};
     use crate::chess::{Rules, parse_fen, position};
     use crate::proofs::Proofs;
     use crate::variant;
+
+    #[test]
+    fn dtz_playout_budgets_at_the_four_piece_boundary() {
+        assert_eq!(dtz_playout_budget(0, 4), 16_384);
+        assert_eq!(dtz_playout_budget(0, 5), 1_024);
+        assert_eq!(dtz_playout_budget(1, 4), 256);
+        assert_eq!(dtz_playout_budget(1, 5), 32);
+    }
 
     /// Chess searched without the history of moves.
     enum Plain {}
@@ -1176,5 +1422,28 @@ mod tests {
         assert_eq!(proof.header.moves, 45);
         let checked = crate::chess::check::check_proof("m45", &proof.bytes, None);
         assert_eq!(checked["valid"], true, "{checked}");
+    }
+
+    /// Antichess sibling replay must stop cleanly when the search hits its node
+    /// limit rather than spending extra replay expansions past the budget.
+    #[test]
+    fn antichess_sibling_replay_respects_node_limit() {
+        let root: shakmaty::variant::Antichess =
+            parse_fen("6nk/5pnp/8/8/p1p5/1N6/8/r7 w - - 0 1").unwrap();
+        for limit in [4u64, 5, 6, 15, 16] {
+            let mut search =
+                Dfpn::<variant::Antichess>::for_rules(Color::White, (2, 2), 1).unwrap();
+            search.set_limit(limit);
+            let found = search.solve(&root);
+            assert!(
+                search.nodes <= limit,
+                "limit {limit}: searched {} nodes (found={found:?})",
+                search.nodes
+            );
+            if limit == 4 {
+                assert_eq!(found, None);
+                assert_eq!(search.nodes, 4);
+            }
+        }
     }
 }

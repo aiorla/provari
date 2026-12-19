@@ -1,9 +1,9 @@
 [package]
 name = "provari"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 publish = false
-description = "Prove forced wins in Atomic chess and other variants as checkable proofs"
+description = "A chess solver written in Rust that produces verifiable proofs of forced wins. Supports Atomic, Antichess, Chess960, Crazyhouse and Three-check."
 license = "GPL-3.0-or-later"
 
 [dependencies]

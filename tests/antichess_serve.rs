@@ -263,9 +263,10 @@ fn guides_with_varifish_network() {
     .expect("writes test network");
     let proof = dir.join("d6.pvr");
 
+    let below = provari::antichess::aid::GUIDE_FROM - 1;
     let mut plain = Server::start();
     let plain_won = plain.ask(&json!({"id": "d6", "fen": D6, "most": 14}).to_string());
-    let plain_refuted = plain.ask(&json!({"id": "d6-8", "fen": D6, "most": 8}).to_string());
+    let plain_refuted = plain.ask(&json!({"id": "d6-below", "fen": D6, "most": below}).to_string());
     plain.finish();
 
     let mut guided = Server::with(&[
@@ -283,7 +284,7 @@ fn guides_with_varifish_network() {
     assert_ne!(won["nodes"], plain_won["nodes"]);
 
     // Below `GUIDE_FROM`, guidance is skipped, so the search matches unguided.
-    let refuted = guided.ask(&json!({"id": "d6-8", "fen": D6, "most": 8}).to_string());
+    let refuted = guided.ask(&json!({"id": "d6-below", "fen": D6, "most": below}).to_string());
     assert_eq!(refuted["found"], false);
     assert_eq!(refuted["refuted"], true);
     assert_eq!(refuted["nodes"], plain_refuted["nodes"]);

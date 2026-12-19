@@ -1,6 +1,5 @@
 //! Atomic for the search (`Dfpn`): its board, its tactics, its guidance and
-//! its replays, which made the search before it served other variants. An
-//! Atomic search runs as it did then, node for node.
+//! its replays, which made the search before it served other variants.
 //!
 //! Explosions in one move, either way, are settled without a search, and so
 //! are checks and double threats after which every defence lets the king be
@@ -37,29 +36,27 @@
 
 use std::collections::{HashMap, HashSet, TryReserveError};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use crate::clock::Instant;
 
 use shakmaty::{Color, variant::Atomic};
 
-use super::chess::{
-    DTZ_PLAYOUT_BUDGET_LARGE, DTZ_PLAYOUT_BUDGET_SMALL, DTZ_ROOT_BUDGET_LARGE,
-    DTZ_ROOT_BUDGET_SMALL,
-};
+use super::atomic_ab::{self, AbScratch, ProbeCache};
+use super::chess::dtz_playout_budget;
 use super::guide::{GuideStep, perturb_band, perturb_model_step, seed_unit};
-use super::network::Frames;
+use super::network::{EvalCache, Frames};
 use super::{Child, Dfpn, LAST, Numbers, Store, Value, before, lock, mated, proof_through};
 use crate::board::{Atom, Effect, Move, Position};
 use crate::chess::position::Listed;
-use crate::chess::{Aid, Entry, Rules, Take};
+use crate::chess::{Aid, Entry, ProbeOutcome, Rules, Take};
 use crate::model::{FEATURES, Model};
 use crate::moves::{self, Mover};
 use crate::nnue::{Accumulator, KEPT, Network, Transformed};
 use crate::proofs::Proof;
 use crate::search::{Key, Status, status};
 use crate::table::Known;
-use crate::tablebase::{Refutation, Tablebase, dtz_wins_within_fifty, wdl_wins};
+use crate::tablebase::{Refutation, Tablebase, wdl_wins};
 use crate::variant;
 
 /// The starting proof numbers of attacker moves: a check or a threat to
@@ -88,7 +85,7 @@ const EVASIONS: u32 = 8;
 /// likelier ones are tried first.
 const UNLIKELY: u32 = 2;
 /// How many positions a replay of a sibling's proof may visit.
-const SIMULATION: u32 = 16;
+const SIMULATION: u32 = 64;
 /// The evaluation that decides a position: five pawns for the network, 500
 /// for the hand-crafted evaluation.
 const DECISIVE: i32 = 5 * 208;
@@ -109,7 +106,7 @@ pub enum Guide<'a> {
 }
 
 impl<'a> Guide<'a> {
-    fn network(&self) -> Option<&'a Network> {
+    pub(super) fn network(&self) -> Option<&'a Network> {
         match *self {
             Guide::Network(network) | Guide::Model(_, Some(network)) => Some(network),
             _ => None,
@@ -127,19 +124,40 @@ impl<'a> Guide<'a> {
     }
 }
 
+/// What every thread of an Atomic search shares: the optional tablebases,
+/// guide, shared evaluation cache, and optional AB probe weight cache.
+#[derive(Clone, Default)]
+pub struct Shared<'a> {
+    tablebase: Option<&'a Tablebase>,
+    guide: Guide<'a>,
+    evaluations: Option<Arc<EvalCache>>,
+    probes: Option<Arc<ProbeCache>>,
+}
+
 /// What each thread of an Atomic search keeps: the guide and the tables it
 /// reads, the network's layers along its line and its scratch.
 pub struct State<'a> {
-    tablebase: Option<&'a Tablebase>,
-    guide: Guide<'a>,
+    pub(super) tablebase: Option<&'a Tablebase>,
+    pub(super) guide: Guide<'a>,
     /// The network's first layers along the line, and the expanded
     /// position's as the dense layers and the model read it.
-    frames: Frames<Atom, KEPT>,
+    pub(super) frames: Frames<Atom, KEPT>,
     /// A plain move's first layer while the moves are graded.
     scratch_frame: Box<Accumulator>,
     scratch_transformed: Box<Transformed>,
     /// The line of a replay (`simulate`), kept between replays.
     line: Vec<u64>,
+    /// Shared persistent edge-weight cache from embedded AB probes.
+    pub(super) probes: Option<Arc<ProbeCache>>,
+    /// Lazily allocated per-thread scratch space for embedded AB probes.
+    pub(super) ab: Option<Box<AbScratch>>,
+}
+
+impl<'a> State<'a> {
+    #[cfg(test)]
+    pub(crate) fn set_tablebase(&mut self, tablebase: &'a Tablebase) {
+        self.tablebase = Some(tablebase);
+    }
 }
 
 /// Atomic's guide and tablebases, what its search is given beyond its rules,
@@ -147,23 +165,66 @@ pub struct State<'a> {
 pub enum Aids {}
 
 impl Aid<variant::Atomic> for Aids {
-    type Shared<'a> = (Option<&'a Tablebase>, Guide<'a>);
+    type Shared<'a> = Shared<'a>;
     type State<'a> = State<'a>;
     type Memo = ();
 
-    fn state((tablebase, guide): Self::Shared<'_>) -> State<'_> {
+    fn state(shared: Self::Shared<'_>) -> State<'_> {
         State {
-            tablebase,
-            guide,
-            frames: Frames::default(),
+            tablebase: shared.tablebase,
+            guide: shared.guide,
+            frames: Frames::with_cache(shared.evaluations),
             scratch_frame: Box::default(),
             scratch_transformed: Box::default(),
             line: Vec::new(),
+            probes: shared.probes,
+            ab: None,
         }
     }
 
     fn shared<'a>(state: &Self::State<'a>) -> Self::Shared<'a> {
-        (state.tablebase, state.guide)
+        Shared {
+            tablebase: state.tablebase,
+            guide: state.guide,
+            evaluations: state.frames.shared_cache(),
+            probes: state.probes.clone(),
+        }
+    }
+
+    fn clear(state: &mut Self::State<'_>) {
+        if let Some(probes) = &state.probes {
+            probes.clear();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_checkpoint(
+        state: &Self::State<'_>,
+        mut out: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        match &state.probes {
+            Some(probes) => {
+                out.write_all(&[1])?;
+                probes.write_entries(&mut out)
+            }
+            None => out.write_all(&[0]),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_checkpoint(
+        state: &mut Self::State<'_>,
+        mut input: &mut dyn std::io::Read,
+    ) -> Result<(), String> {
+        let mut tag = [0u8; 1];
+        input
+            .read_exact(&mut tag)
+            .map_err(|error| format!("damaged checkpoint probes: {error}"))?;
+        match tag[0] {
+            0 => Ok(()),
+            1 => ProbeCache::read_entries_into(state.probes.as_deref(), &mut input),
+            other => Err(format!("damaged checkpoint probes: unknown tag {other}")),
+        }
     }
 
     const STEPS: bool = true;
@@ -191,11 +252,10 @@ impl Aid<variant::Atomic> for Aids {
     }
 
     #[inline(always)]
-    fn expands(state: &mut Self::State<'_>, _: &Position, level: usize, _: u32) -> bool {
+    fn expands(state: &mut Self::State<'_>, _: &Position, level: usize, _: u32) {
         if state.guide.network().is_some() {
             state.frames.enter(level);
         }
-        false
     }
 
     #[inline(always)]
@@ -295,21 +355,13 @@ fn settle_syzygy(
         && pieces <= tb.max_dtz_pieces()
         && search.playout_pieces.is_none_or(|cap| pieces <= cap)
         && (level == 0 || auto_interior || search.playout_pieces.is_some());
-    if want_playout {
-        let can_playout = if counter == 0 {
-            true
-        } else if let Some((dtz_wdl, _, upper)) = tb.probe_dtz_bounds_cached(pos, hash, Some(wdl)) {
-            dtz_wins_within_fifty(dtz_wdl, upper, attacking, counter)
-        } else {
-            false
-        };
-        if can_playout
-            && search
-                .playout_dtz_atomic(pos, attacking, tb, level)
-                .is_some()
-        {
-            return Some(Value::WON);
-        }
+    if want_playout
+        && tb.can_playout_dtz(pos, hash, wdl, attacking, counter)
+        && search
+            .playout_dtz_atomic(pos, attacking, tb, level)
+            .is_some()
+    {
+        return Some(Value::WON);
     }
     None
 }
@@ -323,10 +375,37 @@ impl Rules for variant::Atomic {
     type Aid = Aids;
     const NAME: &'static str = "atomic";
     const EPSILON: u32 = 8;
+    const WEIGHTED_DEFENCE: bool = true;
+    const DUAL_AND: bool = true;
     const DROPS_SHORT: bool = true;
     const HISTORY: bool = true;
     const GROUP: Option<u32> = Some(QUIET);
     const SHORTCUT: bool = true;
+
+    #[inline(always)]
+    fn dual_and_active(search: &Dfpn<'_, Self>) -> bool {
+        search.var.aid.guide.network().is_some()
+    }
+
+    #[inline(always)]
+    fn load_defence_weights(
+        search: &Dfpn<'_, Self>,
+        pos: &Position,
+        children: &mut [Child],
+    ) -> bool {
+        atomic_ab::load_defence_weights(search, pos, children)
+    }
+
+    #[inline(always)]
+    fn probe_defence_weights(
+        search: &mut Dfpn<'_, Self>,
+        pos: &Position,
+        disproof_limit: u32,
+        work: u64,
+        children: &mut [Child],
+    ) -> ProbeOutcome {
+        atomic_ab::probe_defence_weights(search, pos, disproof_limit, work, children)
+    }
 
     fn status(root: &Atomic, attacker: Color) -> Status {
         status(root, attacker)
@@ -340,7 +419,6 @@ impl Rules for variant::Atomic {
         &(Listed { effect, m }, _, _, seen): &Entry<Self>,
         attacking: bool,
         left: u32,
-        _rated: bool,
     ) -> Child {
         search.evaluate::<false>(pos, mover, m, &effect, seen, attacking, left, EVASIONS)
     }
@@ -368,14 +446,33 @@ impl Rules for variant::Atomic {
         remaining: u32,
         children: &mut [Child],
     ) {
+        let tight =
+            search.short_drops() > 0 || search.proofs().taken() * 5 >= search.proofs().room() * 4;
+        let sim_budget = if tight { 16 } else { SIMULATION };
+        let best_m = children[best].m;
+        let best_role = pos.role_at(best_m.from());
+        let retry_role = (!pos.is_capture(best_m))
+            .then_some(best_role)
+            .flatten()
+            .filter(|&r| r != shakmaty::Role::King);
         for (index, sibling) in children.iter_mut().enumerate() {
             let open = sibling.value.numbers.proof != 0 && sibling.value.numbers.disproof != 0;
-            if index == best || sibling.simulated || !open {
+            if index == best || !open || search.full || search.stopped {
                 continue;
             }
-            sibling.simulated = true;
+            let limit = if tight {
+                1
+            } else if retry_role.is_some() && pos.role_at(sibling.m.from()) == retry_role {
+                3
+            } else {
+                2
+            };
+            if sibling.simulated >= limit {
+                continue;
+            }
+            sibling.simulated = sibling.simulated.saturating_add(1);
             let position = pos.play(sibling.m);
-            let mut left = SIMULATION;
+            let mut left = sim_budget;
             let mut line = std::mem::take(&mut search.var.aid.line);
             let reached = search.simulate(&position, next, remaining, &mut left, &mut line);
             search.var.aid.line = line;
@@ -433,6 +530,44 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         Dfpn::try_with_threads(root, tablebase, guide, deadline, memory, 1)
     }
 
+    /// As `try_with_threads`, sizing the table and proofs by exact cluster and
+    /// place counts (for resuming a checkpoint).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn try_with_threads_exact(
+        root: &Atomic,
+        tablebase: Option<&'a Tablebase>,
+        guide: Guide<'a>,
+        deadline: Instant,
+        table_clusters: usize,
+        proofs_places: usize,
+        threads: usize,
+    ) -> Result<Dfpn<'a>, TryReserveError> {
+        let attacker = shakmaty::Position::turn(root);
+        let evaluations = if guide.network().is_some() {
+            Some(Arc::new(EvalCache::try_new()?))
+        } else {
+            None
+        };
+        let probes = if guide.network().is_some() {
+            Some(ProbeCache::try_new()?)
+        } else {
+            None
+        };
+        Dfpn::with_threads_exact(
+            attacker,
+            Shared {
+                tablebase,
+                guide,
+                evaluations,
+                probes,
+            },
+            deadline,
+            table_clusters,
+            proofs_places,
+            threads,
+        )
+    }
+
     /// As `try_new`, for `threads` threads that search together, sharing the
     /// table and the proofs: this search is one of them, and starts the
     /// others for each `solve`, each with a seed of its own.
@@ -445,7 +580,28 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         threads: usize,
     ) -> Result<Dfpn<'a>, TryReserveError> {
         let attacker = shakmaty::Position::turn(root);
-        Dfpn::with_threads(attacker, (tablebase, guide), deadline, memory, threads)
+        let evaluations = if guide.network().is_some() {
+            Some(Arc::new(EvalCache::try_new()?))
+        } else {
+            None
+        };
+        let probes = if guide.network().is_some() {
+            Some(ProbeCache::try_new()?)
+        } else {
+            None
+        };
+        Dfpn::with_threads(
+            attacker,
+            Shared {
+                tablebase,
+                guide,
+                evaluations,
+                probes,
+            },
+            deadline,
+            memory,
+            threads,
+        )
     }
 
     /// The winning move for an attacker position, for reading the proof back:
@@ -777,9 +933,10 @@ impl<'a> Dfpn<'a, variant::Atomic> {
             exploded,
             winning: false,
             score,
-            simulated: false,
+            simulated: 0,
             fresh: false,
             group: false,
+            weight: 1,
         };
         // Only a capture explodes a king, never the mover's.
         if mover.explodes_them(effect) {
@@ -996,13 +1153,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         tables: &Tablebase,
         level: usize,
     ) -> Option<(u32, u32)> {
-        let pieces = pos.occupied().count() as u32;
-        let mut budget = match (level == 0, pieces <= 4) {
-            (true, true) => DTZ_ROOT_BUDGET_SMALL,
-            (true, false) => DTZ_ROOT_BUDGET_LARGE,
-            (false, true) => DTZ_PLAYOUT_BUDGET_SMALL,
-            (false, false) => DTZ_PLAYOUT_BUDGET_LARGE,
-        };
+        let mut budget = dtz_playout_budget(level, pos.pieces());
         let mut line = std::mem::take(&mut self.var.aid.line);
         let reached = if attacking {
             self.playout_dtz_atomic_attack(pos, tables, &mut budget, &mut line)
@@ -1037,7 +1188,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
             return None;
         }
         *budget -= 1;
-        self.nodes += 1;
+        self.tick();
         if self.nodes >= self.limit {
             self.stopped = true;
             return None;
@@ -1256,11 +1407,28 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         {
             return Some((proof.length, proof.limit));
         }
-        if counter > LAST || *budget == 0 || remaining == 0 || self.on_line(pos.hash(), line) {
+        if !self.mates_kept()
+            && self.most.is_none()
+            && counter <= LAST
+            && remaining >= 1
+            && self.table().may_hold(pos.hash(), self.filtering)
+            && self
+                .lookup(pos.hash(), counter, |mate| self.mates_with(pos, mate))
+                .is_some_and(|value| value.numbers.proof == 0)
+        {
+            return Some((1, LAST));
+        }
+        if counter > LAST
+            || *budget == 0
+            || remaining == 0
+            || self.full
+            || self.stopped
+            || self.on_line(pos.hash(), line)
+        {
             return None;
         }
         *budget -= 1;
-        self.nodes += 1;
+        self.tick();
         let m = match self.proof_at(guide.hash(), guide.halfmoves()) {
             Some(proof) => proof.m?,
             None => self.explosion(guide).or_else(|| self.dropped_mate(guide))?,
@@ -1275,6 +1443,9 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         let (length, limit) = reached?;
         let mates = mated(length, limit);
         let limit = before(after.halfmoves(), limit);
+        if limit < counter {
+            return None;
+        }
         let proof = Proof {
             m: Some(m),
             length: length + 1,
@@ -1306,7 +1477,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         {
             return Some((proof.length, proof.limit));
         }
-        if counter > LAST || self.on_line(pos.hash(), line) {
+        if counter > LAST || self.full || self.stopped || self.on_line(pos.hash(), line) {
             return None;
         }
         let mover = Mover::for_defence(pos);
@@ -1318,6 +1489,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         // Whether every defence lets the king be exploded at once, which
         // makes the proof one `recomputed` finds again.
         let mut exposed = true;
+        let mut guide_moves: Option<crate::chess::position::Moves> = None;
         for &reply in pos.pseudo_legal().as_slice() {
             let Some((occupied, capture)) = mover.legal_occupied(reply) else {
                 continue;
@@ -1342,6 +1514,54 @@ impl<'a> Dfpn<'a, variant::Atomic> {
                 Some((proof.length, proof.limit))
             } else if guide.is_pseudo_legal(reply) && guide.legal(reply) {
                 self.simulate(&next, &guide.play(reply), remaining, budget, line)
+            } else if *budget > 0
+                && self.short_drops() == 0
+                && self.proofs().taken() * 5 < self.proofs().room() * 4
+            {
+                let role = pos.role_at(reply.from());
+                if role == Some(shakmaty::Role::King) {
+                    None
+                } else {
+                    let greplies = guide_moves
+                        .get_or_insert_with(|| guide.legal_moves_only())
+                        .as_slice();
+                    let mut tries = [Move::default(); 3];
+                    let mut ntries = 0usize;
+                    if let Some(&g) = greplies
+                        .iter()
+                        .find(|&&g| g.to() == reply.to() && guide.role_at(g.from()) == role)
+                    {
+                        tries[ntries] = g;
+                        ntries += 1;
+                    }
+                    for &g in greplies {
+                        if guide.role_at(g.from()) == role && !tries[..ntries].contains(&g) {
+                            tries[ntries] = g;
+                            ntries += 1;
+                            if ntries >= 2 {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(&g) = greplies.first()
+                        && ntries < 3
+                        && !tries[..ntries].contains(&g)
+                    {
+                        tries[ntries] = g;
+                        ntries += 1;
+                    }
+                    let mut got = None;
+                    for &g in &tries[..ntries] {
+                        if *budget == 0 {
+                            break;
+                        }
+                        got = self.simulate(&next, &guide.play(g), remaining, budget, line);
+                        if got.is_some() {
+                            break;
+                        }
+                    }
+                    got
+                }
             } else {
                 None
             };
@@ -1354,7 +1574,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         }
         line.pop();
         // No defence at all is a mate if in check, else a stalemate.
-        if !answered || (defences == 0 && !pos.in_check()) {
+        if !answered || (defences == 0 && !pos.in_check()) || limit < counter {
             return None;
         }
         let proof = if defences == 0 {
@@ -1539,15 +1759,26 @@ impl<'a> Dfpn<'a, variant::Atomic> {
     /// number. Plain moves are not tried: they win at once only into a known
     /// proof.
     pub(super) fn replay_threat(&mut self, pos: &Position, remaining: u32, children: &mut [Child]) {
+        if self.stopped || self.full {
+            return;
+        }
         let passed = pos.null();
         let left = remaining.saturating_sub(1);
         let counter = passed.halfmoves();
         if counter > LAST {
             return;
         }
-        if self.proof_at(passed.hash(), counter).is_none() {
+        let has_proofs = self.proofs().taken() > 0;
+        let existing = if has_proofs && self.table().may_hold(passed.hash(), self.filtering) {
+            self.proof_at(passed.hash(), counter)
+        } else {
+            None
+        };
+        let has_proof = existing.is_some_and(|proof| proof.length <= remaining)
+            || (existing.is_none() && self.explosion(&passed).is_some());
+        if !has_proof {
             let mover = Mover::new(&passed);
-            let mut win = None;
+            let mut win: Option<(Proof, bool)> = None;
             // The moves first, their table reads started, as `score` does.
             let mut moves = std::mem::take(&mut self.var.scratch);
             self.list(&passed, &mover, left, &mut moves, |m| {
@@ -1569,7 +1800,11 @@ impl<'a> Dfpn<'a, variant::Atomic> {
                     (0, u32::MAX)
                 } else if let Some(proof) = self
                     .proof_at(child.hash, child.counter)
-                    .or_else(|| self.recomputed(&passed.play(m)))
+                    .filter(|proof| proof.length <= left)
+                    .or_else(|| {
+                        self.recomputed(&passed.play(m))
+                            .filter(|proof| proof.length <= left)
+                    })
                 {
                     (proof.length, proof.limit)
                 } else {
@@ -1582,8 +1817,18 @@ impl<'a> Dfpn<'a, variant::Atomic> {
                     length: length + 1,
                     limit,
                 };
-                win = Some((proof, mates));
-                break;
+                if limit >= counter
+                    && proof.length <= remaining
+                    && win.is_none_or(|(best, _)| {
+                        proof.length < best.length
+                            || (proof.length == best.length && proof.limit > best.limit)
+                    })
+                {
+                    win = Some((proof, mates));
+                    if proof.length == 1 {
+                        break;
+                    }
+                }
             }
             self.var.scratch = moves;
             let Some((proof, mates)) = win else {
@@ -1592,6 +1837,9 @@ impl<'a> Dfpn<'a, variant::Atomic> {
             self.keep_win(&passed, proof, mates);
         }
         for child in children.iter_mut() {
+            if self.stopped || self.full {
+                break;
+            }
             if child.value.numbers.proof == 0 || child.value.numbers.disproof == 0 {
                 continue;
             }
@@ -1602,7 +1850,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
             self.var.aid.line = line;
             if reached.is_some_and(|(length, _)| length <= remaining) {
                 child.value = Value::WON;
-                child.simulated = true;
+                child.simulated = 1;
             } else if child.fresh {
                 child.value.numbers.proof = (child.value.numbers.proof / 2).max(1);
             }

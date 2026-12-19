@@ -47,7 +47,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -57,22 +57,87 @@ use shakmaty::{Color, Position as _, variant::Atomic};
 // documentation.
 use provari::chess::Rules;
 use provari::{
-    STACK, board, dfpn, ending, format, lines, model, nnue, position, search, tablebase, variant,
-    walk,
+    STACK, board, checkpoint, dfpn, format, lines, model, nnue, position, search, tablebase,
+    variant, walk,
 };
 
-use dfpn::{Dfpn, Guide};
+use dfpn::{Board as _, Dfpn, Guide};
 use tablebase::Tablebase;
 
 mod benchmark;
 #[cfg(feature = "antichess")]
 mod cli_antichess;
 mod cli_chess;
+mod signal;
 mod text;
 mod uci;
 
 /// The time a search has when given neither `--seconds` nor `--nodes`.
 const DEFAULT_SECONDS: f64 = 10.0;
+
+/// The public games. Each entry connects a name to a single set of rules
+/// for native searches, including the UCI commands and the network to load.
+#[derive(Clone, Copy)]
+struct Game {
+    name: &'static str,
+    network: &'static str,
+    model: Option<&'static str>,
+    prove: fn(&str, Options, Option<checkpoint::Header>) -> Result<bool, String>,
+    bench: fn(&[String], &Options) -> Result<(), String>,
+    refine: fn(&provari::chess::format::Header, &[u32], &Options) -> Result<(), String>,
+    uci: uci::Commands,
+}
+
+impl Game {
+    const fn of<G: Commanded>() -> Self
+    where
+        G::Pos: Default,
+    {
+        Self {
+            name: G::NAME,
+            network: if G::CHESS960 {
+                variant::Chess::NAME
+            } else {
+                G::NAME
+            },
+            model: G::MODEL,
+            prove: prove_as::<G>,
+            bench: bench_as::<G>,
+            refine: refine_as::<G>,
+            uci: uci::Commands::of::<G>(),
+        }
+    }
+
+    fn named(name: &str) -> Result<Self, String> {
+        GAMES
+            .into_iter()
+            .find(|game| game.name == name)
+            .ok_or_else(|| {
+                format!(
+                    "unknown --variant {name}. Expected one of {}",
+                    GAMES.map(|game| game.name).join(", ")
+                )
+            })
+    }
+}
+
+macro_rules! public_games {
+    ($($game:ident $(=> $field:ident)?),+ $(,)?) => {
+        const GAMES: [Game; [$(variant::$game::NAME),+].len()] = [
+            $(Game::of::<variant::$game>()),+
+        ];
+    };
+}
+include!("games.rs");
+
+/// The command line also accepts the comparison search for Atomic. It
+/// uses Atomic's proof format and has no network or UCI option of its own.
+fn cli_variant(name: &str) -> Result<&'static str, String> {
+    if name == cli_chess::ATOMIC {
+        return Ok(cli_chess::ATOMIC);
+    }
+    Ok(Game::named(name)?.name)
+}
 
 #[derive(Clone)]
 struct Options {
@@ -135,7 +200,13 @@ struct Options {
     until: Option<u32>,
     /// The variant proven: `atomic` (the default), `chess`, `chess960`,
     /// `3check`, `crazyhouse`, `antichess` or `atomic-layer` (`cli_chess`).
-    variant: String,
+    variant: &'static str,
+    /// Whether `--variant` was passed explicitly on the command line.
+    variant_given: bool,
+    /// Path to save/resume a `provari prove` checkpoint (`--checkpoint`).
+    checkpoint: Option<PathBuf>,
+    /// Seconds between periodic checkpoints during `provari prove`.
+    checkpoint_every: Option<f64>,
     /// Antichess `serve`: the MB of `--memory` for the table, the rest for
     /// proofs.
     table: Option<usize>,
@@ -197,6 +268,9 @@ fn main() {
 /// (`cli_antichess`).
 fn antichess_only(command: &str, args: &[String]) -> Result<(), String> {
     let (free, options) = parse(args)?;
+    if options.checkpoint.is_some() {
+        return Err("--checkpoint is for prove".into());
+    }
     if options.variant != "antichess" {
         return Err(format!("{command} is for --variant antichess"));
     }
@@ -217,20 +291,10 @@ fn antichess_only(command: &str, args: &[String]) -> Result<(), String> {
 /// `provari check`: every game's proofs by the checker that shares no code
 /// with the prover (`chess::check`).
 fn check_variant(args: &[String]) -> Result<bool, String> {
-    let at = args.iter().position(|arg| arg == "--variant");
-    let variant = at.and_then(|at| args.get(at + 1)).map(String::as_str);
-    match (at, variant) {
-        (Some(_), Some(variant))
-            if variant == "atomic" || cli_chess::VARIANTS.contains(&variant) =>
-        {
-            cli_chess::check(args)
-        }
-        (Some(_), other) => Err(format!(
-            "--variant is atomic, chess, chess960, 3check, crazyhouse or antichess, not {}",
-            other.unwrap_or("nothing")
-        )),
-        (None, _) => cli_chess::check(args),
+    if let Some(at) = args.iter().position(|arg| arg == "--variant") {
+        cli_variant(args.get(at + 1).map_or("nothing", String::as_str))?;
     }
+    cli_chess::check(args)
 }
 
 /// The version.
@@ -272,6 +336,8 @@ Main options:
   --tablebase-playout M    DTZ mate playout: auto, 0 (off), or max pieces
   --network FILE           the game's network from varifish, to guide the search
   --shorten                after a win, looks for shorter ones in the budget
+  --checkpoint PATH        saves progress on pause/timeout and resumes from it
+  --checkpoint-every S     also saves a checkpoint every S seconds while running
   --proofs PATH            where prove writes its proof (bench: a folder)
   --out PATH               where bench writes
   --through N              bench only the first N positions on this invocation
@@ -311,7 +377,10 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Options), String> {
         through: None,
         pgn: None,
         until: None,
-        variant: "atomic".to_owned(),
+        variant: variant::Atomic::NAME,
+        variant_given: false,
+        checkpoint: None,
+        checkpoint_every: None,
         table: None,
         tablebase_memory: None,
         share: false,
@@ -383,19 +452,16 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Options), String> {
             "--through" => options.through = Some(value()?.parse().map_err(|_| "bad --through")?),
             "--pgn" => options.pgn = Some(value()?.into()),
             "--until" => options.until = Some(value()?.parse().map_err(|_| "bad --until")?),
-            "--variant" => match value()?.as_str() {
-                variant @ ("atomic"
-                | "chess"
-                | "chess960"
-                | "3check"
-                | "crazyhouse"
-                | "antichess"
-                | cli_chess::ATOMIC) => options.variant = variant.to_owned(),
-                other => {
-                    return Err(format!(
-                        "--variant is atomic, chess, chess960, 3check, crazyhouse or antichess, not {other}"
-                    ));
+            "--variant" => {
+                options.variant = cli_variant(&value()?)?;
+                options.variant_given = true;
+            }
+            "--checkpoint" => options.checkpoint = Some(value()?.into()),
+            "--checkpoint-every" => match value()?.parse() {
+                Ok(seconds) if seconds > 0.0 && seconds <= 1e9 => {
+                    options.checkpoint_every = Some(seconds)
                 }
+                _ => return Err("--checkpoint-every takes positive seconds".into()),
             },
             "--table" => options.table = Some(value()?.parse().map_err(|_| "bad --table")?),
             "--tablebase-memory" => {
@@ -411,10 +477,17 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Options), String> {
             _ => free.push(arg.clone()),
         }
     }
+    if options.checkpoint_every.is_some() && options.checkpoint.is_none() {
+        return Err("--checkpoint-every needs --checkpoint".into());
+    }
     if options.variant != "antichess" {
+        let defer_tb_mem = options.checkpoint.is_some() && !options.variant_given;
         let antichess = [
             ("--table", options.table.is_some()),
-            ("--tablebase-memory", options.tablebase_memory.is_some()),
+            (
+                "--tablebase-memory",
+                options.tablebase_memory.is_some() && !defer_tb_mem,
+            ),
             ("--share", options.share),
         ];
         if let Some((name, _)) = antichess.iter().find(|(_, given)| *given) {
@@ -601,20 +674,14 @@ fn default_file(what: &str) -> Option<Result<PathBuf, String>> {
 /// (`default_file`), each that is missing told to `warn`. A game guided by
 /// varifish's network alone reads `--guide hand` or `none` as no network,
 /// and `network` as its network.
-fn with_defaults(options: &Options, game: &str, warn: &mut dyn FnMut(&str)) -> Options {
+fn with_defaults(options: &Options, game: Game, warn: &mut dyn FnMut(&str)) -> Options {
+    let guide = options.guide.as_deref();
     let mut options = options.clone();
-    // Chess's network guides Chess960 too.
-    let game = match game {
-        "chess960" => "chess",
-        game => game,
-    };
-    let guide = options.guide.clone();
-    let networked = matches!(game, "chess" | "3check" | "crazyhouse" | "antichess");
-    if networked && matches!(guide.as_deref(), Some("hand" | "none" | "network")) {
+    if game.model.is_none() && matches!(guide, Some("hand" | "none" | "network")) {
         options.guide = None;
     }
-    if matches!(guide.as_deref(), Some("hand" | "none")) {
-        if networked {
+    if matches!(guide, Some("hand" | "none")) {
+        if game.model.is_none() {
             options.network = None;
         }
         return options;
@@ -626,13 +693,11 @@ fn with_defaults(options: &Options, game: &str, warn: &mut dyn FnMut(&str)) -> O
             None
         }
     };
-    let named = options.network.is_some();
-    if !named {
-        options.network = take(game);
-    }
-    if game == "atomic" && options.model.is_none() && !named && guide.as_deref() != Some("network")
-    {
-        options.model = take("atomic-model");
+    if options.network.is_none() {
+        options.network = take(game.network);
+        if options.model.is_none() && guide != Some("network") {
+            options.model = game.model.and_then(take);
+        }
     }
     options
 }
@@ -720,6 +785,29 @@ impl Inputs {
         ready(&mut search, root, attacker, options);
         Ok(search)
     }
+
+    /// As `try_search`, allocating exact table cluster and proof place counts
+    /// for resuming a checkpoint.
+    fn try_search_exact(
+        &self,
+        root: &Atomic,
+        attacker: Color,
+        table_clusters: usize,
+        proofs_places: usize,
+        options: &Options,
+    ) -> Result<Dfpn<'_>, std::collections::TryReserveError> {
+        let mut search = Dfpn::try_with_threads_exact(
+            root,
+            self.tablebase.as_ref(),
+            self.guide(options),
+            options.deadline(),
+            table_clusters,
+            proofs_places,
+            options.threads,
+        )?;
+        ready(&mut search, root, attacker, options);
+        Ok(search)
+    }
 }
 
 /// Sets a new search up for `attacker`'s win as the options say: its node
@@ -766,6 +854,8 @@ trait Commanded: Rules {
     /// What a command opens once for all its searches: the guide and the
     /// tables its options name.
     type Inputs: Sync + Send + 'static;
+    /// The default provability model paired with this game's network.
+    const MODEL: Option<&'static str> = None;
     /// The extension of a proof's file in the game's format.
     const EXTENSION: &'static str = provari::chess::format::EXTENSION;
     /// Whether `--network`, `--tablebases` and `--tablebase-memory` are for
@@ -826,12 +916,6 @@ trait Commanded: Rules {
         provari::chess::parse_fen_as(fen, Self::CHESS960)
     }
 
-    /// How the game has ended at a root, if it has: the winner, none for a
-    /// draw, and why.
-    fn over(root: &Self::Pos) -> Option<(Option<Color>, &'static str)> {
-        provari::chess::search::over(root)
-    }
-
     /// A bound on a win's attacker moves, if the game's proofs can record
     /// one so long.
     fn bound(most: u32) -> Result<u32, String> {
@@ -851,6 +935,42 @@ trait Commanded: Rules {
         Self::equip(&mut search, inputs);
         ready(&mut search, root, attacker, options);
         Ok(search)
+    }
+
+    /// As `search`, allocating exact table cluster and proof place counts for
+    /// resuming a checkpoint.
+    fn search_exact<'a>(
+        inputs: &'a Self::Inputs,
+        root: &Self::Pos,
+        attacker: Color,
+        table_clusters: usize,
+        proofs_places: usize,
+        options: &Options,
+    ) -> Result<Dfpn<'a, Self>, String> {
+        let mut search =
+            Dfpn::for_rules_exact(attacker, table_clusters, proofs_places, options.threads)
+                .map_err(|error| format!("no memory for the search: {error}"))?;
+        Self::equip(&mut search, inputs);
+        ready(&mut search, root, attacker, options);
+        Ok(search)
+    }
+
+    /// Maximum piece count covered by loaded Syzygy proof-stop tablebases, or
+    /// 0 when none are loaded.
+    fn tablebase_pieces(_: &Self::Inputs) -> u32 {
+        0
+    }
+
+    /// Validates eligible proof-ending WDL tables and returns the canonical
+    /// SHA-256 hex digest of their material keys, or empty when none are loaded.
+    fn tablebase_wdl_sha256(_: &Self::Inputs) -> Result<String, String> {
+        Ok(String::new())
+    }
+
+    /// Whether Antichess depth-to-win (`.an0`) tablebases are loaded, which
+    /// omit <= 4-piece proofs from `Proofs` and recompute them on demand.
+    fn antichess_dtw(_: &Self::Inputs) -> bool {
+        false
     }
 
     /// Gives a new search what the command opened for the game.
@@ -923,12 +1043,6 @@ trait Commanded: Rules {
         None
     }
 
-    /// `provari uci`'s inputs, where the game's are the engine's own
-    /// (Atomic's, which `SyzygyPath` changes); else each `go` opens them.
-    fn shared(_: &Arc<Inputs>) -> Option<Arc<Self::Inputs>> {
-        None
-    }
-
     /// A win as `provari uci` reports it, from the search that found it: its
     /// proof's length, whether its lines end at tablebase verdicts, and a
     /// longest line of it; under `go mate`, with the tablebase
@@ -956,6 +1070,7 @@ trait Commanded: Rules {
 /// proofs written from its search's moves (`write_proof`).
 impl Commanded for variant::Atomic {
     type Inputs = Inputs;
+    const MODEL: Option<&'static str> = Some("atomic-model");
     const EXTENSION: &'static str = format::EXTENSION;
     const TABLEBASES: bool = true;
 
@@ -964,17 +1079,16 @@ impl Commanded for variant::Atomic {
     }
 
     /// Atomic's commands read every option but Antichess's, which `parse`
-    /// refuses.
-    fn refuse(_: &Options) -> Result<(), String> {
+    /// refuses unless deferred while resuming a checkpoint.
+    fn refuse(options: &Options) -> Result<(), String> {
+        if options.tablebase_memory.is_some() {
+            return Err("--tablebase-memory is for --variant antichess".into());
+        }
         Ok(())
     }
 
     fn position(fen: &str) -> Result<Atomic, String> {
         position(fen)
-    }
-
-    fn over(root: &Atomic) -> Option<(Option<Color>, &'static str)> {
-        ending(root)
     }
 
     /// Atomic's proofs record a win of any length.
@@ -992,6 +1106,30 @@ impl Commanded for variant::Atomic {
         inputs
             .try_search(root, attacker, options)
             .map_err(|error| format!("the search's memory: {error}"))
+    }
+
+    fn search_exact<'a>(
+        inputs: &'a Inputs,
+        root: &Atomic,
+        attacker: Color,
+        table_clusters: usize,
+        proofs_places: usize,
+        options: &Options,
+    ) -> Result<Dfpn<'a>, String> {
+        inputs
+            .try_search_exact(root, attacker, table_clusters, proofs_places, options)
+            .map_err(|error| format!("the search's memory: {error}"))
+    }
+
+    fn tablebase_pieces(inputs: &Inputs) -> u32 {
+        inputs.tablebase.as_ref().map_or(0, Tablebase::proof_pieces)
+    }
+
+    fn tablebase_wdl_sha256(inputs: &Inputs) -> Result<String, String> {
+        inputs
+            .tablebase
+            .as_ref()
+            .map_or_else(|| Ok(String::new()), Tablebase::wdl_fingerprint)
     }
 
     fn write(
@@ -1031,10 +1169,6 @@ impl Commanded for variant::Atomic {
         inputs.tablebase.as_ref()?.best_winning_move(pos)
     }
 
-    fn shared(inputs: &Arc<Inputs>) -> Option<Arc<Inputs>> {
-        Some(inputs.clone())
-    }
-
     /// Atomic's proof read back as written, whose tables end lines only when
     /// `TablebaseWins` is enabled and not under `go mate`.
     fn described(
@@ -1066,6 +1200,20 @@ impl Commanded for variant::Atomic {
     }
 }
 
+/// Computes the deadline for the next search slice and whether another slice
+/// may follow for periodic checkpointing (`--checkpoint-every`).
+fn next_slice(remaining_secs: Option<f64>, every: Option<f64>) -> (Instant, bool) {
+    let now = Instant::now();
+    match (remaining_secs, every) {
+        (Some(rem), Some(interval)) if interval < rem => {
+            (now + Duration::from_secs_f64(interval.max(0.0)), true)
+        }
+        (None, Some(interval)) => (now + Duration::from_secs_f64(interval.max(0.0)), true),
+        (Some(rem), _) => (now + Duration::from_secs_f64(rem.max(0.0)), false),
+        (None, None) => (now + Duration::from_secs_f64(3.2e7), false),
+    }
+}
+
 /// Searches one position for `attacker`'s win, by default the side to move's,
 /// and writes its proof when it finds one.
 fn run<G: Commanded>(
@@ -1075,12 +1223,67 @@ fn run<G: Commanded>(
     inputs: &G::Inputs,
     proof: Option<&Path>,
 ) -> Value {
+    run_inner::<G>(fen, attacker, options, inputs, proof, None, None)
+}
+
+/// Searches one position, optionally resuming from `resume` and stopping
+/// cleanly on `stop`, writing periodic and final checkpoints when
+/// `options.checkpoint` is set.
+#[allow(clippy::too_many_arguments)]
+fn run_inner<G: Commanded>(
+    fen: &str,
+    attacker: Option<Color>,
+    options: &Options,
+    inputs: &G::Inputs,
+    proof: Option<&Path>,
+    resume: Option<&checkpoint::Header>,
+    stop: Option<&'static AtomicBool>,
+) -> Value {
     let root = match G::position(fen) {
         Ok(root) => root,
         Err(error) => return json!({ "error": error }),
     };
+    let attacker = attacker.unwrap_or(root.turn());
+    if let Some(Err(error)) = options.most.map(G::bound) {
+        return json!({ "error": error });
+    }
+    let board = <G::Board as provari::chess::Play<G::Pos>>::of(&root);
+    let root_hash = board.hash();
+    let root_counter = board.halfmoves();
+    let canon_fen = provari::chess::fen(&root);
+    let tb_pieces = if options.tablebase_wins {
+        G::tablebase_pieces(inputs)
+    } else {
+        0
+    };
+    let tb_wdl_sha256 = if options.tablebase_wins && options.checkpoint.is_some() {
+        match G::tablebase_wdl_sha256(inputs) {
+            Ok(digest) => digest,
+            Err(error) => return json!({ "error": error }),
+        }
+    } else {
+        String::new()
+    };
+    let antichess_dtw = G::antichess_dtw(inputs);
+    let compat = checkpoint::Compatibility {
+        variant: options.variant,
+        root: &canon_fen,
+        root_hash,
+        root_counter,
+        attacker,
+        most: options.most,
+        tablebase_wins: options.tablebase_wins,
+        tablebase_pieces: tb_pieces,
+        tablebase_wdl_sha256: &tb_wdl_sha256,
+        antichess_dtw,
+    };
+    if let Some(header) = resume
+        && let Err(error) = header.validate(&compat)
+    {
+        return json!({ "error": error });
+    }
     // A game already over has nothing to prove: the result says how it ended.
-    if let Some((winner, reason)) = G::over(&root) {
+    if let Some((winner, reason)) = provari::chess::search::over(&root) {
         return json!({
             "found": false,
             "mate": null,
@@ -1090,51 +1293,312 @@ fn run<G: Commanded>(
             "ms": 0,
         });
     }
-    let attacker = attacker.unwrap_or(root.turn());
-    if let Some(Err(error)) = options.most.map(G::bound) {
-        return json!({ "error": error });
-    }
     // People are shown a win's longest line.
     let longest = options.status.is_some();
-    let mut shortened = None;
     // What the game's result says beyond every game's.
     let mut told = json!({});
-    let mut search = match G::search(inputs, &root, attacker, options) {
-        Ok(search) => search,
-        Err(error) => return json!({ "error": error }),
+
+    let (
+        mut search,
+        resumed,
+        actual_mb,
+        prior_nodes,
+        prior_elapsed_ms,
+        resumed_shorten,
+        node_limit,
+    ) = if let Some(header) = resume {
+        let Some(path) = options.checkpoint.as_deref() else {
+            return json!({ "error": "missing --checkpoint path" });
+        };
+        let (clusters, places) = match header.target_geometry(options.memory) {
+            Ok(geometry) => geometry,
+            Err(error) => return json!({ "error": error }),
+        };
+        let mb = checkpoint::Header::memory_mb_for(clusters, places);
+        let mut search = match G::search_exact(inputs, &root, attacker, clusters, places, options) {
+            Ok(search) => search,
+            Err(error) => return json!({ "error": error }),
+        };
+        if let Some(status) = &options.status {
+            status.note(&format!("Loading checkpoint {}...", path.display()));
+        }
+        let loaded = checkpoint::load(path, &mut search, &compat);
+        if let Some(status) = &options.status {
+            status.clear();
+        }
+        let loaded = match loaded {
+            Ok(loaded) => loaded,
+            Err(error) => return json!({ "error": error }),
+        };
+        let prior_nodes = search.nodes;
+        let limit = options
+            .nodes
+            .map(|session_nodes| prior_nodes.saturating_add(session_nodes));
+        if let Some(limit) = limit {
+            search.set_limit(limit);
+        }
+        (
+            search,
+            true,
+            Some(mb),
+            prior_nodes,
+            loaded.elapsed_ms,
+            loaded.shorten,
+            limit,
+        )
+    } else {
+        let search = match G::search(inputs, &root, attacker, options) {
+            Ok(search) => search,
+            Err(error) => return json!({ "error": error }),
+        };
+        (search, false, None, 0, 0, None, options.nodes)
     };
+    if let Some(stop) = stop {
+        search.set_stop(stop);
+    }
+
+    let save_checkpoint = |search: &Dfpn<'_, G>,
+                           elapsed_ms: u64,
+                           shorten: Option<checkpoint::ShortenState>,
+                           paused: bool|
+     -> Result<checkpoint::Header, String> {
+        let path = options.checkpoint.as_deref().expect("checkpoint path");
+        if let Some(status) = &options.status {
+            if paused {
+                status.note(&format!(
+                    "Saving checkpoint to {}... (Ctrl+C again to abort)",
+                    path.display()
+                ));
+            } else {
+                status.note(&format!("Saving checkpoint to {}...", path.display()));
+            }
+        }
+        let saved = checkpoint::save(
+            path,
+            search,
+            checkpoint::Meta {
+                variant: options.variant,
+                root: canon_fen.clone(),
+                root_hash,
+                root_counter,
+                most: options.most,
+                tablebase_pieces: tb_pieces,
+                tablebase_wdl_sha256: tb_wdl_sha256.clone(),
+                antichess_dtw,
+                elapsed_ms,
+                shorten_requested: options.shorten,
+                shorten,
+            },
+        );
+        if let Some(status) = &options.status {
+            status.clear();
+        }
+        saved
+    };
+
     // The clock and the time limit start once the search's memory is set
     // up, as an engine's do at `go`, after its hash is ready.
     let started = Instant::now();
-    search.set_deadline(options.deadline());
-    let mut moves = search.solve(&root);
-    let first_ms = started.elapsed().as_millis() as u64;
-    if options.shorten
-        && let Some(length) = moves
-    {
-        // The first win as written, which can already be shorter than
-        // the search's own length, as the walk takes each position's
-        // shortest proof.
-        let first = G::write(&search, inputs, &root, attacker, length, None, false, 1)
-            .map_or(length, |written| written.length);
-        let mut done = Shortened {
-            first,
-            first_ms,
-            first_nodes: search.nodes,
-            passes: 0,
-            ms: first_ms,
-            nodes: search.nodes,
+    let mut session_search = Duration::ZERO;
+    let mut remaining_secs = options.time_limit();
+    let mut save_error: Option<String> = None;
+    let mut shortened: Option<Shortened> = None;
+    let mut shorten_resume: Option<checkpoint::ShortenState> = None;
+    let mut moves: Option<u32>;
+    let first_ms: u64;
+
+    let run_shorten = |search: &mut Dfpn<'_, G>,
+                       mut best: u32,
+                       mut done: Shortened,
+                       session_search: &mut Duration,
+                       remaining_secs: &mut Option<f64>,
+                       save_error: &mut Option<String>|
+     -> (u32, Shortened, Option<checkpoint::ShortenState>) {
+        let mut completed_passes = done.passes;
+        search.clear_stopped(Duration::ZERO);
+        loop {
+            if best <= 1 {
+                done.shortest = true;
+                break;
+            }
+            let hit_node_limit = node_limit.is_some_and(|limit| search.nodes >= limit);
+            let interrupted = stop.is_some_and(|s| s.load(Ordering::Relaxed));
+            if remaining_secs.is_some_and(|rem| rem <= 0.0) || hit_node_limit || interrupted {
+                break;
+            }
+            let slice_start = Instant::now();
+            let (deadline, may_continue) = next_slice(*remaining_secs, options.checkpoint_every);
+            search.set_deadline(deadline);
+            let prior_slice = *session_search;
+            let shortening = search.shorten(&root, best, |search, _| {
+                done.ms =
+                    prior_elapsed_ms + (prior_slice + slice_start.elapsed()).as_millis() as u64;
+                done.nodes = search.nodes;
+            });
+            let slice_elapsed = slice_start.elapsed();
+            *session_search += slice_elapsed;
+            if let Some(rem) = remaining_secs {
+                *rem = (*rem - slice_elapsed.as_secs_f64()).max(0.0);
+            }
+            best = shortening.length;
+            done.shortest = shortening.shortest;
+            if shortening.shortest {
+                done.passes = completed_passes + shortening.passes;
+                break;
+            }
+            if shortening.passes > 0 {
+                done.passes = completed_passes + shortening.passes;
+                completed_passes += shortening.passes - 1;
+            }
+            let hit_node_limit = node_limit.is_some_and(|limit| search.nodes >= limit);
+            let interrupted = stop.is_some_and(|s| s.load(Ordering::Relaxed));
+            let budget_done =
+                remaining_secs.is_some_and(|rem| rem <= 0.0) || hit_node_limit || interrupted;
+            if search.proofs_full() || !may_continue || budget_done {
+                break;
+            }
+            if options.checkpoint.is_some() {
+                let state = checkpoint::ShortenState {
+                    first: done.first,
+                    first_ms: done.first_ms,
+                    first_nodes: done.first_nodes,
+                    best,
+                    ms: done.ms,
+                    nodes: done.nodes,
+                    passes: completed_passes,
+                };
+                let pause_start = Instant::now();
+                let saved = save_checkpoint(
+                    search,
+                    prior_elapsed_ms + session_search.as_millis() as u64,
+                    Some(state),
+                    false,
+                );
+                let pause_elapsed = pause_start.elapsed();
+                if let Err(error) = saved {
+                    *save_error = Some(error);
+                    break;
+                }
+                search.clear_stopped(pause_elapsed);
+            } else {
+                search.clear_stopped(Duration::ZERO);
+            }
+        }
+        let state = (!done.shortest).then_some(checkpoint::ShortenState {
+            first: done.first,
+            first_ms: done.first_ms,
+            first_nodes: done.first_nodes,
+            best,
+            ms: done.ms,
+            nodes: done.nodes,
+            passes: completed_passes,
+        });
+        (best, done, state)
+    };
+
+    if let Some(state) = resumed_shorten {
+        first_ms = state.first_ms;
+        let done = Shortened {
+            first: state.first,
+            first_ms: state.first_ms,
+            first_nodes: state.first_nodes,
+            passes: state.passes,
+            ms: state.ms,
+            nodes: state.nodes,
             shortest: false,
         };
-        let shortening = search.shorten(&root, length.min(first), |search, _| {
-            done.ms = started.elapsed().as_millis() as u64;
-            done.nodes = search.nodes;
-        });
-        done.passes = shortening.passes;
-        done.shortest = shortening.shortest;
-        moves = Some(shortening.length);
+        let (best, done, state) = run_shorten(
+            &mut search,
+            state.best,
+            done,
+            &mut session_search,
+            &mut remaining_secs,
+            &mut save_error,
+        );
+        moves = Some(best);
         shortened = Some(done);
+        shorten_resume = state;
+    } else {
+        loop {
+            let slice_start = Instant::now();
+            let (deadline, may_continue) = next_slice(remaining_secs, options.checkpoint_every);
+            search.set_deadline(deadline);
+            moves = search.solve(&root);
+            let slice_elapsed = slice_start.elapsed();
+            session_search += slice_elapsed;
+            if let Some(rem) = &mut remaining_secs {
+                *rem = (*rem - slice_elapsed.as_secs_f64()).max(0.0);
+            }
+            let hit_node_limit = node_limit.is_some_and(|limit| search.nodes >= limit);
+            let interrupted = stop.is_some_and(|s| s.load(Ordering::Relaxed));
+            let budget_done =
+                remaining_secs.is_some_and(|rem| rem <= 0.0) || hit_node_limit || interrupted;
+            if moves.is_some()
+                || !search.stopped
+                || search.proofs_full()
+                || !may_continue
+                || budget_done
+            {
+                break;
+            }
+            if options.checkpoint.is_some() {
+                let pause_start = Instant::now();
+                let saved = save_checkpoint(
+                    &search,
+                    prior_elapsed_ms + session_search.as_millis() as u64,
+                    None,
+                    false,
+                );
+                let pause_elapsed = pause_start.elapsed();
+                if let Err(error) = saved {
+                    save_error = Some(error);
+                    break;
+                }
+                search.clear_stopped(pause_elapsed);
+            } else {
+                search.clear_stopped(Duration::ZERO);
+            }
+        }
+        first_ms = prior_elapsed_ms + session_search.as_millis() as u64;
+        if options.shorten
+            && save_error.is_none()
+            && let Some(length) = moves
+        {
+            // The first win as written, which can already be shorter than
+            // the search's own length, as the walk takes each position's
+            // shortest proof. Account for the walk against the search budget
+            // so shortening preserves the original deadline and `mate_ms`.
+            let walk_start = Instant::now();
+            let first = G::write(&search, inputs, &root, attacker, length, None, false, 1)
+                .map_or(length, |written| written.length);
+            let walk_elapsed = walk_start.elapsed();
+            session_search += walk_elapsed;
+            if let Some(rem) = &mut remaining_secs {
+                *rem = (*rem - walk_elapsed.as_secs_f64()).max(0.0);
+            }
+            let done = Shortened {
+                first,
+                first_ms,
+                first_nodes: search.nodes,
+                passes: 0,
+                ms: first_ms,
+                nodes: search.nodes,
+                shortest: false,
+            };
+            let (best, done, state) = run_shorten(
+                &mut search,
+                length.min(first),
+                done,
+                &mut session_search,
+                &mut remaining_secs,
+                &mut save_error,
+            );
+            moves = Some(best);
+            shortened = Some(done);
+            shorten_resume = state;
+        }
     }
+
     let written = moves.map(|moves| {
         G::write(
             &search,
@@ -1152,12 +1616,40 @@ fn run<G: Commanded>(
         search.mates_dropped,
         search.short_drops(),
     );
+    let interrupted = stop.is_some_and(|s| s.load(Ordering::Relaxed));
+    let unfinished_solve = moves.is_none() && (search.stopped || full);
+    let unfinished_shorten = shorten_resume.is_some();
+    let mut saved_checkpoint: Option<(String, checkpoint::Header)> = None;
+    if options.checkpoint.is_some()
+        && save_error.is_none()
+        && (unfinished_solve || unfinished_shorten)
+    {
+        let total_ms = prior_elapsed_ms + session_search.as_millis() as u64;
+        match save_checkpoint(&search, total_ms, shorten_resume, interrupted) {
+            Ok(header) => {
+                let path = options
+                    .checkpoint
+                    .as_deref()
+                    .expect("checkpoint path")
+                    .display()
+                    .to_string();
+                saved_checkpoint = Some((path, header));
+            }
+            Err(error) => save_error = Some(error),
+        }
+    }
+
     let hardest = moves.is_none().then(|| search.line());
     G::told(&search, &mut told);
     let (nodes, root_numbers) = (search.nodes, search.root_numbers);
     // The search's memory is let go before the clock stops.
     drop(search);
-    let elapsed = started.elapsed().as_millis() as u64;
+    let session_ms = if options.checkpoint.is_some() {
+        session_search.as_millis() as u64
+    } else {
+        started.elapsed().as_millis() as u64
+    };
+    let elapsed = prior_elapsed_ms + session_ms;
     // The length of the proof as written: the format settles some positions
     // by their quickest win, so it can be shorter than the search's own.
     let mate = match &written {
@@ -1175,6 +1667,20 @@ fn run<G: Commanded>(
         result["attacker"] = json!(attacker.to_string());
     }
     options.budgets(&mut result);
+    if let Some(mb) = actual_mb {
+        result["memory_mb"] = json!(mb);
+    }
+    if resumed {
+        result["resumed"] = json!(true);
+        result["session_nodes"] = json!(nodes.saturating_sub(prior_nodes));
+        result["session_ms"] = json!(session_ms);
+    }
+    if interrupted && (unfinished_solve || unfinished_shorten) {
+        result["paused"] = json!(true);
+    }
+    if let Some((path, _)) = &saved_checkpoint {
+        result["checkpoint"] = json!(path);
+    }
     if let Some(shortened) = shortened {
         result["first_mate"] = json!(shortened.first);
         result["first_mate_ms"] = json!(shortened.first_ms);
@@ -1197,6 +1703,11 @@ fn run<G: Commanded>(
         // A win found before the proofs filled, while shortening it, stands.
         if moves.is_some() {
             result["proofs_full"] = json!(true);
+        } else if saved_checkpoint
+            .as_ref()
+            .is_some_and(|(_, h)| h.proofs_places >= provari::proofs::CAN_RESIZE_MIN)
+        {
+            result["error"] = json!("the proofs filled their memory: resume with more --memory");
         } else {
             result["error"] = json!("the proofs filled their memory: give more --memory");
         }
@@ -1230,7 +1741,10 @@ fn run<G: Commanded>(
             // For people: a longest line, and whether lines may end at
             // tablebase wins, which makes the length a bound.
             if let Some((line, at_table)) = written.longest {
-                let line: Vec<String> = line.into_iter().map(provari::chess::uci).collect();
+                let line: Vec<String> = line
+                    .into_iter()
+                    .map(|m| provari::chess::move_to_uci(m, G::CHESS960))
+                    .collect();
                 result["line"] = json!(line);
                 if at_table {
                     result["line_tablebase"] = json!(true);
@@ -1242,6 +1756,11 @@ fn run<G: Commanded>(
         }
         Some(Err(error)) => result["error"] = json!(error),
         None => {}
+    }
+    if let Some(error) = save_error
+        && result.get("error").is_none()
+    {
+        result["error"] = json!(error);
     }
     if let (Some(result), Value::Object(told)) = (result.as_object_mut(), told) {
         result.extend(told);
@@ -1323,6 +1842,9 @@ fn write_proof(
 /// `--model`, `--guide` and `--seed`.
 fn refine(args: &[String]) -> Result<(), String> {
     let (free, options) = parse(args)?;
+    if options.checkpoint.is_some() {
+        return Err("--checkpoint is for prove".into());
+    }
     let [input] = free.as_slice() else {
         return Err(
             "usage: provari refine PROOF --out REFINED.pvr --nodes N | --seconds S \
@@ -1332,18 +1854,10 @@ fn refine(args: &[String]) -> Result<(), String> {
     };
     let bytes = fs::read(input).map_err(|error| format!("{input}: {error}"))?;
     let (header, indices) = provari::chess::format::decode(&bytes)?;
-    use variant::{Antichess, Chess, Chess960, Crazyhouse, ThreeCheck};
-    let options = with_defaults(&options, header.variant, &mut warn);
-    let (header, indices) = (&header, &indices[..]);
-    match header.variant {
-        "atomic" => refine_as::<variant::Atomic>(header, indices, &options),
-        "chess" => refine_as::<Chess>(header, indices, &options),
-        "chess960" => refine_as::<Chess960>(header, indices, &options),
-        "3check" => refine_as::<ThreeCheck>(header, indices, &options),
-        "crazyhouse" => refine_as::<Crazyhouse>(header, indices, &options),
-        "antichess" => refine_as::<Antichess>(header, indices, &options),
-        other => Err(format!("a proof of {other}, which provari does not read")),
-    }
+    let game = Game::named(header.variant)
+        .map_err(|_| format!("a proof of {}, which provari does not read", header.variant))?;
+    let options = with_defaults(&options, game, &mut warn);
+    (game.refine)(&header, &indices, &options)
 }
 
 /// The tables of a game's command as the proofs' walks read them.
@@ -1510,22 +2024,154 @@ fn evaluate_lines(mut evaluate: impl FnMut(&str) -> Result<i32, String>) -> Resu
 /// holds no error, such as a bad FEN or a proof that could not be written,
 /// which people read on standard error.
 fn prove(args: &[String]) -> Result<bool, String> {
-    let (free, options) = parse(args)?;
-    let fen = free.join(" ");
-    use variant::{Antichess, AtomicLayer, Chess, Chess960, Crazyhouse, ThreeCheck};
-    let options = with_defaults(&options, &options.variant, &mut warn);
-    match options.variant.as_str() {
-        Chess::NAME => prove_as::<Chess>(&fen, options),
-        Chess960::NAME => prove_as::<Chess960>(&fen, options),
-        ThreeCheck::NAME => prove_as::<ThreeCheck>(&fen, options),
-        Crazyhouse::NAME => prove_as::<Crazyhouse>(&fen, options),
-        Antichess::NAME => prove_as::<Antichess>(&fen, options),
-        cli_chess::ATOMIC => prove_as::<AtomicLayer>(&fen, options),
-        _ => prove_as::<variant::Atomic>(&fen, options),
+    let (free, mut options) = parse(args)?;
+    let (fen, resume) = match options.checkpoint.as_deref() {
+        Some(path) => match fs::metadata(path) {
+            Ok(meta) => {
+                if !meta.is_file() {
+                    return Err(format!(
+                        "{}: checkpoint path is not a regular file",
+                        path.display()
+                    ));
+                }
+                let header = checkpoint::peek(path)?;
+                let current = env!("CARGO_PKG_VERSION");
+                if header.version != current {
+                    return Err(format!(
+                        "checkpoint was written by provari {}, not provari {current}: finish it \
+                         with that version or start fresh",
+                        header.version
+                    ));
+                }
+                if options.variant_given {
+                    if options.variant != header.variant {
+                        return Err(format!(
+                            "checkpoint is for --variant {}, not {}",
+                            header.variant, options.variant
+                        ));
+                    }
+                } else {
+                    options.variant = cli_variant(&header.variant)?;
+                }
+                let short_resume = free.is_empty();
+                let fen = if short_resume {
+                    header.root.clone()
+                } else {
+                    free.join(" ")
+                };
+                if short_resume {
+                    if options.attacker.is_none() {
+                        options.attacker = Some(header.attacker);
+                    }
+                    if options.most.is_none() {
+                        options.most = header.most;
+                    }
+                    if header.shorten_requested {
+                        options.shorten = true;
+                    }
+                }
+                if header.shorten.is_some() {
+                    if options.most.is_some() && options.most != header.most {
+                        return Err(
+                            "cannot change --most while resuming a --shorten checkpoint".into()
+                        );
+                    }
+                    options.shorten = true;
+                    if options.most.is_none() {
+                        options.most = header.most;
+                    }
+                }
+                (fen, Some(header))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+                    && !parent.is_dir()
+                {
+                    return Err(format!(
+                        "{}: checkpoint directory does not exist",
+                        parent.display()
+                    ));
+                }
+                if free.is_empty() {
+                    return Err(format!(
+                        "missing FEN ({} does not exist yet)",
+                        path.display()
+                    ));
+                }
+                (free.join(" "), None)
+            }
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        },
+        None => (free.join(" "), None),
+    };
+    if options.variant == cli_chess::ATOMIC {
+        return prove_as::<variant::AtomicLayer>(&fen, options, resume);
     }
+    let game = Game::named(options.variant)?;
+    let options = with_defaults(&options, game, &mut warn);
+    (game.prove)(&fen, options, resume)
 }
 
-fn prove_as<G: Commanded>(fen: &str, mut options: Options) -> Result<bool, String> {
+/// Resolves `path` by canonicalizing the longest existing prefix of its
+/// original components before appending any remaining components (preserving
+/// filesystem symlink-then-`..` semantics even when the target file does not
+/// exist yet).
+fn normalize_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let comps: Vec<_> = abs.components().collect();
+    for split in (1..=comps.len()).rev() {
+        let prefix: PathBuf = comps[..split].iter().collect();
+        if let Ok(mut canon) = fs::canonicalize(&prefix) {
+            for comp in &comps[split..] {
+                match comp {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        canon.pop();
+                    }
+                    other => canon.push(other),
+                }
+            }
+            return canon;
+        }
+    }
+    let mut cleaned = PathBuf::new();
+    for comp in comps {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                cleaned.pop();
+            }
+            other => cleaned.push(other),
+        }
+    }
+    cleaned
+}
+
+/// Whether two output paths refer to the same file (case-insensitively on
+/// macOS and Windows).
+fn paths_collide(a: &Path, b: &Path) -> bool {
+    let a = normalize_path(a);
+    let b = normalize_path(b);
+    #[cfg(any(target_os = "macos", windows))]
+    if let (Some(sa), Some(sb)) = (a.to_str(), b.to_str())
+        && sa.eq_ignore_ascii_case(sb)
+    {
+        return true;
+    }
+    a == b
+}
+
+fn prove_as<G: Commanded>(
+    fen: &str,
+    mut options: Options,
+    resume: Option<checkpoint::Header>,
+) -> Result<bool, String> {
     G::refuse(&options)?;
     if options.workers > 1 || options.out.is_some() {
         return Err("--workers and --out are for bench".into());
@@ -1533,22 +2179,49 @@ fn prove_as<G: Commanded>(fen: &str, mut options: Options) -> Result<bool, Strin
     if options.through.is_some() {
         return Err("--through is for bench".into());
     }
-    options.check_memory(1)?;
+    if let (Some(proof), Some(ckpt)) = (options.proofs.as_deref(), options.checkpoint.as_deref()) {
+        let partial = proof.with_extension("partial");
+        if paths_collide(proof, ckpt) || paths_collide(&partial, ckpt) {
+            return Err(
+                "--checkpoint and --proofs must not refer to the same file (or the proof's \
+                 .partial temporary file)"
+                    .into(),
+            );
+        }
+    }
+    if let Some(header) = &resume {
+        let (clusters, places) = header.target_geometry(options.memory)?;
+        let mb = checkpoint::Header::memory_mb_for(clusters, places);
+        options.check_memory_mb(mb, 1)?;
+    } else {
+        options.check_memory(1)?;
+    }
     if !options.json {
         options.status = Some(text::Status::new(options.progress));
     }
     let inputs = G::open(&options)?;
     let proof = options.proofs.clone();
+    let guard = options.checkpoint.is_some().then(signal::Guard::install);
+    let stop = guard.as_ref().map(signal::Guard::flag);
     let result = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(STACK)
             .spawn_scoped(scope, || {
-                run::<G>(fen, options.attacker, &options, &inputs, proof.as_deref())
+                run_inner::<G>(
+                    fen,
+                    options.attacker,
+                    &options,
+                    &inputs,
+                    proof.as_deref(),
+                    resume.as_ref(),
+                    stop,
+                )
             })
             .expect("cannot start the search")
             .join()
             .expect("the search failed")
     });
+    drop(guard);
     let Some(status) = &options.status else {
         println!("{result}");
         return Ok(result.get("error").is_none());
@@ -1576,21 +2249,19 @@ fn prove_as<G: Commanded>(fen: &str, mut options: Options) -> Result<bool, Strin
 /// Searches each position of a JSONL benchmark and appends a result for each.
 fn bench(args: &[String]) -> Result<(), String> {
     let (free, options) = parse(args)?;
-    use variant::{Antichess, AtomicLayer, Chess, Chess960, Crazyhouse, ThreeCheck};
-    let options = with_defaults(&options, &options.variant, &mut warn);
-    match options.variant.as_str() {
-        Chess::NAME => bench_as::<Chess>(&free, &options),
-        Chess960::NAME => bench_as::<Chess960>(&free, &options),
-        ThreeCheck::NAME => bench_as::<ThreeCheck>(&free, &options),
-        Crazyhouse::NAME => bench_as::<Crazyhouse>(&free, &options),
-        Antichess::NAME => bench_as::<Antichess>(&free, &options),
-        cli_chess::ATOMIC => bench_as::<AtomicLayer>(&free, &options),
-        _ => bench_as::<variant::Atomic>(&free, &options),
+    if options.variant == cli_chess::ATOMIC {
+        return bench_as::<variant::AtomicLayer>(&free, &options);
     }
+    let game = Game::named(options.variant)?;
+    let options = with_defaults(&options, game, &mut warn);
+    (game.bench)(&free, &options)
 }
 
 fn bench_as<G: Commanded>(free: &[String], options: &Options) -> Result<(), String> {
     G::refuse(options)?;
+    if options.checkpoint.is_some() {
+        return Err("--checkpoint is for prove".into());
+    }
     options.check_memory(options.workers)?;
     let inputs = G::open(options)?;
     benchmark::run(free, options, |position| {
@@ -1644,6 +2315,9 @@ fn bench_as<G: Commanded>(free: &[String], options: &Options) -> Result<(), Stri
 /// `--until N` stops it where the proof wins within N attacker moves.
 fn line(args: &[String]) -> Result<(), String> {
     let (free, options) = parse(args)?;
+    if options.checkpoint.is_some() {
+        return Err("--checkpoint is for prove".into());
+    }
     let (input, played) = free
         .split_first()
         .ok_or("usage: provari line PROOF [MOVES]")?;
@@ -2236,21 +2910,23 @@ mod tests {
         ] {
             let (_, options) = parse(&args(&["--variant", game])).unwrap();
             let mut told = 0;
-            let given = super::with_defaults(&options, game, &mut |_| told += 1);
+            let selected = super::Game::named(game).unwrap();
+            let given = super::with_defaults(&options, selected, &mut |_| told += 1);
             let taken = usize::from(given.network.is_some()) + usize::from(given.model.is_some());
             assert_eq!(taken + told, wanted, "{game}");
             for guide in ["hand", "none"] {
                 let (_, options) = parse(&args(&["--variant", game, "--guide", guide])).unwrap();
-                let given = super::with_defaults(&options, game, &mut |_| panic!("{game}"));
+                let given = super::with_defaults(&options, selected, &mut |_| panic!("{game}"));
                 assert!(given.network.is_none() && given.model.is_none(), "{game}");
             }
         }
         let (_, options) = parse(&args(&["--variant", "chess", "--network", "mine.nnue"])).unwrap();
-        let given = super::with_defaults(&options, "chess", &mut |_| panic!());
+        let chess = super::Game::named("chess").unwrap();
+        let given = super::with_defaults(&options, chess, &mut |_| panic!());
         assert_eq!(given.network.as_deref(), Some(Path::new("mine.nnue")));
         let (_, options) = parse(&args(&["--variant", "chess", "--guide", "model"])).unwrap();
         assert!(
-            super::with_defaults(&options, "chess", &mut |_| {})
+            super::with_defaults(&options, chess, &mut |_| {})
                 .guide
                 .is_some()
         );
@@ -2348,6 +3024,18 @@ mod tests {
             assert_eq!(checked["moves"], written.length, "{checked}");
         }
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_paths_follow_platform_case_rules() {
+        let dir = std::env::temp_dir().join(format!("provari-paths-{}", std::process::id()));
+        let proof = dir.join("win.pvr");
+        assert!(super::paths_collide(&proof, &dir.join("./win.pvr")));
+        assert!(!super::paths_collide(&proof, &dir.join("win.ckpt")));
+        assert_eq!(
+            super::paths_collide(&proof, &dir.join("WIN.pvr")),
+            cfg!(any(target_os = "macos", windows))
+        );
     }
 
     /// Every system the tests run on tells its memory, which `--max-memory`
@@ -2544,9 +3232,464 @@ mod tests {
             &["--seconds", "inf"],
             &["--seconds", "2e9"],
             &["--workers", "0"],
+            &["--checkpoint-every", "0", "--checkpoint", "c"],
+            &["--checkpoint-every", "-5", "--checkpoint", "c"],
+            &["--checkpoint-every", "NaN", "--checkpoint", "c"],
+            &["--checkpoint-every", "10"],
         ] {
             let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
             assert!(parse(&args).is_err(), "accepted {args:?}");
         }
+    }
+
+    /// `--checkpoint` pauses and resumes `prove` across every variant (with
+    /// both full and short resume commands, changed thread counts, mid-shorten
+    /// resume, `--most` transitions, and periodic saves), writing proofs that
+    /// pass the independent checker, and refuses incompatible or non-`prove`
+    /// invocations.
+    #[test]
+    fn checkpoints_pause_and_resume_across_variants() {
+        use std::sync::atomic::AtomicBool;
+
+        let args =
+            |args: &[&str]| -> Vec<String> { args.iter().map(|arg| (*arg).to_owned()).collect() };
+        let base = std::env::temp_dir().join(format!("provari-cli-ckpt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // 1. Atomic: pause via `run_inner`, resume with short form and 2 threads,
+        //    and check the resulting proof.
+        let atomic_fen = "r1b1kb1r/pp1p1qp1/2n1p3/1B3P1p/3PP3/2P5/PP4PP/R2QK2R w KQkq - 0 1";
+        let atomic_ckpt = base.join("atomic.ckpt");
+        let atomic_proof = base.join("atomic.pvr");
+        let atomic_ckpt_s = atomic_ckpt.to_str().unwrap();
+        let atomic_proof_s = atomic_proof.to_str().unwrap();
+        assert_eq!(
+            super::prove(&args(&[
+                atomic_fen,
+                "--guide",
+                "hand",
+                "--nodes",
+                "200",
+                "--memory",
+                "8",
+                "--checkpoint",
+                atomic_ckpt_s,
+            ])),
+            Ok(true)
+        );
+        assert!(atomic_ckpt.is_file());
+        // Short resume form (no FEN, changed threads) proves and writes a valid .pvr.
+        assert_eq!(
+            super::prove(&args(&[
+                "--guide",
+                "hand",
+                "--threads",
+                "2",
+                "--nodes",
+                "500000",
+                "--checkpoint",
+                atomic_ckpt_s,
+                "--proofs",
+                atomic_proof_s,
+            ])),
+            Ok(true)
+        );
+        assert_eq!(
+            super::check_variant(&args(&["--variant", "atomic", atomic_proof_s])),
+            Ok(true)
+        );
+
+        // 2. Every other variant: atomic-layer, chess, chess960, 3check,
+        //    crazyhouse, antichess (including --attacker black).
+        struct Case {
+            variant: &'static str,
+            fen: &'static str,
+            attacker: Option<&'static str>,
+            most: Option<&'static str>,
+            pause_nodes: &'static str,
+            resume_nodes: &'static str,
+        }
+        let cases = [
+            Case {
+                variant: "atomic-layer",
+                fen: "r1b1kb1r/pp1p1qp1/2n1p3/1B3P1p/3PP3/2P5/PP4PP/R2QK2R w KQkq - 0 1",
+                attacker: None,
+                most: None,
+                pause_nodes: "100",
+                resume_nodes: "500000",
+            },
+            Case {
+                variant: "chess",
+                fen: "4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1",
+                attacker: None,
+                most: None,
+                pause_nodes: "10",
+                resume_nodes: "500000",
+            },
+            Case {
+                variant: "chess960",
+                fen: "4k3/8/8/8/8/8/8/1R2K3 w B - 0 1",
+                attacker: None,
+                most: None,
+                pause_nodes: "10",
+                resume_nodes: "500000",
+            },
+            Case {
+                variant: "3check",
+                fen: "4k3/8/8/8/8/8/8/R3K3 w - - 3+3 0 1",
+                attacker: None,
+                most: None,
+                pause_nodes: "10",
+                resume_nodes: "500000",
+            },
+            Case {
+                variant: "crazyhouse",
+                fen: "4k3/8/8/4K3/8/8/8/8[RR] w - - 0 1",
+                attacker: None,
+                most: None,
+                pause_nodes: "10",
+                resume_nodes: "500000",
+            },
+            Case {
+                variant: "antichess",
+                fen: "rnbqkbnr/ppp1pppp/3p4/8/8/4P3/PPPP1PPP/RNBQKBNR w - - 0 2",
+                attacker: None,
+                most: Some("14"),
+                pause_nodes: "40",
+                resume_nodes: "500000",
+            },
+            Case {
+                variant: "chess",
+                fen: "4k3/8/8/8/8/2q5/8/4K3 w - - 0 1",
+                attacker: Some("black"),
+                most: None,
+                pause_nodes: "10",
+                resume_nodes: "500000",
+            },
+        ];
+        for (i, case) in cases.iter().enumerate() {
+            let (variant, fen, attacker, most, pause_nodes, resume_nodes) = (
+                case.variant,
+                case.fen,
+                case.attacker,
+                case.most,
+                case.pause_nodes,
+                case.resume_nodes,
+            );
+            let ckpt = base.join(format!("{variant}-{i}.ckpt"));
+            let pvr = base.join(format!("{variant}-{i}.pvr"));
+            let ckpt_s = ckpt.to_str().unwrap();
+            let pvr_s = pvr.to_str().unwrap();
+            let mut first = vec![
+                fen,
+                "--variant",
+                variant,
+                "--nodes",
+                pause_nodes,
+                "--memory",
+                "8",
+                "--checkpoint",
+                ckpt_s,
+            ];
+            if variant != "atomic-layer" {
+                first.extend(["--guide", "hand"]);
+            }
+            if let Some(a) = attacker {
+                first.extend(["--attacker", a]);
+            }
+            if let Some(m) = most {
+                first.extend(["--most", m]);
+            }
+            assert_eq!(super::prove(&args(&first)), Ok(true), "{variant} pause");
+            assert!(ckpt.is_file(), "{variant} did not write checkpoint");
+
+            // Mismatched variant is refused (atomic vs atomic-layer too).
+            let wrong_variant = if variant == "atomic-layer" {
+                "atomic"
+            } else {
+                "atomic-layer"
+            };
+            assert!(
+                super::prove(&args(&[
+                    "--variant",
+                    wrong_variant,
+                    "--checkpoint",
+                    ckpt_s,
+                    "--nodes",
+                    "10",
+                ]))
+                .is_err(),
+                "{variant} accepted wrong variant {wrong_variant}"
+            );
+
+            // Short resume infers variant, FEN, attacker, and most.
+            let mut second = vec![
+                "--nodes",
+                resume_nodes,
+                "--threads",
+                "2",
+                "--checkpoint",
+                ckpt_s,
+                "--proofs",
+                pvr_s,
+            ];
+            if variant != "atomic-layer" {
+                second.extend(["--guide", "hand"]);
+            }
+            assert_eq!(super::prove(&args(&second)), Ok(true), "{variant} resume");
+            assert_eq!(
+                super::check_variant(&args(&["--variant", variant, pvr_s])),
+                Ok(true),
+                "{variant} proof failed check"
+            );
+        }
+
+        // 3. Mid-`--shorten` pause and resume via `run_inner` to inspect JSON directly.
+        let inputs = Inputs {
+            tablebase: None,
+            network: None,
+            model: None,
+        };
+        let chess_inputs: <provari::variant::Chess as super::Commanded>::Inputs = (None, None);
+        let shorten_fen = "4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1";
+        let shorten_ckpt = base.join("shorten.ckpt");
+        let shorten_p1 = base.join("shorten-1.pvr");
+        let shorten_p2 = base.join("shorten-2.pvr");
+        // Find how many nodes the first win takes so we can stop mid-shorten.
+        let (_, probe_opts) = parse(&args(&[
+            "--variant",
+            "chess",
+            "--nodes",
+            "500000",
+            "--memory",
+            "8",
+        ]))
+        .unwrap();
+        let probe = super::run_inner::<provari::variant::Chess>(
+            shorten_fen,
+            None,
+            &probe_opts,
+            &chess_inputs,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(probe["found"], true, "{probe}");
+        let first_nodes = probe["nodes"].as_u64().unwrap();
+        let mid_budget = (first_nodes + 10).to_string();
+        let (_, mut s1_opts) = parse(&args(&[
+            "--variant",
+            "chess",
+            "--shorten",
+            "--nodes",
+            &mid_budget,
+            "--memory",
+            "8",
+            "--checkpoint",
+            shorten_ckpt.to_str().unwrap(),
+        ]))
+        .unwrap();
+        s1_opts.json = true;
+        let r1 = super::run_inner::<provari::variant::Chess>(
+            shorten_fen,
+            None,
+            &s1_opts,
+            &chess_inputs,
+            Some(&shorten_p1),
+            None,
+            None,
+        );
+        assert_eq!(r1["found"], true, "{r1}");
+        assert_eq!(r1["shortest"], false, "{r1}");
+        assert!(r1["checkpoint"].is_string(), "{r1}");
+        assert_eq!(
+            super::check_variant(&args(&["--variant", "chess", shorten_p1.to_str().unwrap()])),
+            Ok(true)
+        );
+        let header = provari::checkpoint::peek(&shorten_ckpt).unwrap();
+        assert!(header.shorten.is_some(), "{header:?}");
+
+        let (_, mut s2_opts) = parse(&args(&[
+            "--variant",
+            "chess",
+            "--shorten",
+            "--nodes",
+            "500000",
+            "--checkpoint",
+            shorten_ckpt.to_str().unwrap(),
+        ]))
+        .unwrap();
+        s2_opts.json = true;
+        let r2 = super::run_inner::<provari::variant::Chess>(
+            shorten_fen,
+            None,
+            &s2_opts,
+            &chess_inputs,
+            Some(&shorten_p2),
+            Some(&header),
+            None,
+        );
+        assert_eq!(r2["found"], true, "{r2}");
+        assert_eq!(r2["shortest"], true, "{r2}");
+        assert_eq!(r2["resumed"], true, "{r2}");
+        assert!(r2.get("checkpoint").is_none(), "{r2}");
+        assert!(r2["mate"].as_u64().unwrap() <= r1["mate"].as_u64().unwrap());
+        assert_eq!(
+            super::check_variant(&args(&["--variant", "chess", shorten_p2.to_str().unwrap()])),
+            Ok(true)
+        );
+
+        // 4. External stop flag (`paused: true`) and periodic `--checkpoint-every`.
+        static TEST_STOP: AtomicBool = AtomicBool::new(false);
+        TEST_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+        let paused_ckpt = base.join("paused.ckpt");
+        let (_, paused_opts) = parse(&args(&[
+            "--nodes",
+            "500000",
+            "--memory",
+            "8",
+            "--checkpoint",
+            paused_ckpt.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let paused_res = super::run_inner::<provari::variant::Atomic>(
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            None,
+            &paused_opts,
+            &inputs,
+            None,
+            None,
+            Some(&TEST_STOP),
+        );
+        assert_eq!(paused_res["found"], false, "{paused_res}");
+        assert_eq!(paused_res["paused"], true, "{paused_res}");
+        assert!(paused_res["checkpoint"].is_string(), "{paused_res}");
+        assert!(paused_ckpt.is_file());
+
+        let every_ckpt = base.join("every.ckpt");
+        let (_, every_opts) = parse(&args(&[
+            "--seconds",
+            "0.05",
+            "--checkpoint-every",
+            "0.01",
+            "--memory",
+            "8",
+            "--checkpoint",
+            every_ckpt.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let every_res = super::run_inner::<provari::variant::Atomic>(
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            None,
+            &every_opts,
+            &inputs,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(every_res["found"], false, "{every_res}");
+        assert!(every_res["checkpoint"].is_string(), "{every_res}");
+        assert!(provari::checkpoint::peek(&every_ckpt).is_ok());
+
+        // 5. Refusals: non-`prove` commands, missing FEN/dir, shrinking memory,
+        //    mismatched FEN / attacker / --tablebase-wins.
+        let dummy = base.join("dummy.jsonl");
+        std::fs::write(&dummy, "").unwrap();
+        assert!(
+            super::bench(&args(&[
+                dummy.to_str().unwrap(),
+                "--out",
+                base.join("out.jsonl").to_str().unwrap(),
+                "--checkpoint",
+                atomic_ckpt_s,
+            ]))
+            .is_err()
+        );
+        assert!(super::uci::run(&args(&["--checkpoint", atomic_ckpt_s])).is_err());
+        assert!(
+            super::refine(&args(&[
+                atomic_proof_s,
+                "--out",
+                base.join("ref.pvr").to_str().unwrap(),
+                "--nodes",
+                "10",
+                "--checkpoint",
+                atomic_ckpt_s,
+            ]))
+            .is_err()
+        );
+        assert!(super::line(&args(&[atomic_proof_s, "--checkpoint", atomic_ckpt_s])).is_err());
+        assert!(
+            super::prove(&args(&[
+                "--checkpoint",
+                base.join("missing.ckpt").to_str().unwrap(),
+            ]))
+            .is_err()
+        );
+        assert!(
+            super::prove(&args(&[
+                atomic_fen,
+                "--checkpoint",
+                base.join("no-such-dir").join("c.ckpt").to_str().unwrap(),
+            ]))
+            .is_err()
+        );
+        // Shrinking memory below checkpoint's 8 MB fails cleanly.
+        assert!(
+            super::prove(&args(&[
+                "--guide",
+                "hand",
+                "--memory",
+                "2",
+                "--nodes",
+                "10",
+                "--checkpoint",
+                atomic_ckpt_s,
+            ]))
+            .is_err()
+        );
+        // Mismatched FEN, attacker, and --tablebase-wins fail cleanly.
+        assert_eq!(
+            super::prove(&args(&[
+                "4k3/8/8/8/8/8/8/4K2R w K - 0 1",
+                "--guide",
+                "hand",
+                "--nodes",
+                "10",
+                "--checkpoint",
+                atomic_ckpt_s,
+            ])),
+            Ok(false)
+        );
+        assert_eq!(
+            super::prove(&args(&[
+                atomic_fen,
+                "--guide",
+                "hand",
+                "--attacker",
+                "black",
+                "--nodes",
+                "10",
+                "--checkpoint",
+                atomic_ckpt_s,
+            ])),
+            Ok(false)
+        );
+        assert_eq!(
+            super::prove(&args(&[
+                atomic_fen,
+                "--guide",
+                "hand",
+                "--tablebase-wins",
+                "--nodes",
+                "10",
+                "--checkpoint",
+                atomic_ckpt_s,
+            ])),
+            Ok(false)
+        );
+
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

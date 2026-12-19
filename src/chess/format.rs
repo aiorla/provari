@@ -106,6 +106,9 @@ pub fn ordered(legal: &MoveList) -> Vec<Move> {
 /// after which the opponent is in check first, then the others, each group
 /// in square order.
 pub fn attacking<P: Game>(pos: &P, legal: &MoveList) -> Vec<Move> {
+    if !P::HAS_CHECKS {
+        return ordered(legal);
+    }
     let mut moves: Vec<(Move, bool)> = legal
         .iter()
         .map(|&m| (m, play(pos, m).is_check()))
@@ -151,9 +154,9 @@ struct Walk<'t, P, F> {
     /// Each attacker position proven, by key: the counters and lengths it
     /// was proven at, none at a counter as high with a length as short as
     /// another's.
-    proven: HashMap<u64, Vec<(u32, u32)>>,
+    proven: HashMap<u64, Proven, ZobristBuildHasher>,
     /// The positions of the line being walked.
-    line: HashSet<u64>,
+    line: HashSet<u64, ZobristBuildHasher>,
     walked: u64,
     /// Where a proof is read back, each attacker position's moves.
     record: Option<Moves<P>>,
@@ -227,9 +230,12 @@ where
         self.line.remove(&key);
         self.walked += 1;
         self.note(pos, key, counter, length, played);
-        let known = self.proven.entry(key).or_default();
-        known.retain(|&(at, shortest)| at > counter || shortest < length);
-        known.push((counter, length));
+        match self.proven.get_mut(&key) {
+            Some(entry) => entry.insert(counter, length),
+            None => {
+                self.proven.insert(key, Proven::One(counter, length));
+            }
+        }
         Ok(length)
     }
 
@@ -254,6 +260,9 @@ where
         }
         if budget == 0 {
             return Err(format!("{}: its line has no move left", fen(pos)));
+        }
+        if !P::HAS_CHECKS {
+            return Ok(Settled::Open(ordered(legal)));
         }
         let mut moves = Vec::with_capacity(legal.len());
         for &m in legal {
@@ -350,12 +359,7 @@ where
     /// The least length a position was proven with at a counter at least
     /// `counter`, if within `budget`.
     fn known(&self, key: u64, counter: u32, budget: u32) -> Option<u32> {
-        self.proven
-            .get(&key)?
-            .iter()
-            .filter(|&&(at, length)| at >= counter && length <= budget)
-            .map(|&(_, length)| length)
-            .min()
+        self.proven.get(&key)?.known(counter, budget)
     }
 
     /// A defender position's length: the longest of the attacker positions
@@ -408,8 +412,8 @@ pub fn write<P: Game>(
             pieces: 0,
             source,
             indices: Vec::new(),
-            proven: HashMap::new(),
-            line: HashSet::new(),
+            proven: HashMap::with_hasher(ZobristBuildHasher::default()),
+            line: HashSet::with_hasher(ZobristBuildHasher::default()),
             walked: 0,
             record: None,
         };
@@ -558,8 +562,8 @@ pub fn read<P: Game>(
             moves.get(index).copied()
         },
         indices: Vec::new(),
-        proven: HashMap::new(),
-        line: HashSet::new(),
+        proven: HashMap::with_hasher(ZobristBuildHasher::default()),
+        line: HashSet::with_hasher(ZobristBuildHasher::default()),
         walked: 0,
         record: Some(HashMap::new()),
     };
@@ -607,6 +611,308 @@ pub fn from_search_with_tables<R: Rules>(
             }
             let m = search.proof(key, counter(pos))?.m?;
             ordered.iter().copied().find(|&legal| packed(legal) == m)
+        },
+    )
+}
+
+#[inline(always)]
+fn packed_number(m: crate::board::Move) -> u32 {
+    let piece = m.promotion().map_or(0, |role| role as u32 - 1);
+    ((m.from() as u32) * 64 + m.to() as u32) * 8 + piece
+}
+
+/// Identity hasher for already-uniform 64-bit Zobrist keys inside `WalkAnti`.
+#[derive(Default)]
+struct ZobristHasher(u64);
+
+impl std::hash::Hasher for ZobristHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    fn write(&mut self, _bytes: &[u8]) {
+        unreachable!("ZobristHasher only hashes u64 keys");
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, key: u64) {
+        self.0 = key;
+    }
+}
+
+type ZobristBuildHasher = std::hash::BuildHasherDefault<ZobristHasher>;
+
+/// Inline single-entry storage for proven `(counter, length)` pairs, avoiding
+/// millions of heap `Vec` allocations when a position is proven at one counter.
+enum Proven {
+    One(u32, u32),
+    Many(Vec<(u32, u32)>),
+}
+
+impl Proven {
+    #[inline(always)]
+    fn known(&self, counter: u32, budget: u32) -> Option<u32> {
+        match self {
+            Proven::One(at, length) => (*at >= counter && *length <= budget).then_some(*length),
+            Proven::Many(list) => list
+                .iter()
+                .filter(|&&(at, length)| at >= counter && length <= budget)
+                .map(|&(_, length)| length)
+                .min(),
+        }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, counter: u32, length: u32) {
+        match self {
+            Proven::One(at, shortest) => {
+                if *at <= counter && *shortest >= length {
+                    *at = counter;
+                    *shortest = length;
+                } else {
+                    let prev = (*at, *shortest);
+                    *self = Proven::Many(vec![prev, (counter, length)]);
+                }
+            }
+            Proven::Many(list) => {
+                list.retain(|&(at, shortest)| at > counter || shortest < length);
+                list.push((counter, length));
+            }
+        }
+    }
+}
+
+/// Tablebase verdict callback for bitboard Antichess positions.
+pub type AntiTables<'a> =
+    &'a dyn Fn(&crate::chess::position::Position<crate::chess::position::Anti>) -> Option<bool>;
+
+/// Bitboard Antichess walk mirroring [`Walk`] bit-for-bit without `shakmaty`
+/// cloning, move generation, or full-board Zobrist rehashing.
+struct WalkAnti<'t, F> {
+    attacker: Color,
+    tables: Option<AntiTables<'t>>,
+    pieces: usize,
+    source: F,
+    indices: Vec<u32>,
+    proven: HashMap<u64, Proven, ZobristBuildHasher>,
+    line: HashSet<u64, ZobristBuildHasher>,
+    walked: u64,
+}
+
+impl<F> WalkAnti<'_, F>
+where
+    F: FnMut(
+        &crate::chess::position::Position<crate::chess::position::Anti>,
+        u64,
+        u32,
+        &[crate::board::Move],
+    ) -> Option<crate::board::Move>,
+{
+    #[inline]
+    fn verdict(
+        &self,
+        pos: &crate::chess::position::Position<crate::chess::position::Anti>,
+    ) -> Option<(bool, usize)> {
+        let tables = self.tables?;
+        if pos.halfmoves() != 0 {
+            return None;
+        }
+        tables(pos).map(|win| (win, pos.pieces() as usize))
+    }
+
+    #[inline]
+    fn known(&self, key: u64, counter: u32, budget: u32) -> Option<u32> {
+        self.proven.get(&key)?.known(counter, budget)
+    }
+
+    fn pos_fen(pos: &crate::chess::position::Position<crate::chess::position::Anti>) -> String {
+        pos.to_antichess().map(|p| fen(&p)).unwrap_or_default()
+    }
+
+    fn attacks(
+        &mut self,
+        pos: &crate::chess::position::Position<crate::chess::position::Anti>,
+        budget: u32,
+    ) -> Result<u32, String> {
+        let mut moves = pos.moves();
+        match pos.ending(moves.as_slice().len()) {
+            Ending::Won(winner) if winner == self.attacker => return Ok(0),
+            Ending::Open => {}
+            _ => {
+                return Err(format!(
+                    "{}: the game ends before the win",
+                    Self::pos_fen(pos)
+                ));
+            }
+        }
+        let counter = pos.halfmoves();
+        if counter > LAST_COUNTER {
+            return Err(format!("{}: past the 50-move limit", Self::pos_fen(pos)));
+        }
+        let key = pos.key();
+        if let Some(length) = self.known(key, counter, budget) {
+            return Ok(length);
+        }
+        if !self.line.insert(key) {
+            return Err(format!("{}: a line repeats it", Self::pos_fen(pos)));
+        }
+        let length = if let Some((true, pieces)) = self.verdict(pos) {
+            self.pieces = self.pieces.max(pieces);
+            0
+        } else {
+            if budget == 0 {
+                return Err(format!("{}: its line has no move left", Self::pos_fen(pos)));
+            }
+            moves
+                .as_mut_slice()
+                .sort_unstable_by_key(|&m| packed_number(m));
+            let slice = moves.as_slice();
+            let m = if let [only] = *slice {
+                only
+            } else {
+                let m = (self.source)(pos, key, budget, slice).ok_or_else(|| {
+                    format!("{}: no proof holds at its counter", Self::pos_fen(pos))
+                })?;
+                let index = slice.iter().position(|&legal| legal == m).ok_or_else(|| {
+                    format!("{}: the proof's move is not legal", Self::pos_fen(pos))
+                })?;
+                self.indices.push(index as u32);
+                m
+            };
+            1 + self.defends(&pos.play(m), budget - 1)?
+        };
+        self.line.remove(&key);
+        self.walked += 1;
+        match self.proven.get_mut(&key) {
+            Some(entry) => entry.insert(counter, length),
+            None => {
+                self.proven.insert(key, Proven::One(counter, length));
+            }
+        }
+        Ok(length)
+    }
+
+    fn defends(
+        &mut self,
+        pos: &crate::chess::position::Position<crate::chess::position::Anti>,
+        budget: u32,
+    ) -> Result<u32, String> {
+        let mut replies = pos.moves();
+        match pos.ending(replies.as_slice().len()) {
+            Ending::Won(winner) if winner == self.attacker => return Ok(0),
+            Ending::Open => {}
+            _ => {
+                return Err(format!(
+                    "{}: the game ends without the win",
+                    Self::pos_fen(pos)
+                ));
+            }
+        }
+        if pos.halfmoves() > LAST_COUNTER {
+            return Err(format!("{}: past the 50-move limit", Self::pos_fen(pos)));
+        }
+        if let Some((false, pieces)) = self.verdict(pos) {
+            self.pieces = self.pieces.max(pieces);
+            return Ok(0);
+        }
+        let key = pos.key();
+        if !self.line.insert(key) {
+            return Err(format!("{}: a line repeats it", Self::pos_fen(pos)));
+        }
+        replies
+            .as_mut_slice()
+            .sort_unstable_by_key(|&m| packed_number(m));
+        let mut longest = 0;
+        for &reply in replies.as_slice() {
+            longest = longest.max(self.attacks(&pos.play(reply), budget)?);
+        }
+        self.line.remove(&key);
+        Ok(longest)
+    }
+}
+
+/// Writes an Antichess proof directly on bitboard `Position<Anti>`, producing
+/// bit-for-bit identical `.pvr` output to [`write`].
+pub fn write_antichess(
+    root: &shakmaty::variant::Antichess,
+    attacker: Color,
+    most: u32,
+    tables: Option<AntiTables<'_>>,
+    source: impl FnMut(
+        &crate::chess::position::Position<crate::chess::position::Anti>,
+        u64,
+        u32,
+        &[crate::board::Move],
+    ) -> Option<crate::board::Move>,
+) -> Result<Written, String> {
+    let fast_root = crate::chess::position::Position::<crate::chess::position::Anti>::of(root);
+    let (pieces, indices, walked, moves) = {
+        let mut walk = WalkAnti {
+            attacker,
+            tables,
+            pieces: 0,
+            source,
+            indices: Vec::new(),
+            proven: HashMap::with_hasher(ZobristBuildHasher::default()),
+            line: HashSet::with_hasher(ZobristBuildHasher::default()),
+            walked: 0,
+        };
+        let moves = if fast_root.turn() == attacker {
+            walk.attacks(&fast_root, most)?
+        } else {
+            walk.defends(&fast_root, most)?
+        };
+        (walk.pieces, walk.indices, walk.walked, moves)
+    };
+    let header = Header {
+        variant: "antichess",
+        root: fen(root),
+        attacker,
+        tablebases: pieces,
+        moves,
+        positions: indices.len() as u64,
+    };
+    let body = pack_indices(&indices);
+    drop(indices);
+    let bytes = encode_body(&header, &body)?;
+    Ok(Written {
+        header,
+        walked,
+        bytes,
+    })
+}
+
+/// Fast bitboard counterpart of [`from_search_with_tables`] for Antichess.
+pub fn from_search_antichess(
+    search: &Dfpn<'_, crate::variant::Antichess>,
+    root: &shakmaty::variant::Antichess,
+    most: u32,
+    tables: Option<AntiTables<'_>>,
+) -> Result<Written, String> {
+    let dtw = search.aid_kept().tablebases();
+    let shared_answers = search.aid_kept().answers();
+    let mut answers = HashMap::new();
+    write_antichess(
+        root,
+        search.attacker(),
+        most,
+        tables,
+        |pos, key, budget, ordered| {
+            if let Some(dtw) = dtw
+                && let Some(m) = crate::antichess::tablebases::quickest_pos(
+                    dtw,
+                    shared_answers,
+                    &mut answers,
+                    pos,
+                    budget,
+                    ordered,
+                )
+            {
+                return Some(m);
+            }
+            search.proof(key, pos.halfmoves())?.m
         },
     )
 }

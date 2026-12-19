@@ -589,6 +589,7 @@ impl List {
     }
 
     /// Adds a row if `keep`, without a branch on it.
+    #[inline(always)]
     pub(crate) fn push_if(&mut self, row: u32, keep: bool) {
         self.rows[self.len].write(row);
         self.len += usize::from(keep);
@@ -852,6 +853,13 @@ struct Stack {
 }
 
 impl<K: Inputs, const H: usize> Network<K, H> {
+    #[cfg(test)]
+    pub(crate) fn shift_biases(&mut self, delta: i16) {
+        for bias in self.biases.iter_mut() {
+            *bias = bias.saturating_add(delta);
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Network<K, H>, String> {
         let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
         Network::from_bytes(&bytes)
@@ -1237,44 +1245,45 @@ impl<K: Inputs, const H: usize> Network<K, H> {
         out: &mut Transformed,
     ) {
         let us = pos.turn();
+        let mut scratch = [[MaybeUninit::<i16>::uninit(); H]; 2];
+        let mut has_vectors = [false; 2];
         for (half, side) in [us, !us].into_iter().enumerate() {
             let base = &accumulator.threats[side as usize];
-            let mut scratch = [MaybeUninit::<i16>::uninit(); H];
-            let mut has_vectors = false;
             K::vectors(P::net_more(&pos.more), side, |vector| {
                 let row = &self.vectors[vector * H..(vector + 1) * H];
-                if !has_vectors {
-                    for (slot, (&base_val, &value)) in scratch.iter_mut().zip(base.iter().zip(row))
+                if !has_vectors[half] {
+                    for (slot, (&base_val, &value)) in
+                        scratch[half].iter_mut().zip(base.iter().zip(row))
                     {
                         slot.write(base_val.wrapping_add(value));
                     }
-                    has_vectors = true;
+                    has_vectors[half] = true;
                 } else {
-                    // SAFETY: `has_vectors` is true, so every element of `scratch`
-                    // was initialized on the first vector.
-                    let dst = unsafe { &mut *(&raw mut scratch).cast::<[i16; H]>() };
+                    // SAFETY: `has_vectors[half]` is true, so every element of
+                    // `scratch[half]` was initialized on the first vector.
+                    let dst = unsafe { &mut *(&raw mut scratch[half]).cast::<[i16; H]>() };
                     for (sum, &value) in dst.iter_mut().zip(row) {
                         *sum = sum.wrapping_add(value);
                     }
                 }
             });
-            let threats = if has_vectors {
-                // SAFETY: `has_vectors` is true, so every element of `scratch`
-                // has been initialized.
-                unsafe { &*(&raw const scratch).cast::<[i16; H]>() }
-            } else {
-                base
-            };
-            let place: &mut [u8; INPUTS / 2] = (&mut out.values
-                [half * (INPUTS / 2)..(half + 1) * (INPUTS / 2)])
-                .try_into()
-                .expect("a side's places");
-            products(&accumulator.piece_squares[side as usize], threats, place);
-            if H < INPUTS {
-                place[H / 2..].fill(0);
-            }
         }
-        out.list_half::<H>();
+        let threats = |half: usize, side: Color| -> &[i16; H] {
+            if has_vectors[half] {
+                // SAFETY: `has_vectors[half]` is true, so every element of
+                // `scratch[half]` has been initialized.
+                unsafe { &*(&raw const scratch[half]).cast::<[i16; H]>() }
+            } else {
+                &accumulator.threats[side as usize]
+            }
+        };
+        transform_pair(
+            [
+                (&accumulator.piece_squares[us as usize], threats(0, us)),
+                (&accumulator.piece_squares[!us as usize], threats(1, !us)),
+            ],
+            out,
+        );
     }
 
     /// `output_from` for a position with `us` to move, whose pieces the
@@ -1308,21 +1317,14 @@ impl<K: Inputs, const H: usize> Network<K, H> {
     /// 512, at the first H / 2 places of the side's 512, the rest zero; and
     /// which chunks of four outputs are not all zero.
     pub fn transform_for(&self, accumulator: &Accumulator<H>, us: Color, out: &mut Transformed) {
-        for (half, side) in [us as usize, !us as usize].into_iter().enumerate() {
-            let place: &mut [u8; INPUTS / 2] = (&mut out.values
-                [half * (INPUTS / 2)..(half + 1) * (INPUTS / 2)])
-                .try_into()
-                .expect("a side's places");
-            products(
-                &accumulator.piece_squares[side],
-                &accumulator.threats[side],
-                place,
-            );
-            if H < INPUTS {
-                place[H / 2..].fill(0);
-            }
-        }
-        out.list_half::<H>();
+        let (us, them) = (us as usize, !us as usize);
+        transform_pair(
+            [
+                (&accumulator.piece_squares[us], &accumulator.threats[us]),
+                (&accumulator.piece_squares[them], &accumulator.threats[them]),
+            ],
+            out,
+        );
     }
 }
 
@@ -1650,21 +1652,78 @@ impl Dense {
     }
 }
 
+/// Fuses `products` + `Transformed::list_half` for both sides
+/// (`sides[0]` is `(piece_squares, threats)` for the side to move,
+/// `sides[1]` for the opponent) without a second pass over `out.values`.
+fn transform_pair<const H: usize>(sides: [(&[i16; H], &[i16; H]); 2], out: &mut Transformed) {
+    const { assert!(H.is_multiple_of(64) && H <= INPUTS) };
+    #[cfg(target_arch = "aarch64")]
+    transform_pair_neon::<H>(sides, out);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512bw")
+        && std::arch::is_x86_feature_detected!("avx512vl")
+    {
+        // SAFETY: the processor has AVX-512BW + AVX-512VL.
+        unsafe { avx512::transform_pair::<H>(sides, out) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2.
+        unsafe { avx2::transform_pair::<H>(sides, out) };
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (half, (piece_squares, threats)) in sides.into_iter().enumerate() {
+            let place: &mut [u8; INPUTS / 2] = (&mut out.values
+                [half * (INPUTS / 2)..(half + 1) * (INPUTS / 2)])
+                .try_into()
+                .expect("a side's places");
+            products(piece_squares, threats, place);
+            if H < INPUTS {
+                place[H / 2..].fill(0);
+            }
+        }
+        out.list_half::<H>();
+    }
+}
+
 /// The first layer as the dense layers read it, into `out`, from each
 /// side's combined first-layer sums, the side to move's first, of a
 /// network of width `H`.
 pub(crate) fn transform_single<const H: usize>(sides: [&[i16; H]; 2], out: &mut Transformed) {
-    for (half, values) in sides.into_iter().enumerate() {
-        let place: &mut [u8; INPUTS / 2] = (&mut out.values
-            [half * (INPUTS / 2)..(half + 1) * (INPUTS / 2)])
-            .try_into()
-            .expect("a side's places");
-        products_single(values, place);
-        if H < INPUTS {
-            place[H / 2..].fill(0);
-        }
+    const { assert!(H.is_multiple_of(64) && H <= INPUTS) };
+    #[cfg(target_arch = "aarch64")]
+    transform_single_neon::<H>(sides, out);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512bw")
+        && std::arch::is_x86_feature_detected!("avx512vl")
+    {
+        // SAFETY: the processor has AVX-512BW + AVX-512VL.
+        unsafe { avx512::transform_single::<H>(sides, out) };
+        return;
     }
-    out.list_half::<H>();
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2.
+        unsafe { avx2::transform_single::<H>(sides, out) };
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (half, values) in sides.into_iter().enumerate() {
+            let place: &mut [u8; INPUTS / 2] = (&mut out.values
+                [half * (INPUTS / 2)..(half + 1) * (INPUTS / 2)])
+                .try_into()
+                .expect("a side's places");
+            products_single(values, place);
+            if H < INPUTS {
+                place[H / 2..].fill(0);
+            }
+        }
+        out.list_half::<H>();
+    }
 }
 
 /// Reads a layer stack of a first layer of `half` values a side, its first
@@ -1924,6 +1983,15 @@ pub(crate) unsafe fn change_rows<const H: usize>(
         );
     }
     #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512bw")
+        && std::arch::is_x86_feature_detected!("avx512vl")
+    {
+        // SAFETY: the processor has AVX-512BW + AVX-512VL, and every row lies
+        // inside `weights`.
+        unsafe { avx512::change_rows(weights, from, to, removed, added) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and every row lies inside
         // `weights`.
@@ -1964,62 +2032,20 @@ fn change_rows_portable<const H: usize>(
 /// A side's outputs, into the first H / 2 of its places: the two parts of its
 /// first layer added, and each of the first H / 2 sums times the one H / 2
 /// on, both clipped to 0-255, over 512.
+#[cfg(not(target_arch = "aarch64"))]
 fn products<const H: usize>(
     piece_squares: &[i16; H],
     threats: &[i16; H],
     output: &mut [u8; INPUTS / 2],
 ) {
     const { assert!(H.is_multiple_of(64) && H <= INPUTS) };
-    #[cfg(target_arch = "aarch64")]
-    products_neon(piece_squares, threats, output);
     #[cfg(target_feature = "simd128")]
     simd128::products(piece_squares, threats, output);
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: the processor has AVX2.
-        unsafe { avx2::products(piece_squares, threats, output) };
-        return;
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_feature = "simd128")))]
+    #[cfg(not(target_feature = "simd128"))]
     products_portable(piece_squares, threats, output);
 }
 
-/// `products` with NEON, eight outputs at a time: each sum clipped by
-/// saturating to an unsigned byte, and the two bytes' product, of 16 bits,
-/// shifted down.
-#[cfg(target_arch = "aarch64")]
-fn products_neon<const H: usize>(
-    piece_squares: &[i16; H],
-    threats: &[i16; H],
-    output: &mut [u8; INPUTS / 2],
-) {
-    use std::arch::aarch64::{
-        vaddq_s16, vld1q_s16, vmull_u8, vqmovun_s16, vshr_n_u8, vshrn_n_u16, vst1_u8,
-    };
-    // SAFETY: every aarch64 processor has NEON. The loads read eight values
-    // inside each part, at an output's index and H / 2 on, and the store
-    // writes eight bytes inside `output`, whose places are no fewer.
-    unsafe {
-        let (piece_squares, threats) = (piece_squares.as_ptr(), threats.as_ptr());
-        let value = |at: usize| {
-            vqmovun_s16(vaddq_s16(
-                vld1q_s16(piece_squares.add(at)),
-                vld1q_s16(threats.add(at)),
-            ))
-        };
-        for at in (0..H / 2).step_by(8) {
-            // Over 512: over 256 into a byte, then halved.
-            let product = vmull_u8(value(at), value(at + H / 2));
-            let halved = vshr_n_u8::<1>(vshrn_n_u16::<8>(product));
-            vst1_u8(output.as_mut_ptr().add(at), halved);
-        }
-    }
-}
-
-#[cfg_attr(
-    any(target_arch = "aarch64", target_feature = "simd128"),
-    allow(dead_code)
-)]
+#[cfg(any(test, not(any(target_arch = "aarch64", target_feature = "simd128"))))]
 fn products_portable<const H: usize>(
     piece_squares: &[i16; H],
     threats: &[i16; H],
@@ -2035,217 +2061,162 @@ fn products_portable<const H: usize>(
     }
 }
 
-/// Fuses `change_rows` + `products_single` + `Transformed::list_half` for both
-/// sides (`from[0]` is the side to move, `from[1]` is the opponent) without
-/// writing an intermediate accumulator buffer or re-reading `out.values`.
-///
-/// # Safety
-///
-/// Every row index in `removed` and `added` must satisfy `(row + 1) * H <= weights.len()`.
-pub(crate) unsafe fn change_and_transform<const H: usize>(
-    weights: &[i8],
-    from: [&[i16; H]; 2],
-    removed: [&[u32]; 2],
-    added: [&[u32]; 2],
-    out: &mut Transformed,
-) {
-    const { assert!(H.is_multiple_of(128) && H <= INPUTS) };
-    debug_assert!(
-        removed
-            .iter()
-            .chain(added.iter())
-            .flat_map(|rows| rows.iter())
-            .all(|&row| (row as usize + 1) * H <= weights.len())
-    );
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: every aarch64 processor has NEON, and every row lies inside
-    // `weights`.
-    unsafe {
-        change_and_transform_neon::<H>(weights, from, removed, added, out);
-    }
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: the processor has AVX2, and every row lies inside `weights`.
-        unsafe { avx2::change_and_transform::<H>(weights, from, removed, added, out) };
-        return;
-    }
-    #[cfg(target_feature = "simd128")]
-    {
-        use std::arch::wasm32::{
-            i16x8_add, i16x8_load_extend_i8x8, i16x8_sub, v128_load, v128_store,
-        };
-        let mut sides = [const { std::mem::MaybeUninit::<[i16; H]>::uninit() }; 2];
-        // SAFETY: `change_rows_in_tiles!` writes every `i16` of `sides[half]`
-        // via raw pointer stores without forming `&mut [i16; H]` to
-        // uninitialized memory, and every row index lies inside `weights`.
-        let refs = unsafe {
-            for half in 0..2 {
-                change_rows_in_tiles!(
-                    H,
-                    8,
-                    8,
-                    v128_load,
-                    v128_store,
-                    i16x8_add,
-                    i16x8_sub,
-                    i16x8_load_extend_i8x8,
-                    weights,
-                    from[half],
-                    sides[half],
-                    removed[half],
-                    added[half]
-                );
-            }
-            [sides[0].assume_init_ref(), sides[1].assume_init_ref()]
-        };
-        transform_single(refs, out);
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_feature = "simd128")))]
-    {
-        let mut sides = [[0i16; H]; 2];
-        for half in 0..2 {
-            // SAFETY: caller guarantees every row index lies inside `weights`.
-            unsafe {
-                change_rows(
-                    weights,
-                    from[half],
-                    &mut sides[half],
-                    removed[half],
-                    added[half],
-                );
-            }
-        }
-        transform_single([&sides[0], &sides[1]], out);
-    }
-}
-
+/// Fused `products` + `Transformed::list_half` with NEON, 32 outputs at a
+/// time, avoiding a second pass over `out.values`.
 #[cfg(target_arch = "aarch64")]
-unsafe fn change_and_transform_neon<const H: usize>(
-    weights: &[i8],
-    from: [&[i16; H]; 2],
-    removed: [&[u32]; 2],
-    added: [&[u32]; 2],
-    out: &mut Transformed,
-) {
+fn transform_pair_neon<const H: usize>(sides: [(&[i16; H], &[i16; H]); 2], out: &mut Transformed) {
     use std::arch::aarch64::{
-        vadd_u16, vaddq_s16, vaddvq_u32, vandq_u32, vcombine_u8, vdup_n_u16, vget_low_s8, vld1_u16,
-        vld1q_s8, vld1q_s16, vld1q_u32, vmovl_high_s8, vmovl_s8, vmull_u8, vorrq_u32, vqmovun_s16,
-        vreinterpretq_u32_u8, vshr_n_u8, vshrn_n_u16, vst1_u16, vst1q_u8, vsubq_s16, vtstq_u32,
+        vadd_u16, vaddq_s16, vaddvq_u32, vandq_u32, vcombine_u8, vdup_n_u16, vld1_u16, vld1q_s16,
+        vld1q_u32, vmull_u8, vorrq_u32, vqmovun_s16, vreinterpretq_u32_u8, vshr_n_u8, vshrn_n_u16,
+        vst1_u16, vst1q_u8, vtstq_u32,
     };
-    let weights_ptr = weights.as_ptr();
-    let values_ptr = out.values.as_mut_ptr();
     let mut counts = [0usize; 2];
-    // SAFETY: every aarch64 processor has NEON; every row lies inside
-    // `weights`; `tile` stays below `H / 2 <= INPUTS / 2`; and `group` stays
-    // below `INPUTS / 32`, writing at most 4 indices per group into `chunks`.
+    // SAFETY: every aarch64 processor has NEON; `H <= INPUTS` and
+    // `H.is_multiple_of(64)`, so all loads read inside `sides[half]` and all
+    // stores stay within `out.values` and `out.chunks`.
     unsafe {
         let low_mask = vld1q_u32([1, 2, 4, 8].as_ptr());
         let high_mask = vld1q_u32([16, 32, 64, 128].as_ptr());
-        for half in 0..2 {
-            let from_ptr = from[half].as_ptr();
+        for (half, (piece_squares, threats)) in sides.into_iter().enumerate() {
+            let values_ptr = out.values.as_mut_ptr();
+            let (ps, th) = (piece_squares.as_ptr(), threats.as_ptr());
             let base_group = half * (INPUTS / 64);
-            for tile in (0..H / 2).step_by(64) {
-                let mut lo = [vld1q_s16(from_ptr.add(tile)); 8];
-                let mut hi = [vld1q_s16(from_ptr.add(tile + H / 2)); 8];
-                for r in 1..8 {
-                    lo[r] = vld1q_s16(from_ptr.add(tile + r * 8));
-                    hi[r] = vld1q_s16(from_ptr.add(tile + H / 2 + r * 8));
+            let value =
+                |at: usize| vqmovun_s16(vaddq_s16(vld1q_s16(ps.add(at)), vld1q_s16(th.add(at))));
+            let prod = |at: usize| {
+                let p = vmull_u8(value(at), value(at + H / 2));
+                vshr_n_u8::<1>(vshrn_n_u16::<8>(p))
+            };
+            for at in (0..H / 2).step_by(32) {
+                let q0 = vcombine_u8(prod(at), prod(at + 8));
+                let q1 = vcombine_u8(prod(at + 16), prod(at + 24));
+                let group = base_group + at / 32;
+                let dst = values_ptr.add(group * 32);
+                vst1q_u8(dst, q0);
+                vst1q_u8(dst.add(16), q1);
+                let first = vreinterpretq_u32_u8(q0);
+                let second = vreinterpretq_u32_u8(q1);
+                let bits = vorrq_u32(
+                    vandq_u32(vtstq_u32(first, first), low_mask),
+                    vandq_u32(vtstq_u32(second, second), high_mask),
+                );
+                let byte = vaddvq_u32(bits) as usize;
+                let base = vdup_n_u16((group * 8) as u16);
+                for (parity, count) in counts.iter_mut().enumerate() {
+                    let indices = vadd_u16(vld1_u16(SET_BITS[byte][parity].as_ptr()), base);
+                    vst1_u16(out.chunks[parity].as_mut_ptr().add(*count), indices);
+                    *count += usize::from(SET_COUNTS[byte][parity]);
                 }
-                for &row in removed[half] {
-                    let r0 = weights_ptr.add(row as usize * H + tile);
-                    let r1 = r0.add(H / 2);
-                    for p in 0..4 {
-                        let v0 = vld1q_s8(r0.add(p * 16));
-                        lo[2 * p] = vsubq_s16(lo[2 * p], vmovl_s8(vget_low_s8(v0)));
-                        lo[2 * p + 1] = vsubq_s16(lo[2 * p + 1], vmovl_high_s8(v0));
-                        let v1 = vld1q_s8(r1.add(p * 16));
-                        hi[2 * p] = vsubq_s16(hi[2 * p], vmovl_s8(vget_low_s8(v1)));
-                        hi[2 * p + 1] = vsubq_s16(hi[2 * p + 1], vmovl_high_s8(v1));
-                    }
-                }
-                for &row in added[half] {
-                    let r0 = weights_ptr.add(row as usize * H + tile);
-                    let r1 = r0.add(H / 2);
-                    for p in 0..4 {
-                        let v0 = vld1q_s8(r0.add(p * 16));
-                        lo[2 * p] = vaddq_s16(lo[2 * p], vmovl_s8(vget_low_s8(v0)));
-                        lo[2 * p + 1] = vaddq_s16(lo[2 * p + 1], vmovl_high_s8(v0));
-                        let v1 = vld1q_s8(r1.add(p * 16));
-                        hi[2 * p] = vaddq_s16(hi[2 * p], vmovl_s8(vget_low_s8(v1)));
-                        hi[2 * p + 1] = vaddq_s16(hi[2 * p + 1], vmovl_high_s8(v1));
-                    }
-                }
-                for g in 0..2 {
-                    let i = g * 4;
-                    let prod = |k: usize| {
-                        let p = vmull_u8(vqmovun_s16(lo[k]), vqmovun_s16(hi[k]));
-                        vshr_n_u8::<1>(vshrn_n_u16::<8>(p))
-                    };
-                    let q0 = vcombine_u8(prod(i), prod(i + 1));
-                    let q1 = vcombine_u8(prod(i + 2), prod(i + 3));
-                    let group = base_group + tile / 32 + g;
-                    let dst = values_ptr.add(group * 32);
-                    vst1q_u8(dst, q0);
-                    vst1q_u8(dst.add(16), q1);
-                    let first = vreinterpretq_u32_u8(q0);
-                    let second = vreinterpretq_u32_u8(q1);
-                    let bits = vorrq_u32(
-                        vandq_u32(vtstq_u32(first, first), low_mask),
-                        vandq_u32(vtstq_u32(second, second), high_mask),
-                    );
-                    let byte = vaddvq_u32(bits) as usize;
-                    let base = vdup_n_u16((group * 8) as u16);
-                    for (parity, count) in counts.iter_mut().enumerate() {
-                        let indices = vadd_u16(vld1_u16(SET_BITS[byte][parity].as_ptr()), base);
-                        vst1_u16(out.chunks[parity].as_mut_ptr().add(*count), indices);
-                        *count += usize::from(SET_COUNTS[byte][parity]);
-                    }
-                }
+            }
+            if H < INPUTS {
+                out.values[half * (INPUTS / 2) + H / 2..(half + 1) * (INPUTS / 2)].fill(0);
             }
         }
     }
     out.counts = counts;
 }
 
+#[cfg(test)]
+fn transform_pair_portable<const H: usize>(
+    sides: [(&[i16; H], &[i16; H]); 2],
+    out: &mut Transformed,
+) {
+    for (half, (piece_squares, threats)) in sides.into_iter().enumerate() {
+        let place: &mut [u8; INPUTS / 2] = (&mut out.values
+            [half * (INPUTS / 2)..(half + 1) * (INPUTS / 2)])
+            .try_into()
+            .expect("a side's places");
+        products_portable(piece_squares, threats, place);
+        if H < INPUTS {
+            place[H / 2..].fill(0);
+        }
+    }
+    out.list_half::<H>();
+}
+
+/// Fused `products_single` + `Transformed::list_half` with NEON, 32 outputs at
+/// a time, avoiding a second pass over `out.values`.
+#[cfg(target_arch = "aarch64")]
+fn transform_single_neon<const H: usize>(sides: [&[i16; H]; 2], out: &mut Transformed) {
+    use std::arch::aarch64::{
+        vadd_u16, vaddvq_u32, vandq_u32, vcombine_u8, vdup_n_u16, vld1_u16, vld1q_s16, vld1q_u32,
+        vmull_u8, vorrq_u32, vqmovun_s16, vreinterpretq_u32_u8, vshr_n_u8, vshrn_n_u16, vst1_u16,
+        vst1q_u8, vtstq_u32,
+    };
+    let mut counts = [0usize; 2];
+    // SAFETY: every aarch64 processor has NEON; `H <= INPUTS` and
+    // `H.is_multiple_of(64)`, so all loads read inside `sides[half]` and all
+    // stores stay within `out.values` and `out.chunks`.
+    unsafe {
+        let low_mask = vld1q_u32([1, 2, 4, 8].as_ptr());
+        let high_mask = vld1q_u32([16, 32, 64, 128].as_ptr());
+        for (half, side) in sides.into_iter().enumerate() {
+            let values_ptr = out.values.as_mut_ptr();
+            let src = side.as_ptr();
+            let base_group = half * (INPUTS / 64);
+            let prod = |at: usize| {
+                let p = vmull_u8(
+                    vqmovun_s16(vld1q_s16(src.add(at))),
+                    vqmovun_s16(vld1q_s16(src.add(at + H / 2))),
+                );
+                vshr_n_u8::<1>(vshrn_n_u16::<8>(p))
+            };
+            for at in (0..H / 2).step_by(32) {
+                let q0 = vcombine_u8(prod(at), prod(at + 8));
+                let q1 = vcombine_u8(prod(at + 16), prod(at + 24));
+                let group = base_group + at / 32;
+                let dst = values_ptr.add(group * 32);
+                vst1q_u8(dst, q0);
+                vst1q_u8(dst.add(16), q1);
+                let first = vreinterpretq_u32_u8(q0);
+                let second = vreinterpretq_u32_u8(q1);
+                let bits = vorrq_u32(
+                    vandq_u32(vtstq_u32(first, first), low_mask),
+                    vandq_u32(vtstq_u32(second, second), high_mask),
+                );
+                let byte = vaddvq_u32(bits) as usize;
+                let base = vdup_n_u16((group * 8) as u16);
+                for (parity, count) in counts.iter_mut().enumerate() {
+                    let indices = vadd_u16(vld1_u16(SET_BITS[byte][parity].as_ptr()), base);
+                    vst1_u16(out.chunks[parity].as_mut_ptr().add(*count), indices);
+                    *count += usize::from(SET_COUNTS[byte][parity]);
+                }
+            }
+            if H < INPUTS {
+                out.values[half * (INPUTS / 2) + H / 2..(half + 1) * (INPUTS / 2)].fill(0);
+            }
+        }
+    }
+    out.counts = counts;
+}
+
+#[cfg(test)]
+fn transform_single_portable<const H: usize>(sides: [&[i16; H]; 2], out: &mut Transformed) {
+    for (half, values) in sides.into_iter().enumerate() {
+        let place: &mut [u8; INPUTS / 2] = (&mut out.values
+            [half * (INPUTS / 2)..(half + 1) * (INPUTS / 2)])
+            .try_into()
+            .expect("a side's places");
+        products_single_portable(values, place);
+        if H < INPUTS {
+            place[H / 2..].fill(0);
+        }
+    }
+    out.list_half::<H>();
+}
+
 /// Pairwise clipped products of one combined first-layer array (`H` values a
 /// side), where piece-square and attack sums are already merged.
+#[cfg(not(target_arch = "aarch64"))]
 fn products_single<const H: usize>(values: &[i16; H], output: &mut [u8; INPUTS / 2]) {
     const { assert!(H.is_multiple_of(64) && H <= INPUTS) };
-    #[cfg(target_arch = "aarch64")]
-    products_single_neon(values, output);
     #[cfg(target_feature = "simd128")]
     simd128::products_single(values, output);
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: the processor has AVX2.
-        unsafe { avx2::products_single(values, output) };
-        return;
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_feature = "simd128")))]
+    #[cfg(not(target_feature = "simd128"))]
     products_single_portable(values, output);
 }
 
-#[cfg(target_arch = "aarch64")]
-fn products_single_neon<const H: usize>(values: &[i16; H], output: &mut [u8; INPUTS / 2]) {
-    use std::arch::aarch64::{vld1q_s16, vmull_u8, vqmovun_s16, vshr_n_u8, vshrn_n_u16, vst1_u8};
-    // SAFETY: every aarch64 processor has NEON. The loads read eight values
-    // inside `values` at `at` and `at + H / 2`, and the store writes eight
-    // bytes inside `output`, whose places are no fewer.
-    unsafe {
-        let values = values.as_ptr();
-        let value = |at: usize| vqmovun_s16(vld1q_s16(values.add(at)));
-        for at in (0..H / 2).step_by(8) {
-            let product = vmull_u8(value(at), value(at + H / 2));
-            let halved = vshr_n_u8::<1>(vshrn_n_u16::<8>(product));
-            vst1_u8(output.as_mut_ptr().add(at), halved);
-        }
-    }
-}
-
-#[cfg_attr(
-    any(target_arch = "aarch64", target_feature = "simd128"),
-    allow(dead_code)
-)]
+#[cfg(any(test, not(any(target_arch = "aarch64", target_feature = "simd128"))))]
 fn products_single_portable<const H: usize>(values: &[i16; H], output: &mut [u8; INPUTS / 2]) {
     let value = |index: usize| values[index].clamp(0, 255) as u32;
     for (index, output) in output[..H / 2].iter_mut().enumerate() {
@@ -2261,6 +2232,15 @@ fn first_layer(weights: &[i8], transformed: &Transformed, sums: &mut [i32; FC0])
     if std::arch::is_aarch64_feature_detected!("dotprod") {
         // SAFETY: the processor has the dot-product instructions.
         unsafe { first_layer_dotprod(weights, transformed, sums) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512bw")
+        && std::arch::is_x86_feature_detected!("avx512vl")
+        && std::arch::is_x86_feature_detected!("avx512vnni")
+    {
+        // SAFETY: the processor has AVX-512BW + AVX-512VL + AVX-512VNNI.
+        unsafe { avx512::first_layer(weights, transformed, sums) };
         return;
     }
     #[cfg(target_arch = "x86_64")]
@@ -2348,6 +2328,14 @@ fn later_layers(stack: &Stack, sums: &[i32; FC0]) -> i32 {
     if std::arch::is_aarch64_feature_detected!("dotprod") {
         // SAFETY: the processor has the dot-product instructions.
         return unsafe { later_layers_dotprod(stack, sums) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx512bw")
+        && std::arch::is_x86_feature_detected!("avx512vl")
+        && std::arch::is_x86_feature_detected!("avx512vnni")
+    {
+        // SAFETY: the processor has AVX-512BW + AVX-512VL + AVX-512VNNI.
+        return unsafe { avx512::later_layers(stack, sums) };
     }
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
@@ -2571,148 +2559,106 @@ mod avx2 {
         }
     }
 
-    /// Fused `change_rows` + `products_single` + `Transformed::list_half`,
-    /// 64 outputs (4 low + 4 high `ymm` registers) at a time.
+    /// Fused `products` + `Transformed::list_half`, 32 outputs at a time,
+    /// avoiding a second pass over `out.values`.
     ///
     /// # Safety
     ///
-    /// The processor must have AVX2, and every row must lie inside `weights`.
+    /// The processor must have AVX2.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn change_and_transform<const H: usize>(
-        weights: &[i8],
-        from: [&[i16; H]; 2],
-        removed: [&[u32]; 2],
-        added: [&[u32]; 2],
+    pub unsafe fn transform_pair<const H: usize>(
+        sides: [(&[i16; H], &[i16; H]); 2],
         out: &mut Transformed,
     ) {
         let (floor, ceiling) = (_mm256_setzero_si256(), _mm256_set1_epi16(255));
-        let weights_ptr = weights.as_ptr();
-        let values_ptr = out.values.as_mut_ptr();
         let mut counts = [0usize; 2];
-        // SAFETY: caller keeps every row inside `weights`; `tile` stays below
-        // `H / 2 <= INPUTS / 2`; and `group` stays below `INPUTS / 32`.
+        // SAFETY: `H <= INPUTS` and `H.is_multiple_of(64)`, so all loads read
+        // inside `sides[half]` and all stores stay within `out.values` and
+        // `out.chunks`.
         unsafe {
-            for half in 0..2 {
-                let from_ptr = from[half].as_ptr();
+            for (half, (piece_squares, threats)) in sides.into_iter().enumerate() {
+                let values_ptr = out.values.as_mut_ptr();
+                let (ps, th) = (piece_squares.as_ptr(), threats.as_ptr());
                 let base_group = half * (INPUTS / 64);
-                for tile in (0..H / 2).step_by(64) {
-                    let mut lo = [_mm256_loadu_si256(from_ptr.add(tile).cast()); 4];
-                    let mut hi = [_mm256_loadu_si256(from_ptr.add(tile + H / 2).cast()); 4];
-                    for r in 1..4 {
-                        lo[r] = _mm256_loadu_si256(from_ptr.add(tile + r * 16).cast());
-                        hi[r] = _mm256_loadu_si256(from_ptr.add(tile + H / 2 + r * 16).cast());
+                let value = |at: usize| {
+                    let sum = _mm256_add_epi16(
+                        _mm256_loadu_si256(ps.add(at).cast()),
+                        _mm256_loadu_si256(th.add(at).cast()),
+                    );
+                    _mm256_min_epi16(_mm256_max_epi16(sum, floor), ceiling)
+                };
+                let product = |at: usize| {
+                    _mm256_mulhi_epi16(_mm256_slli_epi16::<7>(value(at)), value(at + H / 2))
+                };
+                for at in (0..H / 2).step_by(32) {
+                    let packed = _mm256_packus_epi16(product(at), product(at + 16));
+                    let ordered = _mm256_permute4x64_epi64::<0b11_01_10_00>(packed);
+                    let group = base_group + at / 32;
+                    _mm256_storeu_si256(values_ptr.add(group * 32).cast(), ordered);
+                    let zeros = _mm256_cmpeq_epi32(ordered, floor);
+                    let byte = !_mm256_movemask_ps(_mm256_castsi256_ps(zeros)) as usize & 0xff;
+                    let base = _mm_set1_epi16((group * 8) as i16);
+                    for (parity, count) in counts.iter_mut().enumerate() {
+                        let bits = _mm_loadl_epi64(SET_BITS[byte][parity].as_ptr().cast());
+                        let dst = out.chunks[parity].as_mut_ptr().add(*count);
+                        _mm_storel_epi64(dst.cast(), _mm_add_epi16(bits, base));
+                        *count += usize::from(SET_COUNTS[byte][parity]);
                     }
-                    for &row in removed[half] {
-                        let r0 = weights_ptr.add(row as usize * H + tile);
-                        let r1 = r0.add(H / 2);
-                        for r in 0..4 {
-                            lo[r] = _mm256_sub_epi16(lo[r], widened(r0.add(r * 16)));
-                            hi[r] = _mm256_sub_epi16(hi[r], widened(r1.add(r * 16)));
-                        }
-                    }
-                    for &row in added[half] {
-                        let r0 = weights_ptr.add(row as usize * H + tile);
-                        let r1 = r0.add(H / 2);
-                        for r in 0..4 {
-                            lo[r] = _mm256_add_epi16(lo[r], widened(r0.add(r * 16)));
-                            hi[r] = _mm256_add_epi16(hi[r], widened(r1.add(r * 16)));
-                        }
-                    }
-                    for g in 0..2 {
-                        let i = g * 2;
-                        let prod = |k: usize| {
-                            let l = _mm256_min_epi16(_mm256_max_epi16(lo[k], floor), ceiling);
-                            let h = _mm256_min_epi16(_mm256_max_epi16(hi[k], floor), ceiling);
-                            _mm256_mulhi_epi16(_mm256_slli_epi16::<7>(l), h)
-                        };
-                        let packed = _mm256_packus_epi16(prod(i), prod(i + 1));
-                        let ordered = _mm256_permute4x64_epi64::<0b11_01_10_00>(packed);
-                        let group = base_group + tile / 32 + g;
-                        _mm256_storeu_si256(values_ptr.add(group * 32).cast(), ordered);
-                        let zeros = _mm256_cmpeq_epi32(ordered, floor);
-                        let byte = !_mm256_movemask_ps(_mm256_castsi256_ps(zeros)) as usize & 0xff;
-                        let base = _mm_set1_epi16((group * 8) as i16);
-                        for (parity, count) in counts.iter_mut().enumerate() {
-                            let bits = _mm_loadl_epi64(SET_BITS[byte][parity].as_ptr().cast());
-                            let at = out.chunks[parity].as_mut_ptr().add(*count);
-                            _mm_storel_epi64(at.cast(), _mm_add_epi16(bits, base));
-                            *count += usize::from(SET_COUNTS[byte][parity]);
-                        }
-                    }
+                }
+                if H < INPUTS {
+                    out.values[half * (INPUTS / 2) + H / 2..(half + 1) * (INPUTS / 2)].fill(0);
                 }
             }
         }
         out.counts = counts;
     }
 
-    /// `products`, 32 outputs at a time: a value times 128 times its pair,
-    /// both clipped, has the product over 512 in its high 16 bits.
+    /// Fused `products_single` + `Transformed::list_half`, 32 outputs at a
+    /// time, avoiding a second pass over `out.values`.
     ///
     /// # Safety
     ///
     /// The processor must have AVX2.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn products<const H: usize>(
-        piece_squares: &[i16; H],
-        threats: &[i16; H],
-        output: &mut [u8; INPUTS / 2],
-    ) {
+    pub unsafe fn transform_single<const H: usize>(sides: [&[i16; H]; 2], out: &mut Transformed) {
         let (floor, ceiling) = (_mm256_setzero_si256(), _mm256_set1_epi16(255));
-        let (piece_squares, threats) = (piece_squares.as_ptr(), threats.as_ptr());
-        // SAFETY: the loads read 16 values inside each part, from an index
-        // below H / 2 or one H / 2 on, and the store writes 32 bytes inside
-        // `output`, whose places are no fewer.
+        let mut counts = [0usize; 2];
+        // SAFETY: `H <= INPUTS` and `H.is_multiple_of(64)`, so all loads read
+        // inside `sides[half]` and all stores stay within `out.values` and
+        // `out.chunks`.
         unsafe {
-            let value = |at: usize| {
-                let sum = _mm256_add_epi16(
-                    _mm256_loadu_si256(piece_squares.add(at).cast()),
-                    _mm256_loadu_si256(threats.add(at).cast()),
-                );
-                _mm256_min_epi16(_mm256_max_epi16(sum, floor), ceiling)
-            };
-            let product = |at: usize| {
-                _mm256_mulhi_epi16(_mm256_slli_epi16::<7>(value(at)), value(at + H / 2))
-            };
-            for at in (0..H / 2).step_by(32) {
-                // Packing keeps to each 128-bit half, so the bytes come out
-                // as the first product's first eight, the second's first
-                // eight, then the second eights: the middle two swap back.
-                let packed = _mm256_packus_epi16(product(at), product(at + 16));
-                let ordered = _mm256_permute4x64_epi64::<0b11_01_10_00>(packed);
-                _mm256_storeu_si256(output.as_mut_ptr().add(at).cast(), ordered);
+            for (half, side) in sides.into_iter().enumerate() {
+                let values_ptr = out.values.as_mut_ptr();
+                let values = side.as_ptr();
+                let base_group = half * (INPUTS / 64);
+                let value = |at: usize| {
+                    let v = _mm256_loadu_si256(values.add(at).cast());
+                    _mm256_min_epi16(_mm256_max_epi16(v, floor), ceiling)
+                };
+                let product = |at: usize| {
+                    _mm256_mulhi_epi16(_mm256_slli_epi16::<7>(value(at)), value(at + H / 2))
+                };
+                for at in (0..H / 2).step_by(32) {
+                    let packed = _mm256_packus_epi16(product(at), product(at + 16));
+                    let ordered = _mm256_permute4x64_epi64::<0b11_01_10_00>(packed);
+                    let group = base_group + at / 32;
+                    _mm256_storeu_si256(values_ptr.add(group * 32).cast(), ordered);
+                    let zeros = _mm256_cmpeq_epi32(ordered, floor);
+                    let byte = !_mm256_movemask_ps(_mm256_castsi256_ps(zeros)) as usize & 0xff;
+                    let base = _mm_set1_epi16((group * 8) as i16);
+                    for (parity, count) in counts.iter_mut().enumerate() {
+                        let bits = _mm_loadl_epi64(SET_BITS[byte][parity].as_ptr().cast());
+                        let dst = out.chunks[parity].as_mut_ptr().add(*count);
+                        _mm_storel_epi64(dst.cast(), _mm_add_epi16(bits, base));
+                        *count += usize::from(SET_COUNTS[byte][parity]);
+                    }
+                }
+                if H < INPUTS {
+                    out.values[half * (INPUTS / 2) + H / 2..(half + 1) * (INPUTS / 2)].fill(0);
+                }
             }
         }
-    }
-
-    /// `products_single`, 32 outputs at a time, without adding a second array.
-    ///
-    /// # Safety
-    ///
-    /// The processor must have AVX2.
-    #[target_feature(enable = "avx2")]
-    pub unsafe fn products_single<const H: usize>(
-        values: &[i16; H],
-        output: &mut [u8; INPUTS / 2],
-    ) {
-        let (floor, ceiling) = (_mm256_setzero_si256(), _mm256_set1_epi16(255));
-        let values = values.as_ptr();
-        // SAFETY: the loads read 16 values inside `values`, from an index
-        // below H / 2 or one H / 2 on, and the store writes 32 bytes inside
-        // `output`, whose places are no fewer.
-        unsafe {
-            let value = |at: usize| {
-                let v = _mm256_loadu_si256(values.add(at).cast());
-                _mm256_min_epi16(_mm256_max_epi16(v, floor), ceiling)
-            };
-            let product = |at: usize| {
-                _mm256_mulhi_epi16(_mm256_slli_epi16::<7>(value(at)), value(at + H / 2))
-            };
-            for at in (0..H / 2).step_by(32) {
-                let packed = _mm256_packus_epi16(product(at), product(at + 16));
-                let ordered = _mm256_permute4x64_epi64::<0b11_01_10_00>(packed);
-                _mm256_storeu_si256(output.as_mut_ptr().add(at).cast(), ordered);
-            }
-        }
+        out.counts = counts;
     }
 
     /// `first_layer`: each nonzero chunk's four inputs, repeated, against its
@@ -2853,7 +2799,7 @@ mod avx2 {
     /// The processor must have AVX2, 32 values be readable at `sums` and 64
     /// bytes writable at `output`.
     #[target_feature(enable = "avx2")]
-    unsafe fn activations(sums: *const i32, bits: u32, output: *mut u8) {
+    pub(super) unsafe fn activations(sums: *const i32, bits: u32, output: *mut u8) {
         // Packing keeps to each 128-bit half, so the bytes come out as the
         // four registers' first fours, then their second fours.
         let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
@@ -2882,6 +2828,339 @@ mod avx2 {
                 _mm256_permutevar8x32_epi32(clipped, order),
             );
         }
+    }
+}
+
+/// The kernels with AVX-512BW + AVX-512VL (and AVX-512VNNI for dense layers),
+/// chosen at run time on x86-64 processors that support them.
+#[cfg(target_arch = "x86_64")]
+mod avx512 {
+    use std::arch::x86_64::{
+        __m512i, _MM_HINT_T0, _mm_add_epi16, _mm_add_epi32, _mm_loadl_epi64, _mm_loadu_si128,
+        _mm_prefetch, _mm_set1_epi16, _mm_storel_epi64, _mm_storeu_si128, _mm256_add_epi32,
+        _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_hadd_epi32, _mm256_loadu_si256,
+        _mm512_add_epi16, _mm512_add_epi32, _mm512_castsi512_si256, _mm512_cmpneq_epi32_mask,
+        _mm512_cvtepi8_epi16, _mm512_dpbusd_epi32, _mm512_extracti64x4_epi64, _mm512_loadu_si512,
+        _mm512_max_epi16, _mm512_min_epi16, _mm512_mulhi_epi16, _mm512_packus_epi16,
+        _mm512_permutexvar_epi64, _mm512_reduce_add_epi32, _mm512_set_epi64, _mm512_set1_epi16,
+        _mm512_set1_epi32, _mm512_setzero_si512, _mm512_slli_epi16, _mm512_storeu_si512,
+        _mm512_sub_epi16,
+    };
+
+    use super::{
+        CHUNKS, FC0, FC1, INPUTS, LAST, SET_BITS, SET_COUNTS, Stack, Transformed,
+        WEIGHT_SCALE_BITS, avx2,
+    };
+
+    #[target_feature(enable = "avx512bw,avx512vl")]
+    #[inline]
+    unsafe fn widened(row: *const i8) -> __m512i {
+        // SAFETY: the load reads 32 bytes at `row`.
+        unsafe { _mm512_cvtepi8_epi16(_mm256_loadu_si256(row.cast())) }
+    }
+
+    #[target_feature(enable = "avx512bw,avx512vl")]
+    #[inline]
+    unsafe fn change_rows_tiled<const H: usize, const REGS: usize>(
+        weights: &[i8],
+        from: &[i16; H],
+        to: &mut [i16; H],
+        removed: &[u32],
+        added: &[u32],
+    ) {
+        const LANES: usize = 32;
+        debug_assert!(H.is_multiple_of(LANES * REGS));
+        let (weights_ptr, from_ptr, to_ptr) = (weights.as_ptr(), from.as_ptr(), to.as_mut_ptr());
+        // SAFETY: caller keeps every row inside `weights`.
+        unsafe {
+            for tile in (0..H).step_by(LANES * REGS) {
+                let mut sums = [_mm512_loadu_si512(from_ptr.add(tile).cast()); REGS];
+                for (r, sum) in sums.iter_mut().enumerate().skip(1) {
+                    *sum = _mm512_loadu_si512(from_ptr.add(tile + r * LANES).cast());
+                }
+                for (i, &row) in removed.iter().enumerate() {
+                    if let Some(&next) = removed.get(i + 1) {
+                        let p = weights_ptr.add(next as usize * H + tile);
+                        _mm_prefetch(p.cast(), _MM_HINT_T0);
+                        _mm_prefetch(p.add(64).cast(), _MM_HINT_T0);
+                    }
+                    let row = weights_ptr.add(row as usize * H + tile);
+                    for (r, sum) in sums.iter_mut().enumerate() {
+                        *sum = _mm512_sub_epi16(*sum, widened(row.add(r * LANES)));
+                    }
+                }
+                for (i, &row) in added.iter().enumerate() {
+                    if let Some(&next) = added.get(i + 1) {
+                        let p = weights_ptr.add(next as usize * H + tile);
+                        _mm_prefetch(p.cast(), _MM_HINT_T0);
+                        _mm_prefetch(p.add(64).cast(), _MM_HINT_T0);
+                    }
+                    let row = weights_ptr.add(row as usize * H + tile);
+                    for (r, sum) in sums.iter_mut().enumerate() {
+                        *sum = _mm512_add_epi16(*sum, widened(row.add(r * LANES)));
+                    }
+                }
+                for (r, sum) in sums.iter().enumerate() {
+                    _mm512_storeu_si512(to_ptr.add(tile + r * LANES).cast(), *sum);
+                }
+            }
+        }
+    }
+
+    /// `change_rows` with AVX-512BW: 512 values per tile (16 ZMM registers,
+    /// only 2 tiles for `H = 1024`) when `H` is a multiple of 512, else 128.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX-512BW + AVX-512VL, and every row must lie
+    /// inside `weights`.
+    #[target_feature(enable = "avx512bw,avx512vl")]
+    pub unsafe fn change_rows<const H: usize>(
+        weights: &[i8],
+        from: &[i16; H],
+        to: &mut [i16; H],
+        removed: &[u32],
+        added: &[u32],
+    ) {
+        // SAFETY: caller guarantees AVX-512BW + AVX-512VL and valid row bounds.
+        unsafe {
+            if H.is_multiple_of(512) {
+                change_rows_tiled::<H, 16>(weights, from, to, removed, added);
+            } else {
+                change_rows_tiled::<H, 4>(weights, from, to, removed, added);
+            }
+        }
+    }
+
+    /// Fused `products` + `Transformed::list_half`, 64 outputs at a time with
+    /// AVX-512BW and 1-instruction `_mm512_cmpneq_epi32_mask`.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX-512BW + AVX-512VL.
+    #[target_feature(enable = "avx512bw,avx512vl")]
+    pub unsafe fn transform_pair<const H: usize>(
+        sides: [(&[i16; H], &[i16; H]); 2],
+        out: &mut Transformed,
+    ) {
+        if !(H / 2).is_multiple_of(64) {
+            // SAFETY: AVX-512BW implies AVX2.
+            unsafe { avx2::transform_pair(sides, out) };
+            return;
+        }
+        let (floor, ceiling) = (_mm512_setzero_si512(), _mm512_set1_epi16(255));
+        let perm = _mm512_set_epi64(7, 5, 3, 1, 6, 4, 2, 0);
+        let mut counts = [0usize; 2];
+        // SAFETY: `H / 2` is a multiple of 64 and `H <= INPUTS`.
+        unsafe {
+            for (half, (piece_squares, threats)) in sides.into_iter().enumerate() {
+                let values_ptr = out.values.as_mut_ptr();
+                let (ps, th) = (piece_squares.as_ptr(), threats.as_ptr());
+                let base_group = half * (INPUTS / 64);
+                let value = |at: usize| {
+                    let sum = _mm512_add_epi16(
+                        _mm512_loadu_si512(ps.add(at).cast()),
+                        _mm512_loadu_si512(th.add(at).cast()),
+                    );
+                    _mm512_min_epi16(_mm512_max_epi16(sum, floor), ceiling)
+                };
+                let product = |at: usize| {
+                    _mm512_mulhi_epi16(_mm512_slli_epi16::<7>(value(at)), value(at + H / 2))
+                };
+                for at in (0..H / 2).step_by(64) {
+                    let packed = _mm512_packus_epi16(product(at), product(at + 32));
+                    let ordered = _mm512_permutexvar_epi64(perm, packed);
+                    let group = base_group + at / 32;
+                    _mm512_storeu_si512(values_ptr.add(group * 32).cast(), ordered);
+                    let mask = _mm512_cmpneq_epi32_mask(ordered, floor);
+                    for (sub, byte) in [(0usize, (mask & 0xff) as usize), (1, (mask >> 8) as usize)]
+                    {
+                        let base = _mm_set1_epi16(((group + sub) * 8) as i16);
+                        for (parity, count) in counts.iter_mut().enumerate() {
+                            let bits = _mm_loadl_epi64(SET_BITS[byte][parity].as_ptr().cast());
+                            let dst = out.chunks[parity].as_mut_ptr().add(*count);
+                            _mm_storel_epi64(dst.cast(), _mm_add_epi16(bits, base));
+                            *count += usize::from(SET_COUNTS[byte][parity]);
+                        }
+                    }
+                }
+                if H < INPUTS {
+                    out.values[half * (INPUTS / 2) + H / 2..(half + 1) * (INPUTS / 2)].fill(0);
+                }
+            }
+        }
+        out.counts = counts;
+    }
+
+    /// Fused `products_single` + `Transformed::list_half`, 64 outputs at a
+    /// time with AVX-512BW and 1-instruction `_mm512_cmpneq_epi32_mask`.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX-512BW + AVX-512VL.
+    #[target_feature(enable = "avx512bw,avx512vl")]
+    pub unsafe fn transform_single<const H: usize>(sides: [&[i16; H]; 2], out: &mut Transformed) {
+        if !(H / 2).is_multiple_of(64) {
+            // SAFETY: AVX-512BW implies AVX2.
+            unsafe { avx2::transform_single(sides, out) };
+            return;
+        }
+        let (floor, ceiling) = (_mm512_setzero_si512(), _mm512_set1_epi16(255));
+        let perm = _mm512_set_epi64(7, 5, 3, 1, 6, 4, 2, 0);
+        let mut counts = [0usize; 2];
+        // SAFETY: `H / 2` is a multiple of 64 and `H <= INPUTS`.
+        unsafe {
+            for (half, side) in sides.into_iter().enumerate() {
+                let values_ptr = out.values.as_mut_ptr();
+                let values = side.as_ptr();
+                let base_group = half * (INPUTS / 64);
+                let value = |at: usize| {
+                    let v = _mm512_loadu_si512(values.add(at).cast());
+                    _mm512_min_epi16(_mm512_max_epi16(v, floor), ceiling)
+                };
+                let product = |at: usize| {
+                    _mm512_mulhi_epi16(_mm512_slli_epi16::<7>(value(at)), value(at + H / 2))
+                };
+                for at in (0..H / 2).step_by(64) {
+                    let packed = _mm512_packus_epi16(product(at), product(at + 32));
+                    let ordered = _mm512_permutexvar_epi64(perm, packed);
+                    let group = base_group + at / 32;
+                    _mm512_storeu_si512(values_ptr.add(group * 32).cast(), ordered);
+                    let mask = _mm512_cmpneq_epi32_mask(ordered, floor);
+                    for (sub, byte) in [(0usize, (mask & 0xff) as usize), (1, (mask >> 8) as usize)]
+                    {
+                        let base = _mm_set1_epi16(((group + sub) * 8) as i16);
+                        for (parity, count) in counts.iter_mut().enumerate() {
+                            let bits = _mm_loadl_epi64(SET_BITS[byte][parity].as_ptr().cast());
+                            let dst = out.chunks[parity].as_mut_ptr().add(*count);
+                            _mm_storel_epi64(dst.cast(), _mm_add_epi16(bits, base));
+                            *count += usize::from(SET_COUNTS[byte][parity]);
+                        }
+                    }
+                }
+                if H < INPUTS {
+                    out.values[half * (INPUTS / 2) + H / 2..(half + 1) * (INPUTS / 2)].fill(0);
+                }
+            }
+        }
+        out.counts = counts;
+    }
+
+    /// `first_layer` with AVX-512VNNI (`vpdpbusd`): 2 instructions per nonzero
+    /// chunk across all 32 outputs, split into independent even/odd sums.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX-512BW + AVX-512VL + AVX-512VNNI.
+    #[target_feature(enable = "avx512bw,avx512vl,avx512vnni")]
+    pub unsafe fn first_layer(weights: &[i8], transformed: &Transformed, sums: &mut [i32; FC0]) {
+        assert_eq!(weights.len(), CHUNKS * FC0 * 4);
+        let [even, odd] = transformed.nonzero();
+        let both = even.len().min(odd.len());
+        let zero = _mm512_setzero_si512();
+        let mut first = [zero; FC0 / 16];
+        let mut second = [zero; FC0 / 16];
+        let products = |totals: &mut [__m512i; FC0 / 16], chunk: u16| {
+            let chunk = usize::from(chunk);
+            debug_assert!(chunk < CHUNKS);
+            // SAFETY: `chunk < CHUNKS`, so loads stay within `values` and `weights`.
+            unsafe {
+                let inputs = transformed.values.as_ptr().add(chunk * 4).cast::<i32>();
+                let x = _mm512_set1_epi32(inputs.read_unaligned());
+                let rows = weights.as_ptr().add(chunk * FC0 * 4);
+                totals[0] = _mm512_dpbusd_epi32(totals[0], x, _mm512_loadu_si512(rows.cast()));
+                totals[1] =
+                    _mm512_dpbusd_epi32(totals[1], x, _mm512_loadu_si512(rows.add(64).cast()));
+            }
+        };
+        for (&a, &b) in even[..both].iter().zip(&odd[..both]) {
+            products(&mut first, a);
+            products(&mut second, b);
+        }
+        for &chunk in even[both..].iter().chain(&odd[both..]) {
+            products(&mut first, chunk);
+        }
+        for (idx, (a, b)) in first.into_iter().zip(second).enumerate() {
+            // SAFETY: `sums` has `FC0 = 32` `i32`s (two 16-lane ZMM stores).
+            unsafe {
+                let at = sums.as_mut_ptr().add(idx * 16);
+                let total = _mm512_add_epi32(a, b);
+                _mm512_storeu_si512(
+                    at.cast(),
+                    _mm512_add_epi32(_mm512_loadu_si512(at.cast()), total),
+                );
+            }
+        }
+    }
+
+    /// `later_layers` with AVX-512VNNI: 1 `vpdpbusd` per 64-byte `fc1` row and
+    /// 2 `vpdpbusd` for `fc2`.
+    ///
+    /// # Safety
+    ///
+    /// The processor must have AVX-512BW + AVX-512VL + AVX-512VNNI.
+    #[target_feature(enable = "avx512bw,avx512vl,avx512vnni")]
+    pub unsafe fn later_layers(stack: &Stack, sums: &[i32; FC0]) -> i32 {
+        assert!(stack.w1.len() == FC1 * 2 * FC0);
+        let zero = _mm512_setzero_si512();
+        let mut inputs = [0u8; LAST];
+        let mut second = [0i32; FC1];
+        // SAFETY: `sums`/`second` hold 32 `i32`s, `inputs`/`w2` hold 128 bytes,
+        // and each row of `w1` holds 64 bytes.
+        let output = unsafe {
+            avx2::activations(sums.as_ptr(), WEIGHT_SCALE_BITS + 1, inputs.as_mut_ptr());
+            let x = _mm512_loadu_si512(inputs.as_ptr().cast());
+            let fold = |v: __m512i| {
+                _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v))
+            };
+            for four in 0..FC1 / 4 {
+                let rows = stack.w1.as_ptr().add(four * 4 * 2 * FC0);
+                let r0 = fold(_mm512_dpbusd_epi32(
+                    zero,
+                    x,
+                    _mm512_loadu_si512(rows.cast()),
+                ));
+                let r1 = fold(_mm512_dpbusd_epi32(
+                    zero,
+                    x,
+                    _mm512_loadu_si512(rows.add(64).cast()),
+                ));
+                let r2 = fold(_mm512_dpbusd_epi32(
+                    zero,
+                    x,
+                    _mm512_loadu_si512(rows.add(128).cast()),
+                ));
+                let r3 = fold(_mm512_dpbusd_epi32(
+                    zero,
+                    x,
+                    _mm512_loadu_si512(rows.add(192).cast()),
+                ));
+                let outputs =
+                    _mm256_hadd_epi32(_mm256_hadd_epi32(r0, r1), _mm256_hadd_epi32(r2, r3));
+                let outputs = _mm_add_epi32(
+                    _mm256_castsi256_si128(outputs),
+                    _mm256_extracti128_si256::<1>(outputs),
+                );
+                let biases = _mm_loadu_si128(stack.b1.as_ptr().add(four * 4).cast());
+                let at = second.as_mut_ptr().add(four * 4);
+                _mm_storeu_si128(at.cast(), _mm_add_epi32(outputs, biases));
+            }
+            avx2::activations(
+                second.as_ptr(),
+                WEIGHT_SCALE_BITS,
+                inputs.as_mut_ptr().add(2 * FC0),
+            );
+            let w2 = stack.w2.as_ptr();
+            let t0 = _mm512_dpbusd_epi32(zero, x, _mm512_loadu_si512(w2.cast()));
+            let x1 = _mm512_loadu_si512(inputs.as_ptr().add(64).cast());
+            let t = _mm512_dpbusd_epi32(t0, x1, _mm512_loadu_si512(w2.add(64).cast()));
+            _mm512_reduce_add_epi32(t)
+        };
+        stack
+            .b2
+            .wrapping_add(output)
+            .wrapping_add(sums[FC0 - 2])
+            .wrapping_sub(sums[FC0 - 1])
     }
 }
 
@@ -3983,7 +4262,6 @@ pub(crate) mod tests {
         let weights: Vec<i8> = (0..rows * H).map(|_| random.next() as i8).collect();
         for trial in 0..300 {
             let from: [i16; H] = std::array::from_fn(|_| random.next() as i16);
-            let from_other: [i16; H] = std::array::from_fn(|_| random.next() as i16);
             let mut list = |most: u64| -> Vec<u32> {
                 let count = random.next() % (most + 1);
                 (0..count)
@@ -3991,50 +4269,11 @@ pub(crate) mod tests {
                     .collect()
             };
             let (removed, added) = (list(trial % 50), list(trial % 70));
-            let (rem_other, add_other) = (list(trial % 40), list(trial % 40));
             let (mut vector, mut plain) = ([0; H], [0; H]);
             // SAFETY: `removed` and `added` only contain row indices below `rows`.
             unsafe { change_rows(&weights, &from, &mut vector, &removed, &added) };
             change_rows_portable(&weights, &from, &mut plain, &removed, &added);
             assert_eq!(vector, plain, "trial {trial}");
-
-            // Fused `change_and_transform` matches `change_rows` + `transform_single`
-            // (active values and nonzero chunk lists) even from a dirty buffer.
-            let mut plain_other = [0; H];
-            change_rows_portable(
-                &weights,
-                &from_other,
-                &mut plain_other,
-                &rem_other,
-                &add_other,
-            );
-            let mut expected = Transformed::default();
-            transform_single([&plain, &plain_other], &mut expected);
-            let mut fused = Transformed {
-                values: [0x5a; INPUTS],
-                ..Default::default()
-            };
-            // SAFETY: all row indices are below `rows`.
-            unsafe {
-                change_and_transform(
-                    &weights,
-                    [&from, &from_other],
-                    [&removed, &rem_other],
-                    [&added, &add_other],
-                    &mut fused,
-                );
-            }
-            assert_eq!(
-                fused.values[..H / 2],
-                expected.values[..H / 2],
-                "fused lo {trial}"
-            );
-            assert_eq!(
-                fused.values[INPUTS / 2..INPUTS / 2 + H / 2],
-                expected.values[INPUTS / 2..INPUTS / 2 + H / 2],
-                "fused hi {trial}"
-            );
-            assert_eq!(fused.nonzero(), expected.nonzero(), "fused chunks {trial}");
         }
         for trial in 0..2000 {
             // Sums around the clipped range, far from it, and wrapping.
@@ -4045,17 +4284,59 @@ pub(crate) mod tests {
                 })
             };
             let (piece_squares, threats) = (part(), part());
-            // The places past the outputs are left as they were.
-            let (mut vector, mut plain) = ([7; INPUTS / 2], [7; INPUTS / 2]);
-            products(&piece_squares, &threats, &mut vector);
-            products_portable(&piece_squares, &threats, &mut plain);
-            assert_eq!(vector, plain, "trial {trial}");
-            assert!(plain[H / 2..].iter().all(|&place| place == 7));
-            let (mut single_vec, mut single_plain) = ([7; INPUTS / 2], [7; INPUTS / 2]);
-            products_single(&piece_squares, &mut single_vec);
-            products_single_portable(&piece_squares, &mut single_plain);
-            assert_eq!(single_vec, single_plain, "single trial {trial}");
-            assert!(single_plain[H / 2..].iter().all(|&place| place == 7));
+            let (other_ps, other_th) = (part(), part());
+            let (mut pair_vec, mut pair_plain) = (Transformed::default(), Transformed::default());
+            pair_vec.values.fill(0xa5);
+            pair_plain.values.fill(0x5a);
+            transform_pair(
+                [(&piece_squares, &threats), (&other_ps, &other_th)],
+                &mut pair_vec,
+            );
+            transform_pair_portable(
+                [(&piece_squares, &threats), (&other_ps, &other_th)],
+                &mut pair_plain,
+            );
+            assert_eq!(pair_vec.values, pair_plain.values, "pair trial {trial}");
+            if H < INPUTS {
+                for half in 0..2 {
+                    assert!(
+                        pair_vec.values[half * (INPUTS / 2) + H / 2..(half + 1) * (INPUTS / 2)]
+                            .iter()
+                            .all(|&byte| byte == 0),
+                        "pair padding {trial} half {half}"
+                    );
+                }
+            }
+            assert_eq!(
+                pair_vec.nonzero(),
+                pair_plain.nonzero(),
+                "pair nonzero {trial}"
+            );
+            let (mut single_vec, mut single_plain) =
+                (Transformed::default(), Transformed::default());
+            single_vec.values.fill(0xa5);
+            single_plain.values.fill(0x5a);
+            transform_single([&piece_squares, &threats], &mut single_vec);
+            transform_single_portable([&piece_squares, &threats], &mut single_plain);
+            assert_eq!(
+                single_vec.values, single_plain.values,
+                "single trial {trial}"
+            );
+            if H < INPUTS {
+                for half in 0..2 {
+                    assert!(
+                        single_vec.values[half * (INPUTS / 2) + H / 2..(half + 1) * (INPUTS / 2)]
+                            .iter()
+                            .all(|&byte| byte == 0),
+                        "single padding {trial} half {half}"
+                    );
+                }
+            }
+            assert_eq!(
+                single_vec.nonzero(),
+                single_plain.nonzero(),
+                "single nonzero {trial}"
+            );
         }
     }
 

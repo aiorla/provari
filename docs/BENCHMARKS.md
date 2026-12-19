@@ -15,9 +15,9 @@ workers on a Ryzen 7 7700 with SMT off.
 
 | Program | Verified (≤ 10 s) | Claimed | Best mate | PAR-2 |
 |---|---:|---:|---:|---:|
-| **provari dev (2026-12-07)** | **2,328** (94.2%) | 2,328 | **2,185** | **1.5 s** |
-| The Huntsman 1 (136b8005) | 2,126 (86.0%) | 2,197 | 1,773 | 3.3 s |
-| Stockfish (96b1f64e) | 1,679 (67.9%) | 1,729 | 1,319 | 7.2 s |
+| **provari dev (2026-12-15)** | **2,407** (97.4%) | 2,407 | **2,268** | **0.8 s** |
+| The Huntsman 1 (136b8005) | 2,162 (87.5%) | 2,197 | 1,773 | 3.1 s |
+| Stockfish (96b1f64e) | 1,698 (68.7%) | 1,729 | 1,319 | 7.0 s |
 
 The time limit applies to finding the mate. Verification happens afterwards.
 A claim counts as **verified** when independent evidence shows a win
@@ -27,8 +27,9 @@ lengths at least as good as matetrack's reference, including unverified
 engine claims. It does not establish optimality.
 
 The provari x86-64-v3 executable had SHA-256
-`956c5c6fe33f2d01c2082cf8d62067679cf7be12e737288639743192a177678b`.
-It and Stockfish used
+`a252d2819954fefe5d30eb127e274c874e71e22d2515efd9816a9a21e4aef298` and used
+[`chess-f12a5c2e781c.nnue`](https://github.com/aiorla/varifish/releases/download/networks/chess-f12a5c2e781c.nnue).
+Stockfish used
 [`chess-cffaa7088d7d.nnue`](https://github.com/aiorla/varifish/releases/download/networks/chess-cffaa7088d7d.nnue).
 The Huntsman ran with `Use NNUE` off. MateProver 0.3.0 proved 896 positions
 with `--single-thread -M 1024 --time-limit 10 -z 126 -`.
@@ -49,7 +50,7 @@ for i, line in enumerate(open("matetrack.epd"), 1):
                           "attacker": "white" if white else "black", "best": abs(mate)}))
 POSITIONS
 provari bench --variant chess matetrack-m10.jsonl --seconds 10 --memory 1024 \
-    --workers 7 --shorten --network chess-cffaa7088d7d.nnue \
+    --workers 7 --shorten --network chess-f12a5c2e781c.nnue \
     --proofs chess-proofs --out chess.jsonl
 provari check --variant chess chess-proofs/*.pvr
 ```

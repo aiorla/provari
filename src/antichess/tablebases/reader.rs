@@ -377,8 +377,8 @@ fn placed(pos: &Antichess) -> Placed {
     placed
 }
 
-/// `placed` directly from `Position<Anti>`, whose square codes store role
-/// plus 8 for White (opposite bit 3 from Stockfish's piece numbering).
+/// `placed` directly from `Position<Anti>`'s bitboards (so it works on
+/// lightweight `play_for_start_anti` children without `squares`).
 fn placed_position(pos: &Position<Anti>) -> Placed {
     let mut placed = Placed {
         board: [0; 64],
@@ -386,13 +386,17 @@ fn placed_position(pos: &Position<Anti>) -> Placed {
         turn: usize::from(pos.turn() == Color::Black),
         material: [[0; 7]; 2],
     };
-    for square in pos.occupied {
-        let sq = square as usize;
-        let code = pos.squares[sq];
-        let role = usize::from(code & 7);
-        let color = usize::from(code & 8 == 0);
-        placed.board[sq] = code ^ 8;
-        placed.material[color][role] += 1;
+    for (color_idx, color) in [Color::White, Color::Black].into_iter().enumerate() {
+        let side_bb = pos.by_color(color);
+        for role in Role::ALL {
+            let role_idx = role as usize;
+            let bb = side_bb & pos.by_role(role);
+            let stockfish_code = ((color_idx as u8) << 3) | (role_idx as u8);
+            for square in bb {
+                placed.board[square as usize] = stockfish_code;
+                placed.material[color_idx][role_idx] += 1;
+            }
+        }
     }
     placed
 }

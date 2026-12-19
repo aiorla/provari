@@ -54,12 +54,60 @@ fn exp10(x: f32) -> f32 {
 }
 
 /// How a guide's evaluation of an expanded position scales its new children's
-/// starting numbers: linearly across the `[0, 2]` EF-PN bands, or exponentially
-/// via odds for a provability model.
+/// starting numbers: linearly across the `[0, 2]` EF-PN bands (`Band`), via
+/// symmetric multipliers (`Scale`), or exponentially via odds (`Model`).
 #[derive(Clone, Copy)]
 pub enum GuideStep {
     Band(f32),
+    Scale { proof: f32, disproof: f32 },
     Model(f32),
+}
+
+/// Per-ply stack of guide steps along the active search line, shared by aids
+/// that inherit a parent's step across forced or noisy positions.
+#[derive(Default)]
+pub(crate) struct GuideSteps(Vec<Option<GuideStep>>);
+
+impl GuideSteps {
+    #[inline(always)]
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[inline(always)]
+    pub(crate) fn enter(&mut self, level: usize) {
+        if self.0.len() <= level {
+            self.0.resize(level + 1, None);
+        } else {
+            self.0[level] = None;
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn defer(&mut self, level: usize) {
+        if level > 0 && self.0.len() > level {
+            self.0[level] = self.0[level - 1];
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn inherit(&mut self, level: usize) -> Option<GuideStep> {
+        let step = level
+            .checked_sub(1)
+            .and_then(|parent| self.0.get(parent).copied().flatten())?;
+        if self.0.len() > level {
+            self.0[level] = Some(step);
+        }
+        Some(step)
+    }
+
+    #[inline(always)]
+    pub(crate) fn record(&mut self, level: usize, step: GuideStep) {
+        if self.0.len() <= level {
+            self.0.resize(level + 1, None);
+        }
+        self.0[level] = Some(step);
+    }
 }
 
 /// Scales the new children's starting numbers by their parent's evaluation,
@@ -93,6 +141,13 @@ pub(super) fn scale(children: &mut [Child], attacking: bool, step: Option<GuideS
                     numbers.proof = times(numbers.proof, 1.0) + bonus;
                     numbers.disproof = times(numbers.disproof, disproof_factor);
                 }
+            }
+        }
+        GuideStep::Scale { proof, disproof } => {
+            for child in children.iter_mut().filter(|child| child.fresh) {
+                let numbers = &mut child.value.numbers;
+                numbers.proof = times(numbers.proof, proof);
+                numbers.disproof = times(numbers.disproof, disproof);
             }
         }
         GuideStep::Model(step) => {

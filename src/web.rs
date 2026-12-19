@@ -32,12 +32,12 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use shakmaty::uci::UciMove;
 use shakmaty::variant::{Antichess, Atomic, Crazyhouse, ThreeCheck};
 use shakmaty::{Chess, Color, Position};
 
 use crate::chess::format::Header;
-use crate::chess::{Game, Networks, Rules, check};
+use crate::chess::search::over;
+use crate::chess::{Game, Networks, Rules, check, move_to_uci};
 use crate::clock::Instant;
 use crate::dfpn::{self, Dfpn, Guide};
 use crate::lines::{self, Verdicts};
@@ -151,6 +151,46 @@ fn request(bytes: Vec<u8>) -> Result<Value, String> {
     serde_json::from_str(&text(bytes)?).map_err(|e| e.to_string())
 }
 
+// Resolve the game once per request. Its rules give the position type and
+// castling convention as well as the search. A field names the same whole
+// network for loading and search. Atomic and Antichess have their own loaders.
+macro_rules! public_games {
+    ($($game:ident $(=> $field:ident)?),+ $(,)?) => {
+        macro_rules! with_game {
+            ($name:expr, $G:ident => $body:expr, $other:ident => $error:expr) => {
+                match $name {
+                    $(variant::$game::NAME => {
+                        type $G = variant::$game;
+                        $body
+                    })+
+                    $other => $error,
+                }
+            };
+        }
+
+        $($(
+            impl Searched for variant::$game {
+                fn load(inputs: &mut Inputs, bytes: &[u8]) -> Result<(), String> {
+                    inputs.$field = Some(Network::from_bytes(bytes)?);
+                    Ok(())
+                }
+
+                fn equip<'a>(
+                    search: &mut Dfpn<'a, Self>,
+                    inputs: &'a Inputs,
+                ) -> Result<(), TryReserveError> {
+                    if let Some(network) = &inputs.$field {
+                        search.aid().set_network(network);
+                    }
+                    Ok(())
+                }
+            }
+        )?)+
+    };
+}
+
+include!("games.rs");
+
 /// The game a request names in `variant`, Atomic by default.
 fn game(request: &Value) -> Result<&str, String> {
     match &request["variant"] {
@@ -176,23 +216,11 @@ pub unsafe extern "C" fn load_network(
     let (name, bytes) = unsafe { (input(name_ptr, name_len), input(ptr, len)) };
     answer(text(name).and_then(|name| {
         STATE.with_borrow_mut(|state| {
-            let inputs = &mut state.inputs;
-            match name.as_str() {
-                variant::Atomic::NAME => inputs.network = Some(Network::from_bytes(&bytes)?),
-                variant::Chess::NAME | variant::Chess960::NAME => {
-                    inputs.chess = Some(Network::from_bytes(&bytes)?);
-                }
-                variant::ThreeCheck::NAME => {
-                    inputs.three_check = Some(Network::from_bytes(&bytes)?);
-                }
-                variant::Crazyhouse::NAME => {
-                    inputs.crazyhouse = Some(Network::from_bytes(&bytes)?);
-                }
-                variant::Antichess::NAME => {
-                    inputs.antichess = Some(crate::antichess::aid::Guide::from_bytes(&bytes)?);
-                }
-                other => return Err(format!("provari has no network for {other}")),
-            }
+            with_game!(
+                name.as_str(),
+                G => G::load(&mut state.inputs, &bytes),
+                other => Err(format!("provari has no network for {other}"))
+            )?;
             Ok(json!({ "ok": true }))
         })
     }))
@@ -255,9 +283,8 @@ pub extern "C" fn open_tables() -> u64 {
     }))
 }
 
-/// A position of a game as the page shows it: read from its FEN as the
-/// game's commands read one, how the game has ended, and, for Atomic, the
-/// tables' verdicts that its proofs let end lines.
+/// A position as the page shows it, read as the game's commands read it,
+/// and, for Atomic, the tables' verdicts that its proofs let end lines.
 trait Shown: Game {
     /// The tables a proof of the game reads: Atomic's, none for the others.
     type Tables<'t>: Verdicts<Self>;
@@ -279,12 +306,6 @@ trait Shown: Game {
         }
     }
 
-    /// How the game has ended at `pos`, if it has: the winner, none for a
-    /// draw, and why.
-    fn over(pos: &Self) -> Option<(Option<Color>, &'static str)> {
-        crate::chess::search::over(pos)
-    }
-
     /// Whether the tables lose the position for the side to move.
     fn lost(_: &Self, _: Option<&Tablebase>) -> bool {
         false
@@ -300,10 +321,6 @@ impl Shown for Atomic {
 
     fn read(fen: &str) -> Result<Atomic, String> {
         position(fen)
-    }
-
-    fn over(pos: &Atomic) -> Option<(Option<Color>, &'static str)> {
-        crate::ending(pos)
     }
 
     fn lost(pos: &Atomic, tables: Option<&Tablebase>) -> bool {
@@ -327,6 +344,9 @@ untabled!(Chess, ThreeCheck, Crazyhouse, Antichess);
 /// A game's search as the browser runs it: made with what the worker has
 /// loaded for the game, and its proofs written in the game's format.
 trait Searched: Rules<Pos: Shown> {
+    /// Loads the network used by this game's search.
+    fn load(inputs: &mut Inputs, bytes: &[u8]) -> Result<(), String>;
+
     /// A bound on a win's attacker moves, if the game's proofs can record
     /// one so long.
     fn bound(most: u32) -> Result<u32, String> {
@@ -371,6 +391,11 @@ trait Searched: Rules<Pos: Shown> {
 /// Atomic's own search, guided by the strongest guide loaded, with its
 /// tables.
 impl Searched for variant::Atomic {
+    fn load(inputs: &mut Inputs, bytes: &[u8]) -> Result<(), String> {
+        inputs.network = Some(Network::from_bytes(bytes)?);
+        Ok(())
+    }
+
     fn bound(most: u32) -> Result<u32, String> {
         Ok(most)
     }
@@ -410,54 +435,16 @@ impl Searched for variant::Atomic {
 /// Antichess's search on the layer, guided by varifish's network for it once
 /// loaded, as `--network` guides it.
 impl Searched for variant::Antichess {
+    fn load(inputs: &mut Inputs, bytes: &[u8]) -> Result<(), String> {
+        inputs.antichess = Some(crate::antichess::aid::Guide::from_bytes(bytes)?);
+        Ok(())
+    }
+
     fn equip<'a>(search: &mut Dfpn<'a, Self>, inputs: &'a Inputs) -> Result<(), TryReserveError> {
         if let Some(guide) = &inputs.antichess {
             search.aid().try_set_network(guide)?;
         }
         Ok(())
-    }
-}
-
-/// Chess, Chess960, Three-check and Crazyhouse, guided by varifish's network
-/// for the game once loaded.
-impl<G: Networks<Pos: Shown>> Searched for G
-where
-    Inputs: Has<G>,
-{
-    fn equip<'a>(search: &mut Dfpn<'a, Self>, inputs: &'a Inputs) -> Result<(), TryReserveError> {
-        if let Some(network) = inputs.network_of() {
-            search.aid().set_network(network);
-        }
-        Ok(())
-    }
-}
-
-/// The network the worker has loaded for a game on chess's board.
-trait Has<G: Networks> {
-    fn network_of(&self) -> Option<&Whole<G>>;
-}
-
-impl Has<variant::Chess> for Inputs {
-    fn network_of(&self) -> Option<&Whole<variant::Chess>> {
-        self.chess.as_ref()
-    }
-}
-
-impl Has<variant::Chess960> for Inputs {
-    fn network_of(&self) -> Option<&Whole<variant::Chess960>> {
-        self.chess.as_ref()
-    }
-}
-
-impl Has<variant::ThreeCheck> for Inputs {
-    fn network_of(&self) -> Option<&Whole<variant::ThreeCheck>> {
-        self.three_check.as_ref()
-    }
-}
-
-impl Has<variant::Crazyhouse> for Inputs {
-    fn network_of(&self) -> Option<&Whole<variant::Crazyhouse>> {
-        self.crazyhouse.as_ref()
     }
 }
 
@@ -488,15 +475,11 @@ pub unsafe extern "C" fn prove(ptr: *mut u8, len: usize) -> u64 {
     answer(request(bytes).and_then(|request| {
         STATE.with_borrow_mut(|state| {
             let State { inputs, proof, .. } = state;
-            let (result, file) = match game(&request)? {
-                variant::Atomic::NAME => search::<variant::Atomic>(inputs, &request),
-                variant::Chess::NAME => search::<variant::Chess>(inputs, &request),
-                variant::Chess960::NAME => search::<variant::Chess960>(inputs, &request),
-                variant::ThreeCheck::NAME => search::<variant::ThreeCheck>(inputs, &request),
-                variant::Crazyhouse::NAME => search::<variant::Crazyhouse>(inputs, &request),
-                variant::Antichess::NAME => search::<variant::Antichess>(inputs, &request),
-                other => Err(format!("provari does not prove {other}")),
-            }?;
+            let (result, file) = with_game!(
+                game(&request)?,
+                G => search::<G>(inputs, &request),
+                other => Err(format!("provari does not prove {other}"))
+            )?;
             if let Some(file) = file {
                 *proof = file;
             }
@@ -513,7 +496,7 @@ fn search<R: Searched>(
 ) -> Result<(Value, Option<Vec<u8>>), String> {
     let root = R::Pos::read_as(request["fen"].as_str().ok_or("no fen")?, R::CHESS960)?;
     // A game already over has nothing to prove: the reply says how it ended.
-    if let Some((winner, reason)) = R::Pos::over(&root) {
+    if let Some((winner, reason)) = over(&root) {
         let over = json!({
             "found": false,
             "over": reason,
@@ -579,17 +562,10 @@ fn search<R: Searched>(
         if !(0.0..=1e9).contains(&every) {
             return Err("bad progress".into());
         }
-        let start = root.clone();
         search.set_progress_sink(
             Duration::from_secs_f64(every),
-            Box::new(move |line| {
-                let line = if R::CHESS960 {
-                    let mut line = line.clone();
-                    line["line"] = in_chess960(&start, &line["line"]);
-                    line.to_string()
-                } else {
-                    line.to_string()
-                };
+            Box::new(|line| {
+                let line = line.to_string();
                 // SAFETY: the page reads the bytes before this returns.
                 unsafe { progress(line.as_ptr(), line.len()) };
             }),
@@ -665,9 +641,6 @@ fn search<R: Searched>(
     let (line, open) = search.line();
     if found.is_none() && result.get("refuted").is_none() && !line.is_empty() {
         result["line"] = json!(line);
-        if R::CHESS960 {
-            result["line"] = in_chess960(&root, &result["line"]);
-        }
         result["open"] = json!(open);
     }
     if let Some((first, first_ms, mate_ms, shortening)) = shortened {
@@ -814,14 +787,11 @@ pub unsafe extern "C" fn open_proof(ptr: *mut u8, len: usize) -> u64 {
         state.open = None;
         let (header, indices) = crate::chess::format::decode(&bytes)?;
         let tables = state.inputs.tables.as_ref();
-        let (reply, opened) = match header.variant {
-            "atomic" => opened::<Atomic>(&header, &indices, tables),
-            "chess" | "chess960" => opened::<Chess>(&header, &indices, tables),
-            "3check" => opened::<ThreeCheck>(&header, &indices, tables),
-            "crazyhouse" => opened::<Crazyhouse>(&header, &indices, tables),
-            "antichess" => opened::<Antichess>(&header, &indices, tables),
-            other => Err(format!("a proof of {other}, which provari does not read")),
-        }?;
+        let (reply, opened) = with_game!(
+            header.variant,
+            G => opened::<<G as Rules>::Pos>(&header, &indices, tables, G::CHESS960),
+            other => Err(format!("a proof of {other}, which provari does not read"))
+        )?;
         state.open = Some(opened);
         Ok(reply)
     }))
@@ -832,10 +802,10 @@ fn opened<P: Shown>(
     header: &Header,
     indices: &[u32],
     tables: Option<&Tablebase>,
+    chess960: bool,
 ) -> Result<(Value, Box<dyn Browse>), String> {
     let tables = P::tables(tables);
     let (root, mut proof) = lines::of::<P>(header, indices, &tables)?;
-    let chess960 = header.variant == variant::Chess960::NAME;
     let attacker = proof.attacker();
     let (longest, _) = proof.longest_line(&root, &tables)?;
     let reply = json!({
@@ -845,7 +815,7 @@ fn opened<P: Shown>(
         "mate": header.moves,
         "positions": header.positions,
         "tablebases": header.tablebases,
-        "longest": longest.into_iter().map(|m| uci(m, chess960)).collect::<Vec<_>>(),
+        "longest": longest.into_iter().map(|m| move_to_uci(m, chess960)).collect::<Vec<_>>(),
     });
     Ok((
         reply,
@@ -885,15 +855,14 @@ pub unsafe extern "C" fn show_position(ptr: *mut u8, len: usize) -> u64 {
         if let Some(open) = state.open.as_mut() {
             return open.show(fen, tables);
         }
-        match game(&request)? {
-            variant::Atomic::NAME => shown(&Atomic::read(fen)?, None, tables, false),
-            variant::Chess::NAME => shown(&Chess::read(fen)?, None, tables, false),
-            variant::Chess960::NAME => shown(&Chess::read_as(fen, true)?, None, tables, true),
-            variant::ThreeCheck::NAME => shown(&ThreeCheck::read(fen)?, None, tables, false),
-            variant::Crazyhouse::NAME => shown(&Crazyhouse::read(fen)?, None, tables, false),
-            variant::Antichess::NAME => shown(&Antichess::read(fen)?, None, tables, false),
-            other => Err(format!("provari does not play {other}")),
-        }
+        with_game!(
+            game(&request)?,
+            G => {
+                let pos = <G as Rules>::Pos::read_as(fen, G::CHESS960)?;
+                shown(&pos, None, tables, G::CHESS960)
+            },
+            other => Err(format!("provari does not play {other}"))
+        )
     }))
 }
 
@@ -918,7 +887,7 @@ fn shown<P: Shown>(
             let mut next = pos.clone();
             next.play_unchecked(m);
             moves.push(json!({
-                "uci": uci(m, chess960),
+                "uci": move_to_uci(m, chess960),
                 "fen": crate::chess::fen(&next),
                 "value": value(&next),
                 "ends": ending(&next).0.is_some(),
@@ -936,7 +905,7 @@ fn shown<P: Shown>(
     if let (Some(_), Some(proof), None) = (here, proof, outcome) {
         if pos.turn() == proof.attacker() {
             match proof.proof_move(pos, &verdicts)? {
-                Some(m) => reply["proof_move"] = json!(uci(m, chess960)),
+                Some(m) => reply["proof_move"] = json!(move_to_uci(m, chess960)),
                 None => reply["tablebase"] = json!(true),
             }
         } else if P::lost(pos, tables) {
@@ -971,49 +940,14 @@ pub extern "C" fn take_pgn() -> u64 {
     reply(STATE.with_borrow_mut(|state| std::mem::take(&mut state.pgn)))
 }
 
-/// A move in UCI as the page writes the game's: castling as the king's
-/// move to its rook's square in Chess960, as `provari uci` writes it under
-/// UCI_Chess960, and else as `chess::uci` writes it.
-fn uci(m: shakmaty::Move, chess960: bool) -> String {
-    if chess960 {
-        UciMove::from_chess960(m).to_string()
-    } else {
-        crate::chess::uci(m)
-    }
-}
-
-/// A search's line of UCI moves from `root`, written again as `uci` writes
-/// Chess960's, as far as its moves are legal; the rest as they were.
-fn in_chess960<P: Position + Clone>(root: &P, line: &Value) -> Value {
-    let Some(moves) = line.as_array() else {
-        return line.clone();
-    };
-    let mut pos = root.clone();
-    let mut legal = true;
-    let written = moves.iter().map(|word| {
-        let text = word.as_str().unwrap_or_default();
-        match crate::chess::parse_uci(&pos, text) {
-            Ok(m) if legal => {
-                pos.play_unchecked(m);
-                json!(uci(m, true))
-            }
-            _ => {
-                legal = false;
-                word.clone()
-            }
-        }
-    });
-    Value::Array(written.collect())
-}
-
 fn side(color: Color) -> &'static str {
     if color.is_white() { "white" } else { "black" }
 }
 
 /// How the game ended at `pos`, if it has, as the site's explorer names it:
-/// the outcome, and why (`Shown::over`).
+/// the outcome, and why (`chess::search::over`).
 fn ending<P: Shown>(pos: &P) -> (Option<&'static str>, Option<&'static str>) {
-    match P::over(pos) {
+    match over(pos) {
         Some((Some(winner), reason)) => {
             let outcome = if winner.is_white() {
                 "white_win"

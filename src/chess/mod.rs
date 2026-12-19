@@ -42,6 +42,10 @@ pub const LAST_COUNTER: u32 = 99;
 /// A position of a game played with chess's pieces on shakmaty's rules, with
 /// what those rules do not say.
 pub trait Game: Position + FromSetup + Clone + Send + Sync + 'static {
+    /// Whether the game has checks (used to short-circuit check-only proof
+    /// ordering and mate-in-one/two checks in variants without checks such as
+    /// Antichess).
+    const HAS_CHECKS: bool = true;
     /// Whether the 50-move rule draws the game.
     const FIFTY: bool = true;
     /// Whether a move can end the game as the other side's win. Then a
@@ -82,6 +86,7 @@ impl Game for shakmaty::variant::Crazyhouse {
 /// remain. Its search cuts no repeating line under a limit, and asks only
 /// `dead` about the material.
 impl Game for shakmaty::variant::Antichess {
+    const HAS_CHECKS: bool = false;
     const MOVES_LOSE: bool = true;
     const CUTS_REPEATS: bool = false;
 
@@ -177,6 +182,19 @@ pub trait Play<P>: crate::dfpn::Board + 'static {
     /// How many legal moves the position has.
     fn moves(&self) -> usize;
 
+    /// Legal move count together with the side-to-move king's safe adjacent
+    /// flight squares, if available in one pass.
+    #[inline(always)]
+    fn moves_and_king(&self) -> (usize, Option<u32>) {
+        (self.moves(), None)
+    }
+
+    /// Whether the position has at least one legal move.
+    #[inline(always)]
+    fn has_move(&self) -> bool {
+        self.moves() > 0
+    }
+
     /// How the game stands in the position, which has `moves` legal moves
     /// (`ending`).
     fn ending(&self, moves: usize) -> Ending;
@@ -202,16 +220,13 @@ pub trait Aid<R: Rules>: 'static {
     fn shared<'a>(state: &Self::State<'a>) -> Self::Shared<'a>;
 
     /// Told of each position the search expands, `level` moves below the
-    /// root, with `remaining` attacker moves left: whether the positions
-    /// after its moves are to be `rated` as they start.
-    fn expands(_: &mut Self::State<'_>, _pos: &R::Board, _level: usize, _remaining: u32) -> bool {
-        false
-    }
+    /// root, with `remaining` attacker moves left.
+    fn expands(_: &mut Self::State<'_>, _pos: &R::Board, _level: usize, _remaining: u32) {}
 
     /// How an open position starts, of which the search knows nothing: the
-    /// position after a move of the one expanded at `level`, of this key,
-    /// with `left` attacker moves and these numbers from its count of
-    /// moves, the attacker to move there or not.
+    /// position after a move of the expanded one, of this key, with `left`
+    /// attacker moves and these numbers from its count of moves, the attacker
+    /// to move there or not.
     fn starts(_: &mut Self::State<'_>, _after: &R::Board, start: Start) -> Started {
         Started::Open(start.numbers)
     }
@@ -307,6 +322,13 @@ pub trait Aid<R: Rules>: 'static {
         true
     }
 
+    /// Starting proof number for the held plain-move group (`Rules::GROUP`),
+    /// defaulting to `base` unchanged.
+    #[inline(always)]
+    fn group_proof(_: &Self::State<'_>, _pos: &R::Board, _left: u32, base: u32) -> u32 {
+        base
+    }
+
     /// Whether the last attacker move can reach a tablebase win directly
     /// or on the defender's reply, even when the move is plain.
     fn last_keeps(_: &Dfpn<'_, R>, _pos: &R::Board, _m: Move) -> bool {
@@ -323,6 +345,23 @@ pub trait Aid<R: Rules>: 'static {
     /// Tells the aid when `Dfpn::shorten` enters or leaves bounded shortening
     /// passes (default no-op).
     fn set_shortening(_: &mut Self::State<'_>, _active: bool) {}
+
+    /// Writes any persistent aid state (such as Atomic's defender AB probe
+    /// cache) to a checkpoint stream.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_checkpoint(_: &Self::State<'_>, _out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// Reads persistent aid state written by `write_checkpoint` from a
+    /// checkpoint stream.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_checkpoint(
+        _: &mut Self::State<'_>,
+        _input: &mut dyn std::io::Read,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 
     /// What `plays` remembers through the writing of one proof.
     type Memo: Default;
@@ -346,17 +385,18 @@ pub trait Aid<R: Rules>: 'static {
 #[derive(Clone, Copy)]
 pub struct Start {
     pub hash: u64,
+    /// The child position's 50-move halfmove clock.
+    pub counter: u32,
     /// Whether the attacker is to move.
     pub attacking: bool,
     /// The attacker's moves left.
     pub left: u32,
-    /// How far below the root its parent is.
-    pub level: usize,
-    /// Whether its parent said to rate it (`Aid::expands`), and it follows
-    /// a defender's move.
-    pub rated: bool,
     /// The thread's perturbation seed (`0` leaves evaluations unperturbed).
     pub seed: u64,
+    /// Safe flight squares for the defender's king (or, in Antichess, `0`/`1`
+    /// for whether the defender has any capture), when already computed during
+    /// move counting (defender to move).
+    pub king_flights: Option<u32>,
     pub numbers: Numbers,
 }
 
@@ -379,6 +419,18 @@ impl<R: Rules> Aid<R> for () {
     fn shared<'a>(_: &Self::State<'a>) -> Self::Shared<'a> {}
 }
 
+/// Result of probing persistent defence weights at a defender AND-node
+/// (`Rules::probe_defence_weights`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// Trigger conditions not met yet; check again on later iterations.
+    Wait,
+    /// Node settled for this visit (ineligible, aborted, or no weight changed).
+    Done,
+    /// At least one defence's weight changed; recombine before descending.
+    Updated,
+}
+
 /// A game played with chess's pieces, as a type parameter of the search
 /// (`Dfpn`): its position on shakmaty's rules, the board its search plays
 /// on, what its search is given beyond them, and where its search departs
@@ -395,6 +447,59 @@ pub trait Rules: Sized + 'static {
     /// The 1+ε trick's ε, as its inverse: a child may run until it is this
     /// share dearer than the second best (`dfpn::widen`).
     const EPSILON: u32 = 4;
+    /// Whether defender children may carry persistent multiplicative weights
+    /// (`Child::weight`) from shallow refutation probes. Monomorphized away
+    /// for variants that leave it `false`.
+    const WEIGHTED_DEFENCE: bool = false;
+    /// Whether defender AND-nodes may use easy-first dual-number selection
+    /// (`dn * pn^0.20` once `min_dn >= AND_MIN_DN`), paired with
+    /// [`Self::probe_defence_weights`]. Monomorphized away when `false`.
+    const DUAL_AND: bool = false;
+
+    /// Runtime check for [`Self::DUAL_AND`]: active only when the paired
+    /// defender refutation probe is also available (e.g. a network is loaded).
+    #[inline(always)]
+    fn dual_and_active(_search: &Dfpn<'_, Self>) -> bool {
+        Self::DUAL_AND
+    }
+
+    /// Loads cached persistent defence weights onto newly scored `children` at
+    /// defender position `pos`. Returns `true` if `pos` needs no further probe.
+    #[inline(always)]
+    fn load_defence_weights(
+        _search: &Dfpn<'_, Self>,
+        _pos: &Self::Board,
+        _children: &mut [Child],
+    ) -> bool {
+        true
+    }
+
+    /// Optionally probes a costly defender AND-node `pos` and assigns
+    /// persistent multiplicative weights to weaker defences in `children`.
+    #[inline(always)]
+    fn probe_defence_weights(
+        _search: &mut Dfpn<'_, Self>,
+        _pos: &Self::Board,
+        _disproof_limit: u32,
+        _work: u64,
+        _children: &mut [Child],
+    ) -> ProbeOutcome {
+        ProbeOutcome::Done
+    }
+    /// Damping divisor and exact-sum floor `(damp, floor)` for `pos`'s summed
+    /// proof or disproof number (`(1, 1)` = standard exact sum, `2..` = damped
+    /// excess above `floor`, `0` = max above `floor`).
+    #[inline(always)]
+    fn damp_numbers(_pos: &Self::Board, _attacking: bool, _children: &[Child]) -> (u32, u32) {
+        (1, 1)
+    }
+    /// Exact horizon pruning: returns `true` only when `attacker` is
+    /// mathematically guaranteed not to win within `left` attacker moves.
+    #[inline(always)]
+    fn cannot_win_within(_pos: &Self::Board, _attacker: Color, _left: u32) -> bool {
+        false
+    }
+
     /// Whether the proofs may drop their short proofs when they fill
     /// (`Dfpn::drop_short`): only where the game works a dropped one out
     /// again (`recomputed`). Without it a search whose proofs fill stops.
@@ -424,6 +529,9 @@ pub trait Rules: Sized + 'static {
     /// Whether an attacker's position with one move left lists only the
     /// moves that may win at once, its plain moves left out.
     const SHORTCUT: bool = false;
+    /// Whether a bounded search stops scoring a defender's moves as soon as
+    /// one is already an unconditional refutation.
+    const EARLY_REFUTATION: bool = false;
     /// Whether the game is Chess960, whose FENs castle by its rule
     /// (`parse_fen_as`) and whose proofs name it.
     const CHESS960: bool = false;
@@ -437,9 +545,8 @@ pub trait Rules: Sized + 'static {
         listed: &Entry<Self>,
         attacking: bool,
         left: u32,
-        rated: bool,
     ) -> Child {
-        search.child(pos, listed, attacking, left, rated)
+        search.child(pos, listed, attacking, left)
     }
 
     /// After a position's children are scored, `fresh` when the table knew
@@ -502,87 +609,107 @@ pub trait Rules: Sized + 'static {
 /// and Crazyhouse, matching Atomic's quiet-move group (`dfpn::atomic::QUIET`).
 const QUIET: u32 = 9;
 
-/// Standard chess, searched on provari's own board (`position`), optionally
-/// guided by varifish's network for it (`dfpn::Networked`).
-impl Rules for variant::Chess {
-    type Pos = shakmaty::Chess;
-    type Board = position::Position;
-    type Aid = crate::dfpn::Networked<position::Standard>;
-    const NAME: &'static str = "chess";
-    const HISTORY: bool = true;
-    const GROUP: Option<u32> = Some(3);
-    const SHORTCUT: bool = true;
+// Standard chess and Chess960 share the network and all search decisions.
+// Keep the boards distinct so only Chess960 stores the rooks' files.
+macro_rules! chess_rules {
+    ($game:ident, $kind:ident, $name:literal) => {
+        impl Rules for variant::$game {
+            type Pos = shakmaty::Chess;
+            type Board = position::Position<position::$kind>;
+            type Aid = crate::dfpn::Networked<position::$kind>;
+            const NAME: &'static str = $name;
+            const CHESS960: bool = <position::$kind as position::Kind>::CHESS960;
+            const HISTORY: bool = true;
+            const GROUP: Option<u32> = Some(3);
+            const SHORTCUT: bool = true;
 
-    fn scored(
-        search: &mut Dfpn<'_, Self>,
-        pos: &Self::Board,
-        attacking: bool,
-        fresh: bool,
-        remaining: u32,
-        children: &mut [Child],
-    ) {
-        if !attacking && fresh {
-            search.replay_chess_threat(pos, remaining, children);
+            #[inline(always)]
+            fn damp_numbers(pos: &Self::Board, attacking: bool, children: &[Child]) -> (u32, u32) {
+                let (att_side, def_side) = if attacking {
+                    (pos.turn(), !pos.turn())
+                } else {
+                    (!pos.turn(), pos.turn())
+                };
+                // In bare-king endings without attacker pawns (e.g. KBNvK,
+                // KBBvK), both sides transpose heavily in a DAG; damping
+                // excess avoids multiplicative pn and dn blowup.
+                let bare_king = pos.by_color(def_side).count() == 1
+                    && (pos.by_color(att_side) & pos.by_role(shakmaty::Role::Pawn)).is_empty();
+                if attacking {
+                    // Minor-piece bare-king nets (KBNvK, KBBvK) require long
+                    // corner-herding DAGs where attacker disproof numbers
+                    // saturate; heavy-piece nets (KRvK, KQvK) mate quickly on
+                    // any edge and stay exact.
+                    let heavy = pos.by_color(att_side)
+                        & (pos.by_role(shakmaty::Role::Queen) | pos.by_role(shakmaty::Role::Rook));
+                    return if bare_king && heavy.is_empty() {
+                        (4, 64)
+                    } else {
+                        (1, 1)
+                    };
+                }
+                if bare_king {
+                    return (4, 1);
+                }
+                // Keep in-check positions exact so check-evasion ordering stays
+                // sharp.
+                if pos.is_check() {
+                    return (1, 1);
+                }
+                // Non-check defender nodes form quiet transposition DAGs: keep
+                // each defence's first `floor` proof units exact and damp only
+                // excess above `floor`. Narrow endgames (at most 3 active
+                // movers and 8 open replies) damp strongly; wide low-piece
+                // endings (e.g. KQvKR) damp gently so many-reply quiet moves do
+                // not outrank forcing checks.
+                let mut movers = 0u64;
+                let mut open = 0u32;
+                for child in children {
+                    if child.is_open() {
+                        movers |= 1u64 << (child.packed().from() as u32);
+                        open += 1;
+                    }
+                }
+                if movers.count_ones() <= 3 {
+                    if open <= 8 { (8, 4) } else { (2, 32) }
+                } else {
+                    (4, 32)
+                }
+            }
+
+            fn scored(
+                search: &mut Dfpn<'_, Self>,
+                pos: &Self::Board,
+                attacking: bool,
+                fresh: bool,
+                remaining: u32,
+                children: &mut [Child],
+            ) {
+                if !attacking && fresh {
+                    search.replay_chess_threat(pos, remaining, children);
+                }
+            }
+
+            fn defence_proven(
+                search: &mut Dfpn<'_, Self>,
+                pos: &Self::Board,
+                next: &Self::Board,
+                best: usize,
+                remaining: u32,
+                children: &mut [Child],
+            ) {
+                search.simulate_siblings(pos, next, best, remaining, children);
+            }
         }
-    }
 
-    fn defence_proven(
-        search: &mut Dfpn<'_, Self>,
-        pos: &Self::Board,
-        next: &Self::Board,
-        best: usize,
-        remaining: u32,
-        children: &mut [Child],
-    ) {
-        search.simulate_siblings(pos, next, best, remaining, children);
-    }
-}
-
-impl Networks for variant::Chess {
-    type Kind = position::Standard;
-}
-
-/// Chess960: standard chess, its search and its shared network, but for
-/// castling, which goes from the king's and its rook's own squares
-/// (`position::Chess960`). Standard chess pays nothing for it.
-impl Rules for variant::Chess960 {
-    type Pos = shakmaty::Chess;
-    type Board = position::Position<position::Chess960>;
-    type Aid = crate::dfpn::Networked<position::Chess960>;
-    const NAME: &'static str = "chess960";
-    const CHESS960: bool = true;
-    const HISTORY: bool = true;
-    const GROUP: Option<u32> = Some(3);
-    const SHORTCUT: bool = true;
-
-    fn scored(
-        search: &mut Dfpn<'_, Self>,
-        pos: &Self::Board,
-        attacking: bool,
-        fresh: bool,
-        remaining: u32,
-        children: &mut [Child],
-    ) {
-        if !attacking && fresh {
-            search.replay_chess_threat(pos, remaining, children);
+        impl Networks for variant::$game {
+            type Kind = position::$kind;
         }
-    }
-
-    fn defence_proven(
-        search: &mut Dfpn<'_, Self>,
-        pos: &Self::Board,
-        next: &Self::Board,
-        best: usize,
-        remaining: u32,
-        children: &mut [Child],
-    ) {
-        search.simulate_siblings(pos, next, best, remaining, children);
-    }
+    };
 }
 
-impl Networks for variant::Chess960 {
-    type Kind = position::Chess960;
-}
+chess_rules!(Chess, Standard, "chess");
+chess_rules!(Chess960, Chess960, "chess960");
 
 /// Three-check by Lichess's rules: the checks each side has given are part of
 /// a position, and of its key and its FEN. varifish's name for it. Searched
@@ -637,6 +764,27 @@ impl Rules for variant::Antichess {
     type Board = position::Position<position::Anti>;
     type Aid = crate::antichess::aid::Aids;
     const NAME: &'static str = "antichess";
+    const HISTORY: bool = true;
+    const GROUP: Option<u32> = Some(QUIET);
+    const EARLY_REFUTATION: bool = true;
+
+    #[inline(always)]
+    fn cannot_win_within(pos: &Self::Board, attacker: Color, left: u32) -> bool {
+        pos.cannot_win_within(attacker, left)
+    }
+
+    fn defence_proven(
+        search: &mut Dfpn<'_, Self>,
+        pos: &Self::Board,
+        next: &Self::Board,
+        best: usize,
+        remaining: u32,
+        children: &mut [Child],
+    ) {
+        if !pos.has_capture() {
+            search.simulate_siblings(pos, next, best, remaining, children);
+        }
+    }
 }
 
 /// Atomic on the layer, searched on provari's own board as the others are,
@@ -730,19 +878,18 @@ pub fn fen<P: Position>(pos: &P) -> String {
     Fen::from_position(pos, EnPassantMode::Legal).to_string()
 }
 
-/// The move in UCI. Castling is the king's move to its square in standard
-/// chess's, from the e-file to a corner, and the king's to its rook's
-/// square otherwise, as Chess960's UCI writes it.
+/// Write a move for the selected game. Chess960 always names the rook,
+/// even with the king on the e-file and its rook in the corner.
+pub fn move_to_uci(m: shakmaty::Move, chess960: bool) -> String {
+    m.to_uci(CastlingMode::from_chess960(chess960)).to_string()
+}
+
+/// For callers without a game setting, use standard notation unless the
+/// castle is only possible in Chess960. Prefer `move_to_uci` when known.
 pub fn uci(m: shakmaty::Move) -> String {
-    let mode = match m {
-        shakmaty::Move::Castle { king, rook }
-            if king.file() != File::E || !matches!(rook.file(), File::A | File::H) =>
-        {
-            CastlingMode::Chess960
-        }
-        _ => CastlingMode::Standard,
-    };
-    m.to_uci(mode).to_string()
+    let chess960 = matches!(m, shakmaty::Move::Castle { king, rook }
+        if king.file() != File::E || !matches!(rook.file(), File::A | File::H));
+    move_to_uci(m, chess960)
 }
 
 /// The legal move written in UCI.
@@ -793,21 +940,35 @@ impl<K: position::Kind> Play<K::Shakmaty> for position::Position<K> {
         listed.m
     }
 
+    #[inline(always)]
     fn after(&self, listed: position::Listed<K>, key: u64) -> position::Position<K> {
         let m = listed.m;
-        // Only Antichess is played to its key: on an M2 it gave chess
-        // nothing and cost Crazyhouse 4%.
+        if K::OWN_MOVES {
+            let after = self.play(m);
+            debug_assert_eq!(after.key(), key);
+            return after;
+        }
         if K::ANTI {
             debug_assert_eq!(self.play(m).key(), key);
-            return self.play_to(m, key);
+            return self.play_for_start_anti(m, key);
         }
-        let after = self.play(m);
-        debug_assert_eq!(after.key(), key);
-        after
+        debug_assert_eq!(self.play(m).key(), key);
+        self.play_for_start(m, key)
     }
 
     fn moves(&self) -> usize {
         self.count()
+    }
+
+    #[inline(always)]
+    fn moves_and_king(&self) -> (usize, Option<u32>) {
+        let (total, king) = self.count_with_king();
+        (total, Some(king))
+    }
+
+    #[inline(always)]
+    fn has_move(&self) -> bool {
+        self.has_legal_move()
     }
 
     fn ending(&self, moves: usize) -> Ending {

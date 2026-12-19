@@ -335,29 +335,32 @@ pub fn write(search: &Dfpn, root: &Antichess, most: u32) -> Result<Written, Stri
         None => (root.clone(), 0),
     };
     let mut answers = std::collections::HashMap::new();
+    let shared_answers = search.search.aid_kept().answers();
     let syzygy = search.syzygy().filter(|_| search.tablebase_wins());
-    let decides = |pos: &Antichess| syzygy?.proof_verdict(pos);
-    let tb_leaves: Option<crate::chess::format::Tables<'_, Antichess>> =
+    let decides = |pos: &crate::chess::position::Position<crate::chess::position::Anti>| {
+        syzygy?.proof_verdict_pos(pos)
+    };
+    let tb_leaves: Option<crate::chess::format::AntiTables<'_>> =
         syzygy.is_some().then_some(&decides);
-    crate::chess::format::write(
-        "antichess",
+    crate::chess::format::write_antichess(
         &top,
         Color::White,
         need,
         tb_leaves,
-        |pos, _, budget, ordered| {
+        |pos, key, budget, ordered| {
             if let Some(tables) = tables
-                && let Some(m) = tablebases::quickest(tables, &mut answers, pos, budget, ordered)
+                && let Some(m) = tablebases::quickest_pos(
+                    tables,
+                    shared_answers,
+                    &mut answers,
+                    pos,
+                    budget,
+                    ordered,
+                )
             {
                 return Some(m);
             }
-            let m = search
-                .proof(rules::key(pos), pos.halfmoves(), MOST_NEED)?
-                .m?;
-            ordered
-                .iter()
-                .copied()
-                .find(|&legal| crate::chess::packed(legal) == m)
+            search.proof(key, pos.halfmoves(), MOST_NEED)?.m
         },
     )
 }

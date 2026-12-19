@@ -34,7 +34,7 @@ use provari::dfpn::Dfpn;
 use provari::lines::{self, Verdicts};
 use provari::nnue::{Evaluated, Network, WHOLE};
 use provari::tablebase::Syzygy;
-use provari::variant::{Antichess, AtomicLayer, Chess, Chess960, Crazyhouse, ThreeCheck};
+use provari::variant::{AtomicLayer, Chess, Chess960, Crazyhouse, ThreeCheck};
 
 use super::{Commanded, Options, Written};
 
@@ -42,16 +42,6 @@ use super::{Commanded, Options, Written};
 /// board share, on the search they share and with none of what Atomic's own
 /// adds to it, while `atomic` is Atomic's own search and commands.
 pub const ATOMIC: &str = "atomic-layer";
-
-/// `--variant`'s names for the variants under the commands they share.
-pub const VARIANTS: [&str; 6] = [
-    Chess::NAME,
-    Chess960::NAME,
-    ThreeCheck::NAME,
-    Crazyhouse::NAME,
-    Antichess::NAME,
-    ATOMIC,
-];
 
 impl Commanded for AtomicLayer {
     type Inputs = ();
@@ -134,6 +124,16 @@ macro_rules! chess_tabled {
 
             fn tablebase_move((_, tables): &Self::Inputs, pos: &Self::Pos) -> Option<shakmaty::Move> {
                 tables.as_ref()?.best_winning_move(pos)
+            }
+
+            fn tablebase_pieces((_, tables): &Self::Inputs) -> u32 {
+                tables.as_ref().map_or(0, Syzygy::proof_pieces)
+            }
+
+            fn tablebase_wdl_sha256((_, tables): &Self::Inputs) -> Result<String, String> {
+                tables
+                    .as_ref()
+                    .map_or_else(|| Ok(String::new()), Syzygy::wdl_fingerprint)
             }
         }
     )*};
@@ -279,11 +279,13 @@ pub mod antichess {
             _threads: usize,
         ) -> Result<Written, String> {
             let active = tables.syzygy.as_ref().filter(|_| search.tablebase_wins());
-            let decides = |pos: &Self::Pos| active?.proof_verdict(pos);
-            let tb_leaves: Option<provari::chess::format::Tables<'_, Self::Pos>> =
+            let decides = |pos: &provari::chess::position::Position<
+                provari::chess::position::Anti,
+            >| { active?.proof_verdict_pos(pos) };
+            let tb_leaves: Option<provari::chess::format::AntiTables<'_>> =
                 active.is_some().then_some(&decides);
             let proof =
-                provari::chess::format::from_search_with_tables(search, root, moves, tb_leaves)?;
+                provari::chess::format::from_search_antichess(search, root, moves, tb_leaves)?;
             if let Some(path) = path {
                 provari::chess::format::save(path, &proof.bytes)?;
             }
@@ -309,6 +311,21 @@ pub mod antichess {
 
         fn tablebase_move((_, tables): &Self::Inputs, pos: &Self::Pos) -> Option<shakmaty::Move> {
             tables.syzygy.as_ref()?.best_winning_move(pos)
+        }
+
+        fn tablebase_pieces((_, tables): &Self::Inputs) -> u32 {
+            tables.syzygy.as_ref().map_or(0, Syzygy::proof_pieces)
+        }
+
+        fn tablebase_wdl_sha256((_, tables): &Self::Inputs) -> Result<String, String> {
+            tables
+                .syzygy
+                .as_ref()
+                .map_or_else(|| Ok(String::new()), Syzygy::wdl_fingerprint)
+        }
+
+        fn antichess_dtw((_, tables): &Self::Inputs) -> bool {
+            tables.dtw.is_some()
         }
 
         /// With tables, the positions they settled for the search and the

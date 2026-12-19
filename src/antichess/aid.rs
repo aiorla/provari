@@ -5,23 +5,28 @@
 //! is settled from them where they can (`settle`), rather than searched, and
 //! its proof is not kept. With a network (`Guide`: varifish's for the game,
 //! `network`, or Fairy-Stockfish's, `nnue`, in a program with the
-//! `antichess` feature):
-//! - Under a move bound (`most == Some`), the position after each reply of
-//!   the defender far enough from the end (`GUIDE_FROM`) has its starting
-//!   numbers scaled by how the network rates it for the attacker, who is to
-//!   move there (`guided_numbers`).
-//! - Without a move bound (`most == None`), each expanded position scales its
-//!   new children's starting numbers through EF-PN (`Aids::step`, matching
-//!   `dfpn::Networked`): centred on the root's evaluation with half the
-//!   bounded spread, and inherited across single-move and mandatory-capture
-//!   positions.
+//! `antichess` feature), each expanded position — unbounded, or with at least
+//! `GUIDE_FROM` attacker moves left — scales its new children's starting
+//! numbers at the parent through log-symmetric exponential EF-PN multipliers
+//! (`Aids::step`), centred on a quiet root's evaluation and inherited across
+//! single-move and mandatory-capture positions. `Aids::starts` and
+//! `Aids::group_proof` additionally apply symmetric mobile-piece proof-distance
+//! scaling: on unbounded searches (`left == u32::MAX`), triangular
+//! (`T(eff) = eff * (eff + 1) / 2` with complementary `T(13 - eff.min(12))`
+//! weights) on both plies plus lone-defender king herding (`(12 + herd) / 12`,
+//! `24 / (12 + herd)`) when `mobile >= 2` against a bare king; on bounded
+//! searches, linear proof weight `1 + 2 * (eff - 1)` and complementary
+//! disproof numerator `2 * (1 + 2 * 10u32.saturating_sub(eff))`, scaled
+//! respectively by `*(1 + pressure)` and `/(1 + pressure)` where
+//! `pressure = (mobile + 5).saturating_sub(left + def_cap)` for `mobile >= 2`
+//! and `left <= 24`.
 
 use std::collections::{HashMap, TryReserveError};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use shakmaty::Color;
 use shakmaty::variant::Antichess;
+use shakmaty::{Bitboard, Color, File};
 
 use crate::antichess::network;
 #[cfg(feature = "antichess")]
@@ -33,27 +38,16 @@ use crate::antichess::tablebases::{
 };
 use crate::chess::position::{Anti, Position};
 use crate::chess::{Aid, Start, Started};
-use crate::dfpn::guide::{GuideStep, perturb_band};
-use crate::dfpn::{Child, Dfpn, INFINITY, Numbers, Value};
+use crate::dfpn::guide::{GuideStep, GuideSteps};
+use crate::dfpn::network::EvalCache;
+use crate::dfpn::{Child, Dfpn, INFINITY, Value};
 use crate::nnue::Transformed;
 use crate::proofs::Proof;
-use crate::table::{Zeroed, large};
-use crate::tablebase::{Refutation, dtz_wins_within_fifty, wdl_wins};
+use crate::table::large;
+use crate::tablebase::{Refutation, wdl_wins};
 use crate::variant;
 
-/// With a network, how far its evaluation of the position after each Black
-/// reply scales that position's starting numbers, as EF-PN does (Winands and
-/// Schadd): White's evaluation squashed to a step from 0 (Black far ahead)
-/// to 2 (White far ahead), `2 / (1 + e^(-evaluation / spread))`, the
-/// network's spread (`Guide::spread`),
-/// multiplies the disproof number by `1 + GUIDE_DISPROOF * step` and the
-/// proof number by `1 + GUIDE_PROOF * (2 - step)`. Black's replies that
-/// leave White worse off are then tried first as refutations, and White's
-/// moves after which they all leave White better off look cheaper to prove.
-const GUIDE_DISPROOF: f32 = 8.0;
-const GUIDE_PROOF: f32 = 4.0;
-/// The spread for Fairy-Stockfish's network, which these numbers were
-/// chosen with.
+/// The spread for Fairy-Stockfish's network.
 #[cfg(feature = "antichess")]
 const FAIRY_SPREAD: f32 = 300.0;
 /// The spread for varifish's networks: Fairy-Stockfish's, scaled by how far
@@ -62,19 +56,10 @@ const FAIRY_SPREAD: f32 = 300.0;
 /// 0.3.0's network lie within 105 to 423 of zero, and of Fairy-Stockfish's
 /// within 85 to 295: about ×1.35 wider.
 const VARIFISH_SPREAD: f32 = 400.0;
-/// The fewest White moves left at which the network guides the search:
-/// nearer the end, counting moves orders it about as well, for less.
-pub const GUIDE_FROM: u32 = 12;
-/// How many of the network's evaluations are remembered, a power of two
-/// (262,144 × 16 B = 4 MB natively, 32,768 × 16 B = 512 KB in WebAssembly).
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) const EVALUATIONS: usize = 1 << 18;
-#[cfg(target_arch = "wasm32")]
-pub(crate) const EVALUATIONS: usize = 1 << 15;
-/// How many first layers of rated positions are kept for Fairy-Stockfish, a
-/// power of two.
-#[cfg(feature = "antichess")]
-const RATED: usize = 64;
+/// The fewest attacker moves left at which the network guides a bounded
+/// search: nearer the end, counting moves and shedding potential order it about
+/// as well, for less.
+pub const GUIDE_FROM: u32 = 2;
 /// How many of the tables' answers are remembered, a power of two: 32 MB
 /// shared across all search threads.
 pub(crate) const ANSWERS: usize = 1 << 22;
@@ -89,64 +74,10 @@ const ANSWER_WIN: u64 = 3;
 const ANSWER_LOSS: u64 = 4;
 const ANSWER_MAX_PLIES: u32 = (1 << 19) - 1;
 
-/// One slot of the shared evaluation cache, guarded against torn reads by
-/// XORing the key with a mix of the stored value (as `table::Table` does).
-#[derive(Default)]
-struct EvalSlot {
-    check: AtomicU64,
-    value: AtomicU64,
-}
-
-// SAFETY: two atomic integers, all-zero bytes are their default.
-unsafe impl Zeroed for EvalSlot {}
-
-/// Lock-free evaluation cache shared across threads of a search: 4 MB natively,
-/// 512 KB in WebAssembly.
-struct EvalCache {
-    slots: Box<[EvalSlot]>,
-}
-
-impl EvalCache {
-    fn try_new() -> Result<EvalCache, TryReserveError> {
-        let slots = large::<EvalSlot>(EVALUATIONS)?.into_boxed_slice();
-        Ok(EvalCache { slots })
-    }
-
-    fn new() -> EvalCache {
-        EvalCache::try_new().expect("Antichess evaluation cache")
-    }
-
-    #[inline(always)]
-    fn mix(value: i32) -> u64 {
-        u64::from(value as u32).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-    }
-
-    #[inline]
-    fn get(&self, key: u64) -> Option<i32> {
-        if key == 0 {
-            return None;
-        }
-        let slot = &self.slots[key as usize & (EVALUATIONS - 1)];
-        let check = slot.check.load(Relaxed);
-        let value = slot.value.load(Relaxed) as u32 as i32;
-        ((check ^ Self::mix(value)) == key).then_some(value)
-    }
-
-    #[inline]
-    fn put(&self, key: u64, value: i32) {
-        if key == 0 {
-            return;
-        }
-        let slot = &self.slots[key as usize & (EVALUATIONS - 1)];
-        slot.check.store(key ^ Self::mix(value), Relaxed);
-        slot.value.store(u64::from(value as u32), Relaxed);
-    }
-}
-
 /// Lock-free tablebase answer cache shared across threads of a search: 32 MB
 /// in all, packing the upper 42 key bits with the 22-bit answer into a single
 /// `AtomicU64` (lossless 64-bit key match with zero tearing).
-struct AnswerCache {
+pub(crate) struct AnswerCache {
     slots: Box<[AtomicU64]>,
 }
 
@@ -159,7 +90,7 @@ impl AnswerCache {
     }
 
     #[inline]
-    fn get(&self, key: u64) -> Option<Option<Entry>> {
+    pub(crate) fn get(&self, key: u64) -> Option<Option<Entry>> {
         if key == 0 {
             return None;
         }
@@ -179,7 +110,7 @@ impl AnswerCache {
     }
 
     #[inline]
-    fn put(&self, key: u64, entry: Option<Entry>) {
+    pub(crate) fn put(&self, key: u64, entry: Option<Entry>) {
         if key == 0 {
             return;
         }
@@ -255,41 +186,6 @@ enum First {
     Fairy(nnue::Accumulator, shakmaty::Board),
 }
 
-/// Copies only the network's own first layer, which for Fairy-Stockfish's
-/// is a quarter of the enum.
-impl Clone for First {
-    fn clone(&self) -> First {
-        match self {
-            First::Varifish(acc) => First::Varifish(acc.clone()),
-            #[cfg(feature = "antichess")]
-            First::Fairy(acc, board) => First::Fairy(acc.clone(), board.clone()),
-        }
-    }
-
-    fn clone_from(&mut self, source: &First) {
-        match (self, source) {
-            (First::Varifish(acc), First::Varifish(from)) => acc.clone_from(from),
-            #[cfg(feature = "antichess")]
-            (First::Fairy(acc, board), First::Fairy(from, from_board)) => {
-                acc.clone_from(from);
-                board.clone_from(from_board);
-            }
-            #[cfg(feature = "antichess")]
-            (this, source) => *this = source.clone(),
-        }
-    }
-}
-
-#[cfg(feature = "antichess")]
-impl First {
-    fn matches(&self, pos: &Position<Anti>) -> bool {
-        match self {
-            First::Varifish(acc) => acc.matches(pos),
-            First::Fairy(_, board) => *board == pos.board(),
-        }
-    }
-}
-
 impl Guide {
     /// Reads a network file: varifish's, else Fairy-Stockfish's.
     pub fn load(path: &std::path::Path) -> Result<Guide, String> {
@@ -309,19 +205,13 @@ impl Guide {
         Err(varifish)
     }
 
-    /// The spread of its evaluations in `guided_numbers` (bounded search).
+    /// The spread of its evaluations in `step_exp_scale`.
     pub fn spread(&self) -> f32 {
         match self {
             Guide::Varifish(_) => VARIFISH_SPREAD,
             #[cfg(feature = "antichess")]
             Guide::Fairy(_) => FAIRY_SPREAD,
         }
-    }
-
-    /// The spread of its root-centred evaluations in unbounded EF-PN
-    /// (`Aids::step`).
-    fn step_spread(&self) -> f32 {
-        self.spread() * 0.5
     }
 
     fn refresh_pos(&self, pos: &Position<Anti>) -> First {
@@ -434,28 +324,23 @@ pub(super) const PIECE_COUNTS: usize = shakmaty::Square::ALL.len() + 1;
 /// What each thread of a search keeps.
 pub struct State<'a> {
     shared: Shared<'a>,
-    /// With a network, each position on the line from the root with
-    /// `guide_from` attacker moves left or more, with its first layer
-    /// computed lazily when a child evaluation misses the cache.
+    /// With a network, each position on the line from the root that is guided,
+    /// with its first layer computed lazily when an evaluation misses the cache.
     frames: Vec<Frame>,
     depth: usize,
-    /// For Fairy-Stockfish's network, the first layers of the positions rated
-    /// last, by key. Varifish evaluates children directly into `transformed`.
-    #[cfg(feature = "antichess")]
-    rated: Vec<(u64, Option<Box<First>>)>,
     /// Lazily allocated transformed first layer for varifish dense evaluation.
     transformed: Option<Box<Transformed>>,
     /// Whether `Dfpn::shorten` is running unguided bounded shortening passes.
     shortening: bool,
-    /// Whether the current expansion is an unbounded search (`remaining == u32::MAX`),
-    /// using parent-level EF-PN (`Aids::step`) instead of child-level `guided_numbers`.
-    unbounded: bool,
-    /// Root evaluation from the attacker's perspective, centering the logistic
-    /// band in unbounded search so imbalanced roots do not saturate EF-PN's tails.
+    /// Whether the current expansion uses parent-level network guidance
+    /// (unbounded, or `remaining >= guide_from`).
+    guided: bool,
+    /// Quiet root evaluation from the attacker's perspective, centering
+    /// exponential EF-PN scaling (`step_exp_scale`).
     root_eval: Option<i32>,
-    /// Guide step at each ply of the active line in unbounded search, inherited
-    /// across single-move forced and mandatory-capture positions.
-    steps: Vec<Option<GuideStep>>,
+    /// Guide step at each ply of the active line, inherited across single-move
+    /// forced and mandatory-capture positions.
+    steps: GuideSteps,
     /// The positions the tables have settled, over every search and thread.
     pub hits: u64,
     /// Positions expanded by their count of pieces, likewise.
@@ -474,8 +359,6 @@ impl<'a> State<'a> {
             let evaluations = Arc::new(EvalCache::try_new()?);
             if !same {
                 self.frames.clear();
-                #[cfg(feature = "antichess")]
-                self.rated.clear();
                 self.depth = 0;
                 self.root_eval = None;
                 self.steps.clear();
@@ -516,6 +399,10 @@ impl<'a> State<'a> {
         self.shared.tablebases
     }
 
+    pub(crate) fn answers(&self) -> Option<&AnswerCache> {
+        self.shared.answers.as_deref()
+    }
+
     /// Refutes newly expanded quiet positions using Lichess's Antichess Syzygy
     /// WDL tables (`.gtbw`/`.stbw`).
     pub fn set_syzygy(&mut self, syzygy: &'a Syzygy) {
@@ -546,12 +433,12 @@ impl<'a> State<'a> {
 
     /// Records `pos` on the line at `level` without computing its first layer
     /// yet (`ensure_frame` computes ancestors lazily on an evaluation cache
-    /// miss). Kept out of the search's own code, as `aided` is.
+    /// miss). Kept out of line so the hot expansion path stays small.
     #[inline(never)]
-    fn record_frame(&mut self, pos: &Position<Anti>, level: usize) -> bool {
+    fn record_frame(&mut self, pos: &Position<Anti>, level: usize) {
         self.depth = self.depth.min(level);
         if level > 0 && self.depth < level {
-            return false;
+            return;
         }
         if self.frames.len() <= level {
             self.frames.resize_with(level + 1, || Frame {
@@ -564,56 +451,21 @@ impl<'a> State<'a> {
         frame.pos = *pos;
         frame.computed = false;
         self.depth = level + 1;
-        true
     }
 
     /// Materializes `self.frames[level]`'s first layer from the nearest
-    /// already-computed (or, for Fairy-Stockfish, recently-rated) ancestor,
-    /// refreshing at the root only when none is ready.
+    /// already-computed ancestor, refreshing at the root only when none is ready.
     fn ensure_frame(&mut self, network: &Guide, level: usize) {
         if self.frames[level].computed {
             return;
         }
         let mut k = level;
-        #[cfg(feature = "antichess")]
-        let mut from_rated = None;
-        #[cfg(feature = "antichess")]
-        let has_rated = !self.rated.is_empty();
         while k > 0 {
             k -= 1;
             if self.frames[k].computed {
                 break;
             }
-            #[cfg(feature = "antichess")]
-            if has_rated {
-                let key = self.frames[k].pos.key();
-                if key != 0
-                    && let Some((kept, Some(rated))) = self.rated.get(key as usize & (RATED - 1))
-                    && *kept == key
-                    && rated.matches(&self.frames[k].pos)
-                {
-                    from_rated = Some(k);
-                    break;
-                }
-            }
         }
-        #[cfg(feature = "antichess")]
-        if let Some(hit) = from_rated {
-            let key = self.frames[hit].pos.key();
-            let slot = &mut self.rated[key as usize & (RATED - 1)];
-            slot.0 = 0;
-            std::mem::swap(&mut self.frames[hit].acc, &mut slot.1);
-            self.frames[hit].computed = true;
-        } else if !self.frames[k].computed {
-            debug_assert_eq!(k, 0);
-            let frame = &mut self.frames[0];
-            match &mut frame.acc {
-                Some(acc) => network.refresh_into(&frame.pos, acc),
-                slot => *slot = Some(Box::new(network.refresh_pos(&frame.pos))),
-            }
-            frame.computed = true;
-        }
-        #[cfg(not(feature = "antichess"))]
         if !self.frames[k].computed {
             debug_assert_eq!(k, 0);
             let frame = &mut self.frames[0];
@@ -641,48 +493,12 @@ impl<'a> State<'a> {
         Box::default()
     }
 
-    #[cfg(feature = "antichess")]
-    #[inline(never)]
-    fn evaluate_fairy(
-        &mut self,
-        network: &Guide,
-        level: usize,
-        after: &Position<Anti>,
-        hash: u64,
-    ) -> i32 {
-        let parent = self.frames[level]
-            .acc
-            .as_deref()
-            .expect("materialized parent frame");
-        if self.rated.is_empty() {
-            self.rated = (0..RATED).map(|_| (0, None)).collect();
-        }
-        let kept = &mut self.rated[hash as usize & (RATED - 1)];
-        let first: &First = match kept.1 {
-            Some(ref mut out) => {
-                network.update_pos(parent, after, out);
-                out
-            }
-            ref mut slot => slot.insert(Box::new(network.update_new(parent, after))),
-        };
-        let transformed = self.transformed.get_or_insert_with(Self::alloc_transformed);
-        let value = network.evaluate_first(first, after, transformed);
-        kept.0 = hash;
-        value
-    }
-
     /// Evaluates the recorded frame at `level` for the side to move, reading
     /// and populating the shared evaluation cache.
     fn evaluate_at(&mut self, network: &Guide, level: usize, pos: &Position<Anti>) -> i32 {
         debug_assert_eq!(self.frames[level].pos.key(), pos.key());
         let key = pos.key();
-        if let Some(value) = self
-            .shared
-            .evaluations
-            .as_deref()
-            .expect("network evaluation cache")
-            .get(key)
-        {
+        if let Some(value) = self.eval_cache().get(key) {
             return value;
         }
         self.ensure_frame(network, level);
@@ -692,72 +508,30 @@ impl<'a> State<'a> {
             .as_deref()
             .expect("materialized frame");
         let value = network.evaluate_first(acc, pos, transformed);
+        self.eval_cache().put(key, value);
+        value
+    }
+
+    #[inline(always)]
+    fn eval_cache(&self) -> &EvalCache {
         self.shared
             .evaluations
             .as_deref()
             .expect("network evaluation cache")
-            .put(key, value);
-        value
     }
 
-    /// How a position starts that the tables may settle or the network
-    /// rates: the tables' answer, or its starting numbers, which the
-    /// network's evaluation scales where it is rated.
+    /// Probes tolius's tables for a position of at most `MOST_PIECES` pieces,
+    /// returning `Some(Won | NotWon)` when the tables settle it within `start.left`.
     #[inline(never)]
-    fn aided(&mut self, after: &Position<Anti>, start: Start) -> Started {
-        if let Some(tables) = self.shared.tablebases
-            && after.pieces() as usize <= MOST_PIECES
-            && let Some(entry) = self.probe(tables, after, start.hash)
-            && let Some(settled) = settled(entry, start.attacking, after.halfmoves(), start.left)
-        {
-            self.hits += 1;
-            return match settled {
-                Settled::Won { .. } => Started::Won,
-                Settled::Refuted => Started::NotWon,
-            };
-        }
-        let numbers = match (start.rated, self.shared.network) {
-            (true, Some(network)) => {
-                let cached = self
-                    .shared
-                    .evaluations
-                    .as_deref()
-                    .expect("network evaluation cache")
-                    .get(start.hash);
-                let value = match cached {
-                    Some(value) => value,
-                    None => {
-                        self.ensure_frame(network, start.level);
-                        let value = match (network, self.frames[start.level].acc.as_deref()) {
-                            (Guide::Varifish(net), Some(First::Varifish(acc))) => {
-                                let transformed =
-                                    self.transformed.get_or_insert_with(Self::alloc_transformed);
-                                net.evaluate_child(acc, after, transformed)
-                            }
-                            #[cfg(feature = "antichess")]
-                            _ => self.evaluate_fairy(network, start.level, after, start.hash),
-                            #[cfg(not(feature = "antichess"))]
-                            _ => unreachable!("materialized parent frame"),
-                        };
-                        self.shared
-                            .evaluations
-                            .as_deref()
-                            .expect("network evaluation cache")
-                            .put(start.hash, value);
-                        value
-                    }
-                };
-                guided_numbers(
-                    start.numbers,
-                    value,
-                    network.spread(),
-                    start.hash,
-                    start.seed,
-                )
-            }
-            _ => start.numbers,
-        };
-        Started::Open(numbers)
+    fn settle_tablebases(&mut self, after: &Position<Anti>, start: Start) -> Option<Started> {
+        let tables = self.shared.tablebases?;
+        let entry = self.probe(tables, after, start.hash)?;
+        let settled = settled(entry, start.attacking, start.counter, start.left)?;
+        self.hits += 1;
+        Some(match settled {
+            Settled::Won { .. } => Started::Won,
+            Settled::Refuted => Started::NotWon,
+        })
     }
 
     /// What the tables say of an open position, by its key, as remembered.
@@ -781,6 +555,184 @@ fn settled(entry: Entry, attacking: bool, counter: u32, budget: u32) -> Option<S
         Color::Black
     };
     settle(entry, turn, counter, budget)
+}
+
+/// Count of attacker mobile pieces (non-pawns plus pawns that can push or capture).
+#[inline(always)]
+fn mobile_pieces(pos: &Position<Anti>, attacker: Color) -> u32 {
+    let ours = pos.by_color(attacker);
+    let pawns = ours & pos.by_role(shakmaty::Role::Pawn);
+    let non_pawns = (ours ^ pawns).count() as u32;
+    if pawns.is_empty() {
+        return non_pawns;
+    }
+    let (fwd, west, east) = if attacker.is_white() {
+        (8, 7, 9)
+    } else {
+        (-8, -9, -7)
+    };
+    let push = (pawns.shift(fwd) & !pos.occupied()).shift(-fwd);
+    let mut targets = pos.by_color(!attacker);
+    if attacker == pos.turn()
+        && let Some(ep) = pos.ep()
+    {
+        targets.add(ep);
+    }
+    let cap_w = ((pawns & !Bitboard::from_file(File::A)).shift(west) & targets).shift(-west);
+    let cap_e = ((pawns & !Bitboard::from_file(File::H)).shift(east) & targets).shift(-east);
+    non_pawns + (push | cap_w | cap_e).count() as u32
+}
+
+/// Precomputed bitmasks of squares within 1 herding step of a lone defender
+/// king for bishops (`|df - dr| <= 1`), rooks (`df <= 1 || dr <= 1`), and
+/// queens (`df <= 1 || dr <= 1 || |df - dr| <= 1`), plus 64×64 distance tables
+/// for knights (`(df + dr + 1) / 2`) and kings (`max(df, dr)`).
+struct LoneKingTables {
+    bishop_near: [u64; 64],
+    rook_near: [u64; 64],
+    queen_near: [u64; 64],
+    knight_dist: [[u8; 64]; 64],
+    king_dist: [[u8; 64]; 64],
+}
+
+const LONE_KING_TABLES: LoneKingTables = {
+    let mut bishop_near = [0u64; 64];
+    let mut rook_near = [0u64; 64];
+    let mut queen_near = [0u64; 64];
+    let mut knight_dist = [[0u8; 64]; 64];
+    let mut king_dist = [[0u8; 64]; 64];
+    let mut k = 0usize;
+    while k < 64 {
+        let kf = (k & 7) as i32;
+        let kr = (k >> 3) as i32;
+        let mut s = 0usize;
+        while s < 64 {
+            let f = (s & 7) as i32;
+            let r = (s >> 3) as i32;
+            let df = (f - kf).abs();
+            let dr = (r - kr).abs();
+            let bit = 1u64 << s;
+            let b_near = (df - dr).abs() <= 1;
+            let r_near = df <= 1 || dr <= 1;
+            if b_near {
+                bishop_near[k] |= bit;
+            }
+            if r_near {
+                rook_near[k] |= bit;
+            }
+            if b_near || r_near {
+                queen_near[k] |= bit;
+            }
+            knight_dist[k][s] = ((df + dr + 1) / 2) as u8;
+            king_dist[k][s] = (if df > dr { df } else { dr }) as u8;
+            s += 1;
+        }
+        k += 1;
+    }
+    LoneKingTables {
+        bishop_near,
+        rook_near,
+        queen_near,
+        knight_dist,
+        king_dist,
+    }
+};
+
+/// Estimated moves for `attacker`'s pieces to engage a lone defender king at
+/// `king`: Chebyshev for kings, half-Manhattan for knights, 1-or-2 ray steps
+/// for sliders (computed branchlessly via bitmasks), and promotion distance
+/// (+2) for pawns so pawn pushes toward promotion are rewarded rather than
+/// penalized. Uses bitboards only (compatible with `play_for_start_anti`).
+#[inline]
+fn lone_king_distance(pos: &Position<Anti>, attacker: Color, king: shakmaty::Square) -> u32 {
+    use shakmaty::Role;
+    let ours = pos.by_color(attacker).0;
+    let k = king as usize;
+    let t = &LONE_KING_TABLES;
+    let b = ours & pos.by_role(Role::Bishop).0;
+    let r = ours & pos.by_role(Role::Rook).0;
+    let q = ours & pos.by_role(Role::Queen).0;
+    let sliders = b | r | q;
+    let mut total = if sliders != 0 {
+        let near = (b & t.bishop_near[k]) | (r & t.rook_near[k]) | (q & t.queen_near[k]);
+        2 * sliders.count_ones() - near.count_ones()
+    } else {
+        0
+    };
+    let mut ak = ours & pos.by_role(Role::King).0;
+    while ak != 0 {
+        total += u32::from(t.king_dist[k][ak.trailing_zeros() as usize]);
+        ak &= ak - 1;
+    }
+    let mut knights = ours & pos.by_role(Role::Knight).0;
+    while knights != 0 {
+        total += u32::from(t.knight_dist[k][knights.trailing_zeros() as usize]);
+        knights &= knights - 1;
+    }
+    let mut pawns = ours & pos.by_role(Role::Pawn).0;
+    if pawns != 0 {
+        if attacker.is_white() {
+            while pawns != 0 {
+                total += 9 - (pawns.trailing_zeros() >> 3);
+                pawns &= pawns - 1;
+            }
+        } else {
+            while pawns != 0 {
+                total += 2 + (pawns.trailing_zeros() >> 3);
+                pawns &= pawns - 1;
+            }
+        }
+    }
+    total
+}
+
+/// Returns `Some(king_square)` when `!attacker` has only a lone king left.
+#[inline(always)]
+fn lone_defender_king(pos: &Position<Anti>, attacker: Color) -> Option<shakmaty::Square> {
+    let def = pos.by_color(!attacker);
+    if def.0.is_power_of_two() && (def & pos.by_role(shakmaty::Role::King)).any() {
+        def.first()
+    } else {
+        None
+    }
+}
+
+/// Shared scaling constants for `Aids::starts` and `Aids::group_proof`.
+const HERD_BASE: u32 = 12;
+const PRESSURE_MAX_LEFT: u32 = 24;
+const PRESSURE_OFFSET: u32 = 5;
+const UNBOUNDED_MAX_EFF: u32 = 12;
+const BOUNDED_MAX_EFF: u32 = 10;
+
+#[inline(always)]
+const fn triangular(n: u32) -> u32 {
+    n * (n + 1) / 2
+}
+
+#[inline(always)]
+const fn bounded_dist(eff: u32) -> u32 {
+    1 + 2 * (eff - 1)
+}
+
+#[inline(always)]
+const fn bounded_pressure(mobile: u32, left: u32, def_cap: u32) -> u32 {
+    if mobile >= 2 && left <= PRESSURE_MAX_LEFT {
+        (mobile + PRESSURE_OFFSET).saturating_sub(left + def_cap)
+    } else {
+        0
+    }
+}
+
+#[inline(always)]
+fn scale_herd_proof(proof: u32, herd: u32) -> u32 {
+    ((u64::from(proof) * u64::from(HERD_BASE + herd)) / u64::from(HERD_BASE))
+        .clamp(1, u64::from(INFINITY - 1)) as u32
+}
+
+#[inline(always)]
+fn scale_herd_disproof(disproof: u32, herd: u32) -> u32 {
+    ((u64::from(disproof) * u64::from(2 * HERD_BASE)) / u64::from(HERD_BASE + herd))
+        .clamp(1, u64::from(INFINITY - 1)) as u32
 }
 
 /// Antichess's network and tables, as its search's aid.
@@ -815,7 +767,8 @@ impl Aid<variant::Antichess> for Aids {
         {
             return false;
         }
-        let Some(wdl) = syzygy.probe_antichess_wdl(after, hash, false) else {
+        let full = after.with_squares();
+        let Some(wdl) = syzygy.probe_antichess_wdl(&full, hash, false) else {
             return false;
         };
         if wdl_wins(wdl, attacking) {
@@ -849,13 +802,11 @@ impl Aid<variant::Antichess> for Aids {
             shared,
             frames: Vec::new(),
             depth: 0,
-            #[cfg(feature = "antichess")]
-            rated: Vec::new(),
             transformed: None,
             shortening: false,
-            unbounded: false,
+            guided: false,
             root_eval: None,
-            steps: Vec::new(),
+            steps: GuideSteps::default(),
             hits: 0,
             by_pieces: [0; PIECE_COUNTS],
         };
@@ -879,7 +830,7 @@ impl Aid<variant::Antichess> for Aids {
 
     #[inline(always)]
     fn active(state: &Self::State<'_>) -> bool {
-        state.unbounded && state.shared.network.is_some() && !state.shortening
+        state.guided && state.shared.network.is_some() && !state.shortening
     }
 
     #[inline(always)]
@@ -892,54 +843,35 @@ impl Aid<variant::Antichess> for Aids {
         }
     }
 
-    /// Counts the position by its pieces and, with a network, records it on
-    /// the line (`record_frame`; first layers are computed lazily on evaluation
-    /// misses). Unbounded searches guide at the parent via `step` (returning
-    /// `false` so children are not rated individually); bounded searches rate
-    /// defender replies via `starts` when at least `guide_from` moves remain.
+    /// Counts the position by its pieces and, when guided (unbounded or at
+    /// least `guide_from` moves left with a network), records it on the line
+    /// (`record_frame`; first layers are computed lazily on evaluation misses).
     #[inline]
-    fn expands(state: &mut State<'_>, pos: &Position<Anti>, level: usize, remaining: u32) -> bool {
+    fn expands(state: &mut State<'_>, pos: &Position<Anti>, level: usize, remaining: u32) {
         state.by_pieces[pos.pieces() as usize] += 1;
-        let unbounded = remaining == u32::MAX;
-        state.unbounded = unbounded;
-        if state.shared.network.is_none() || state.shortening {
+        let use_step = remaining == u32::MAX || remaining >= state.shared.guide_from;
+        state.guided = use_step;
+        if state.shared.network.is_none() || state.shortening || !use_step {
             state.depth = state.depth.min(level);
-            return false;
+            return;
         }
-        if unbounded {
-            if level == 0 {
-                state.root_eval = None;
-            }
-            if state.steps.len() <= level {
-                state.steps.resize(level + 1, None);
-            } else {
-                state.steps[level] = None;
-            }
-            state.record_frame(pos, level);
-            false
-        } else if remaining >= state.shared.guide_from {
-            state.record_frame(pos, level)
-        } else {
-            state.depth = state.depth.min(level);
-            false
+        if level == 0 {
+            state.root_eval = None;
         }
+        state.steps.enter(level);
+        state.record_frame(pos, level);
     }
 
     #[inline(always)]
     fn defer(state: &mut Self::State<'_>, _pos: &Position<Anti>, level: usize) {
-        if state.unbounded
-            && state.shared.network.is_some()
-            && !state.shortening
-            && level > 0
-            && state.steps.len() > level
-        {
-            state.steps[level] = state.steps[level - 1];
+        if state.guided && state.shared.network.is_some() && !state.shortening {
+            state.steps.defer(level);
         }
     }
 
-    /// In unbounded search, the EF-PN band of the network's root-centred
-    /// evaluation; single-move forced positions and mandatory-capture
-    /// positions inherit their parent's step.
+    /// Log-symmetric exponential EF-PN multipliers (`step_exp_scale`) of the
+    /// network's quiet-root-centred evaluation; single-move forced positions
+    /// and mandatory-capture positions inherit their parent's step.
     #[inline]
     fn step(
         search: &mut Dfpn<'_, variant::Antichess>,
@@ -948,44 +880,108 @@ impl Aid<variant::Antichess> for Aids {
         children: &[Child],
         held: u32,
     ) -> Option<GuideStep> {
-        if search.most.is_some() {
-            return None;
-        }
         let level = search.depth();
         let state = search.aid();
-        if !state.unbounded || state.shortening || state.depth <= level {
+        if !state.guided || state.shortening || state.depth <= level {
             return None;
         }
         let network = state.shared.network?;
-        if level > 0
-            && ((held == 0 && children.len() <= 1) || pos.has_capture())
-            && let Some(inherited) = state.steps.get(level - 1).copied().flatten()
-        {
-            if state.steps.len() > level {
-                state.steps[level] = Some(inherited);
-            }
+        let inherit = level > 0 && ((held == 0 && children.len() <= 1) || pos.has_capture());
+        if inherit && let Some(inherited) = state.steps.inherit(level) {
             return Some(inherited);
         }
-        let step = step_band(search, network, pos, attacking);
-        let state = search.aid();
-        if state.steps.len() <= level {
-            state.steps.resize(level + 1, None);
-        }
-        state.steps[level] = Some(step);
+        let step = step_exp_scale(search, network, pos, attacking);
+        search.aid().steps.record(level, step);
         Some(step)
     }
 
-    /// The position's starting numbers as they are, where neither the
-    /// tables can hold it nor the network rates it: asked here, in the
-    /// search's own code, so that a search without them pays no call for
-    /// each position. Otherwise what they make of it (`aided`).
+    /// Scales the held plain-move group's starting proof number by the
+    /// attacker's mobile-piece proof-distance (triangular `T(mobile)` plus
+    /// lone-defender king herding when unbounded, linear `(1 + 2 * (mobile -
+    /// 1)) * (1 + pressure)` when bounded) so deferred quiet moves stay ordered
+    /// behind offering moves. Every plain move held by `AntiMover` leaves the
+    /// defender with no capture, so at most `left` defender capture slots
+    /// remain.
+    #[inline(always)]
+    fn group_proof(_: &State<'_>, pos: &Position<Anti>, left: u32, base: u32) -> u32 {
+        let attacker = pos.turn();
+        let mobile = mobile_pieces(pos, attacker);
+        if mobile < 2 {
+            return base;
+        }
+        if left == u32::MAX {
+            let mut proof = base.saturating_mul(triangular(mobile)).min(INFINITY - 1);
+            if let Some(king) = lone_defender_king(pos, attacker) {
+                proof = scale_herd_proof(proof, lone_king_distance(pos, attacker, king));
+            }
+            proof
+        } else {
+            let pressure = bounded_pressure(mobile, left, 0);
+            let scale = bounded_dist(mobile).saturating_mul(1 + pressure);
+            base.saturating_mul(scale).min(INFINITY - 1)
+        }
+    }
+
+    /// Settles positions of at most `MOST_PIECES` pieces from tolius's tables
+    /// where available, and scales starting numbers by symmetric mobile-piece
+    /// proof-distance, bounded shedding pressure, and unbounded lone-defender
+    /// king herding.
+    ///
+    /// Unbounded nodes (`start.left == u32::MAX`, preserved across attacker
+    /// moves by `Dfpn::score`/`Dfpn::open`) use symmetric triangular
+    /// `T(eff) / T(13 - eff.min(12))` scaling on both plies, plus when
+    /// `mobile >= 2` against a lone defender king, lone-king herding
+    /// (`proof * (12 + herd) / 12`, `disproof * 24 / (12 + herd)`), filling
+    /// the geometric distance signal that bounded searches already get from
+    /// move-limit pressure and horizon pruning. Bounded nodes use linear
+    /// `(1 + 2 * (eff - 1)) * (1 + pressure)` proof scaling with complementary
+    /// multiplicative disproof scaling and zero lone-king overhead.
     #[inline]
     fn starts(state: &mut State<'_>, after: &Position<Anti>, start: Start) -> Started {
-        let tabled = state.shared.tablebases.is_some() && after.pieces() as usize <= MOST_PIECES;
-        if !tabled && !start.rated {
-            return Started::Open(start.numbers);
+        if state.shared.tablebases.is_some()
+            && after.pieces() as usize <= MOST_PIECES
+            && let Some(settled) = state.settle_tablebases(after, start)
+        {
+            return settled;
         }
-        state.aided(after, start)
+        let attacker = if start.attacking {
+            after.turn()
+        } else {
+            !after.turn()
+        };
+        let mobile = mobile_pieces(after, attacker);
+        let def_cap = if start.attacking {
+            0
+        } else {
+            start
+                .king_flights
+                .unwrap_or_else(|| u32::from(after.has_capture()))
+        };
+        let eff = mobile.saturating_sub(def_cap).max(1);
+        let mut numbers = start.numbers;
+        if start.left == u32::MAX {
+            let dist = triangular(eff);
+            let d_scale = triangular(UNBOUNDED_MAX_EFF + 1 - eff.min(UNBOUNDED_MAX_EFF));
+            numbers.proof = numbers.proof.saturating_mul(dist).min(INFINITY - 1);
+            numbers.disproof = numbers.disproof.saturating_mul(d_scale).min(INFINITY - 1);
+            if mobile >= 2
+                && let Some(king) = lone_defender_king(after, attacker)
+            {
+                let herd = lone_king_distance(after, attacker, king);
+                numbers.proof = scale_herd_proof(numbers.proof, herd);
+                numbers.disproof = scale_herd_disproof(numbers.disproof, herd);
+            }
+        } else {
+            let pressure = bounded_pressure(mobile, start.left, def_cap);
+            let p_scale = bounded_dist(eff).saturating_mul(1 + pressure);
+            let eff_rev = 1 + 2 * BOUNDED_MAX_EFF.saturating_sub(eff);
+            let d_scale = eff_rev * 2;
+            numbers.proof = numbers.proof.saturating_mul(p_scale).min(INFINITY - 1);
+            numbers.disproof = ((u64::from(numbers.disproof) * u64::from(d_scale))
+                / u64::from(1 + pressure))
+            .clamp(1, u64::from(INFINITY - 1)) as u32;
+        }
+        Started::Open(numbers)
     }
 
     /// The proof of a position the tables settle as the attacker's win,
@@ -1022,7 +1018,14 @@ impl Aid<variant::Antichess> for Aids {
         budget: u32,
         ordered: &[shakmaty::Move],
     ) -> Option<shakmaty::Move> {
-        quickest(state.shared.tablebases?, answers, pos, budget, ordered)
+        quickest(
+            state.shared.tablebases?,
+            state.shared.answers.as_deref(),
+            answers,
+            pos,
+            budget,
+            ordered,
+        )
     }
 
     /// The tables' settled positions and the positions expanded by their
@@ -1113,20 +1116,12 @@ fn settle_syzygy(
             && pieces <= syzygy.max_dtz_pieces()
             && search.tablebase_playout().is_none_or(|cap| pieces <= cap)
             && (level == 0 || auto_interior || search.tablebase_playout().is_some());
-        if want_playout {
-            let can_playout = if counter == 0 {
-                true
-            } else if let Some((dtz_wdl, _, upper)) =
-                syzygy.probe_dtz_bounds_cached(pos, hash, Some(wdl))
-            {
-                dtz_wins_within_fifty(dtz_wdl, upper, attacking, counter)
-            } else {
-                false
-            };
-            if can_playout && search.playout_dtz(pos, attacking, syzygy, level).is_some() {
-                search.aid().hits += 1;
-                return Some(Value::WON);
-            }
+        if want_playout
+            && syzygy.can_playout_dtz(pos, hash, wdl, attacking, counter)
+            && search.playout_dtz(pos, attacking, syzygy, level).is_some()
+        {
+            search.aid().hits += 1;
+            return Some(Value::WON);
         }
         return None;
     }
@@ -1138,12 +1133,11 @@ fn settle_syzygy(
     None
 }
 
-/// Maps the network's evaluation, centred on the root's evaluation, smoothly
-/// into `[0, 2]` via a logistic curve (`Guide::step_spread`), perturbed by
-/// `search.seed()` when non-zero. Kept out of line from `score`, matching
-/// `dfpn::network::band`.
+/// Maps the network's evaluation, centred on a quiet root's evaluation, into
+/// log-symmetric exponential EF-PN multipliers (`proof = base * exp(-z)`,
+/// `disproof = base * exp(+z)`), perturbed by `search.seed()` when non-zero.
 #[inline(never)]
-fn step_band(
+fn step_exp_scale(
     search: &mut Dfpn<'_, variant::Antichess>,
     network: &Guide,
     pos: &Position<Anti>,
@@ -1155,22 +1149,35 @@ fn step_band(
     let state = search.aid();
     if level > 0 && state.root_eval.is_none() && !state.frames.is_empty() {
         let root_pos = state.frames[0].pos;
-        let root_raw = state.evaluate_at(network, 0, &root_pos);
-        let root_val = if root_pos.turn() == attacker {
-            root_raw
+        if root_pos.has_capture() {
+            state.root_eval = Some(0);
         } else {
-            -root_raw
-        };
-        state.root_eval = Some(root_val);
+            let root_raw = state.evaluate_at(network, 0, &root_pos);
+            let root_val = if root_pos.turn() == attacker {
+                root_raw
+            } else {
+                -root_raw
+            };
+            state.root_eval = Some(root_val);
+        }
     }
     let raw = state.evaluate_at(network, level, pos);
     let value = if attacking { raw } else { -raw };
     if level == 0 {
-        state.root_eval = Some(value);
+        state.root_eval = Some(if pos.has_capture() { 0 } else { value });
     }
     let adjusted = value - state.root_eval.unwrap_or(0);
-    let step = 2.0 / (1.0 + (-(adjusted as f32) / network.step_spread()).exp());
-    GuideStep::Band(perturb_band(pos.key(), seed, step))
+    let base: f32 = 5.0;
+    let max_z = base.ln();
+    let mut z = adjusted as f32 / network.spread();
+    if seed != 0 {
+        z += 0.12 * crate::dfpn::guide::seed_unit(pos.key(), seed);
+    }
+    let z = z.clamp(-max_z, max_z);
+    GuideStep::Scale {
+        proof: base * (-z).exp(),
+        disproof: base * z.exp(),
+    }
 }
 
 /// What a table's entry settles for White.
@@ -1212,30 +1219,6 @@ pub fn settle(entry: Entry, turn: Color, counter: u32, budget: u32) -> Option<Se
         need: moves(plies),
         limit: last - plies,
     })
-}
-
-/// Starting numbers scaled by White's evaluation of the position, for White
-/// to move, by a network of this spread (`GUIDE_DISPROOF`), perturbed by up to
-/// 1% in odds space when `seed != 0` so multi-threaded searches explore
-/// distinct lines.
-pub(crate) fn guided_numbers(
-    numbers: Numbers,
-    evaluation: i32,
-    spread: f32,
-    key: u64,
-    seed: u64,
-) -> Numbers {
-    let mut step = 2.0 / (1.0 + (-(evaluation as f32) / spread).exp());
-    if seed != 0 {
-        step =
-            crate::dfpn::guide::perturb_model_step(step, crate::dfpn::guide::seed_unit(key, seed));
-    }
-    let times =
-        |number: u32, factor: f32| ((number as f32 * factor).round() as u32).min(INFINITY - 1);
-    Numbers {
-        proof: times(numbers.proof, 1.0 + GUIDE_PROOF * (2.0 - step)),
-        disproof: times(numbers.disproof, 1.0 + GUIDE_DISPROOF * step),
-    }
 }
 
 #[cfg(test)]
@@ -1357,15 +1340,282 @@ mod tests {
         // Switching to a bounded search below GUIDE_FROM uses bounded guidance
         // (skipped below GUIDE_FROM), matching an unguided bounded search node for node.
         search.clear();
-        search.set_bound(Some(8));
+        search.set_bound(Some(GUIDE_FROM - 1));
         let before = search.nodes;
         assert_eq!(search.solve(&d6), None);
         let bounded_nodes = search.nodes - before;
 
         plain.clear();
-        plain.set_bound(Some(8));
+        plain.set_bound(Some(GUIDE_FROM - 1));
         let plain_before = plain.nodes;
         assert_eq!(plain.solve(&d6), None);
         assert_eq!(bounded_nodes, plain.nodes - plain_before);
+    }
+
+    #[test]
+    fn mobile_pieces_counts_en_passant_only_for_side_to_move() {
+        // White's e5 pawn is blocked by e6 and can only capture en passant on d6.
+        let ep_white: Antichess =
+            crate::chess::parse_fen("7k/8/4p3/3pP3/8/8/8/K7 w - d6 0 2").unwrap();
+        let pos = Position::<Anti>::of(&ep_white);
+        assert_eq!(mobile_pieces(&pos, Color::White), 2);
+        assert_eq!(mobile_pieces(&pos, Color::Black), 2); // Kh8 + pushable Pd5
+
+        // Black to move with ep target e3: Black's d4 pawn gains ep mobility,
+        // while White's blocked d2 pawn (not to move) must not treat e3 as a target.
+        let ep_black: Antichess =
+            crate::chess::parse_fen("7k/8/8/4p3/3pP3/3p4/3P4/K7 b - e3 0 2").unwrap();
+        let pos_b = Position::<Anti>::of(&ep_black);
+        assert_eq!(mobile_pieces(&pos_b, Color::Black), 2); // Kh8 + Pd4 (dxe3 ep)
+        assert_eq!(mobile_pieces(&pos_b, Color::White), 1); // Ka1 only; Pd2 and Pe4 blocked
+
+        // Verify Aids::starts applies symmetric piece-distance and bounded
+        // shedding pressure on the White ep FEN.
+        let mut state = <Aids as Aid<variant::Antichess>>::state(Shared::default());
+        let base = crate::dfpn::Numbers {
+            proof: 2,
+            disproof: 3,
+        };
+        let start = Start {
+            hash: pos.key(),
+            counter: pos.halfmoves(),
+            attacking: true,
+            left: 6,
+            seed: 0,
+            king_flights: None,
+            numbers: base,
+        };
+        match <Aids as Aid<variant::Antichess>>::starts(&mut state, &pos, start) {
+            Started::Open(numbers) => {
+                // mobile=2, def_cap=0 => eff=2, dist=3, eff_rev=17, left=6 => pressure=1
+                // p_scale = 3 * 2 = 6; disproof = (3 * 17 * 2) / 2 = 51
+                assert_eq!(numbers.proof, base.proof * 6);
+                assert_eq!(numbers.disproof, 51);
+            }
+            _ => panic!("expected open start"),
+        }
+    }
+
+    #[test]
+    fn lone_king_distance_matches_scalar_reference() {
+        use shakmaty::{Board, FromSetup, Role, Setup, Square};
+
+        let scalar = |pos: &Position<Anti>, attacker: Color, king: Square| -> u32 {
+            let (kf, kr) = (king.file() as i32, king.rank() as i32);
+            let white = attacker.is_white();
+            let mut total = 0u32;
+            for sq in pos.by_color(attacker) {
+                let s = sq as usize;
+                let f = (s & 7) as i32;
+                let r = (s >> 3) as i32;
+                total += match pos.squares[s] & 7 {
+                    1 => (if white { 7 - r } else { r } + 2) as u32,
+                    2 => (((f - kf).abs() + (r - kr).abs() + 1) / 2) as u32,
+                    3 => {
+                        let (df, dr) = ((f - kf).abs(), (r - kr).abs());
+                        if (df - dr).abs() <= 1 { 1 } else { 2 }
+                    }
+                    4 => {
+                        let (df, dr) = ((f - kf).abs(), (r - kr).abs());
+                        if df <= 1 || dr <= 1 { 1 } else { 2 }
+                    }
+                    5 => {
+                        let (df, dr) = ((f - kf).abs(), (r - kr).abs());
+                        if df <= 1 || dr <= 1 || (df - dr).abs() <= 1 {
+                            1
+                        } else {
+                            2
+                        }
+                    }
+                    _ => (f - kf).abs().max((r - kr).abs()) as u32,
+                };
+            }
+            total
+        };
+
+        for king in [Square::A1, Square::D4, Square::E5, Square::H8] {
+            for attacker in Color::ALL {
+                for role in Role::ALL {
+                    for sq in Square::ALL {
+                        if sq == king {
+                            continue;
+                        }
+                        if role == Role::Pawn && !(8..56).contains(&(sq as usize)) {
+                            continue;
+                        }
+                        let mut board = Board::empty();
+                        board.set_piece_at(king, Role::King.of(!attacker));
+                        board.set_piece_at(sq, role.of(attacker));
+                        let setup = Setup {
+                            board,
+                            turn: attacker,
+                            ..Setup::empty()
+                        };
+                        let anti =
+                            Antichess::from_setup(setup, shakmaty::CastlingMode::Standard).unwrap();
+                        let pos = Position::<Anti>::of(&anti);
+                        assert_eq!(lone_defender_king(&pos, attacker), Some(king));
+                        assert_eq!(
+                            lone_king_distance(&pos, attacker, king),
+                            scalar(&pos, attacker, king),
+                            "king={king} attacker={attacker:?} role={role:?} sq={sq}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn starts_and_group_proof_scale_through_score_and_open() {
+        use shakmaty::Square;
+
+        use crate::board::Move;
+
+        // White has 4 mobile pieces (Ka1, Nb1, Rg1, Pd2); Black has Kh8 and Pa7
+        // (two defender pieces, isolating piece-distance & pressure without herding).
+        let root: Antichess = crate::chess::parse_fen("7k/p7/8/8/8/8/3P4/KN4R1 w - - 0 1").unwrap();
+        let pos_w = Position::<Anti>::of(&root);
+        assert_eq!(mobile_pieces(&pos_w, Color::White), 4);
+        assert_eq!(lone_defender_king(&pos_w, Color::White), None);
+
+        let mut search = Dfpn::<variant::Antichess>::for_rules(Color::White, (1, 1), 1).unwrap();
+        let mut children = Vec::new();
+
+        // Unbounded attacker node via Dfpn::score + Dfpn::open: remaining == u32::MAX
+        // stays u32::MAX across attacker moves, so group_proof and attacker moves use
+        // symmetric triangular T(eff) / T(13 - eff.min(12)) scaling.
+        let step = search.score(&pos_w, true, u32::MAX, &mut children);
+        let group = children
+            .iter()
+            .find(|child| child.is_group())
+            .expect("held plain-move group");
+        // mobile = 4 => T(4) = 10 => 9 * 10 = 90
+        assert_eq!(group.numbers().proof, 90);
+
+        let find_move = |list: &[Child], target: Move| {
+            list.iter()
+                .find(|child| !child.is_group() && child.packed() == target)
+                .unwrap_or_else(|| panic!("missing move {target:?}"))
+                .numbers()
+        };
+        let g1g7 = Move::normal(Square::G1, Square::G7);
+        let d2d3 = Move::normal(Square::D2, Square::D3);
+        let h8h7 = Move::normal(Square::H8, Square::H7);
+
+        // Offering move g1g7: 1 forced capture reply (h8g7), eff = 3 => T(3) = 6, T(10) = 55.
+        let offer_unb = find_move(&children, g1g7);
+        assert_eq!(offer_unb.proof, 6);
+        assert_eq!(offer_unb.disproof, 55);
+
+        // Open deferred plain moves via Dfpn::open: d2d3 leaves Black with 5 replies
+        // (3 king + 2 pawn), def_cap = 0, eff = 4 => T(4) = 10, T(9) = 45 => pn = 50, dn = 45.
+        search.open(&pos_w, u32::MAX, &mut children, step);
+        let quiet_unb = find_move(&children, d2d3);
+        assert_eq!(quiet_unb.proof, 50);
+        assert_eq!(quiet_unb.disproof, 45);
+        assert!(offer_unb.proof < quiet_unb.proof && offer_unb.disproof > quiet_unb.disproof);
+
+        // Unbounded defender node after d2d3 via Dfpn::score: attacking == false also
+        // uses triangular T(eff) / T(13 - eff) scaling.
+        let after_d3: Antichess =
+            crate::chess::parse_fen("7k/p7/8/8/8/3P4/8/KN4R1 b - - 0 1").unwrap();
+        let pos_b = Position::<Anti>::of(&after_d3);
+        let mut def_children = Vec::new();
+        search.score(&pos_b, false, u32::MAX, &mut def_children);
+        let reply_kh7 = find_move(&def_children, h8h7);
+        let after_kh7: Antichess =
+            crate::chess::parse_fen("8/p6k/8/8/8/3P4/8/KN4R1 w - - 1 2").unwrap();
+        let white_moves = crate::antichess::rules::count_moves(&after_kh7) as u32;
+        assert_eq!(reply_kh7.proof, 10);
+        assert_eq!(reply_kh7.disproof, white_moves * 45);
+
+        // Bounded attacker node under moderate pressure (remaining = 7 => left = 6):
+        // group_proof = 9 * 7 * (1 + (4 + 5 - 6)) = 252; offer g1g7 has eff = 3,
+        // pressure = (4 + 5) - (6 + 1) = 2 => pn = 1 * 5 * 3 = 15, dn = (1 * 30) / 3 = 10;
+        // quiet d2d3 has 5 replies, eff = 4, pressure = 3 => pn = 5 * 7 * 4 = 140, dn = 6.
+        search.clear();
+        search.set_most(7);
+        let mut bnd_children = Vec::new();
+        let bnd_step = search.score(&pos_w, true, 7, &mut bnd_children);
+        let bnd_group = bnd_children
+            .iter()
+            .find(|child| child.is_group())
+            .expect("bounded plain-move group");
+        assert_eq!(bnd_group.numbers().proof, 9 * 7 * 4);
+        let offer_bnd = find_move(&bnd_children, g1g7);
+        assert_eq!(offer_bnd.proof, 15);
+        assert_eq!(offer_bnd.disproof, 10);
+        search.open(&pos_w, 7, &mut bnd_children, bnd_step);
+        let quiet_bnd = find_move(&bnd_children, d2d3);
+        assert_eq!(quiet_bnd.proof, 140);
+        assert_eq!(quiet_bnd.disproof, 6);
+        assert!(offer_bnd.proof < quiet_bnd.proof && offer_bnd.disproof > quiet_bnd.disproof);
+
+        // Lone-defender king herding: removing Pa7 leaves Black with lone Kh8.
+        // At root, herd = Ka1(7) + Nb1(7) + Rg1(1) + Pd2(8) = 23 => unbounded group_proof
+        // scales 90 by (12 + 23) / 12 = 262. Stepping Ka1->b2 reduces herd by 1 relative
+        // to Ka1->a2 (both leave 3 Black king replies), so Kb2 gets lower pn and higher dn.
+        let lone: Antichess = crate::chess::parse_fen("7k/8/8/8/8/8/3P4/KN4R1 w - - 0 1").unwrap();
+        let pos_lone = Position::<Anti>::of(&lone);
+        assert_eq!(
+            lone_defender_king(&pos_lone, Color::White),
+            Some(Square::H8)
+        );
+        assert_eq!(lone_king_distance(&pos_lone, Color::White, Square::H8), 23);
+        search.clear();
+        search.set_bound(None);
+        let mut lone_children = Vec::new();
+        let lone_step = search.score(&pos_lone, true, u32::MAX, &mut lone_children);
+        let lone_group = lone_children
+            .iter()
+            .find(|child| child.is_group())
+            .expect("lone-king plain-move group");
+        assert_eq!(lone_group.numbers().proof, 90 * 35 / 12);
+        search.open(&pos_lone, u32::MAX, &mut lone_children, lone_step);
+        let ka1b2 = find_move(&lone_children, Move::normal(Square::A1, Square::B2));
+        let ka1a2 = find_move(&lone_children, Move::normal(Square::A1, Square::A2));
+        assert_eq!(ka1b2.proof, (3 * 10 * (12 + 22)) / 12);
+        assert_eq!(ka1b2.disproof, (45 * 24) / (12 + 22));
+        assert_eq!(ka1a2.proof, (3 * 10 * (12 + 23)) / 12);
+        assert_eq!(ka1a2.disproof, (45 * 24) / (12 + 23));
+        assert!(ka1b2.proof < ka1a2.proof && ka1b2.disproof > ka1a2.disproof);
+
+        // Bounded lone-defender king skips herding completely (exact parity with
+        // the bounded linear/pressure formula, zero extra cost on bounded nodes).
+        search.clear();
+        search.set_most(7);
+        let mut lone_bnd = Vec::new();
+        let lone_bnd_step = search.score(&pos_lone, true, 7, &mut lone_bnd);
+        let lone_bnd_group = lone_bnd
+            .iter()
+            .find(|child| child.is_group())
+            .expect("bounded lone-king plain-move group");
+        assert_eq!(lone_bnd_group.numbers().proof, 9 * 7 * 4);
+        search.open(&pos_lone, 7, &mut lone_bnd, lone_bnd_step);
+        let ka1b2_bnd = find_move(&lone_bnd, Move::normal(Square::A1, Square::B2));
+        let ka1a2_bnd = find_move(&lone_bnd, Move::normal(Square::A1, Square::A2));
+        assert_eq!(ka1b2_bnd.proof, 3 * 7 * 4);
+        assert_eq!(ka1b2_bnd.disproof, 6);
+        assert_eq!(ka1a2_bnd.proof, ka1b2_bnd.proof);
+        assert_eq!(ka1a2_bnd.disproof, ka1b2_bnd.disproof);
+
+        // Under high piece count + tight pressure (mobile = 10, remaining = 11 => left = 10),
+        // integer division and the lower clamp can still tie disproof at 1.
+        let dense: Antichess =
+            crate::chess::parse_fen("7k/p7/8/8/8/8/PPPPPP1P/KN4R1 w - - 0 1").unwrap();
+        let pos_dense = Position::<Anti>::of(&dense);
+        assert_eq!(mobile_pieces(&pos_dense, Color::White), 10);
+        search.clear();
+        search.set_most(11);
+        let mut dense_children = Vec::new();
+        let dense_step = search.score(&pos_dense, true, 11, &mut dense_children);
+        let dense_offer = find_move(&dense_children, g1g7);
+        search.open(&pos_dense, 11, &mut dense_children, dense_step);
+        let dense_quiet = find_move(&dense_children, d2d3);
+        assert_eq!(dense_offer.proof, 85);
+        assert_eq!(dense_offer.disproof, 1);
+        assert_eq!(dense_quiet.proof, 5 * 19 * 6);
+        assert_eq!(dense_quiet.disproof, 1);
     }
 }

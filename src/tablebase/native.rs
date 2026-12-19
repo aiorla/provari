@@ -468,6 +468,14 @@ enum TableSource {
 }
 
 impl TableSource {
+    fn label(&self) -> String {
+        match self {
+            #[cfg(any(unix, windows))]
+            TableSource::File(path) => path.display().to_string(),
+            TableSource::Memory(_) => "in-memory table".to_owned(),
+        }
+    }
+
     fn open(&self) -> Option<Mapping> {
         match self {
             #[cfg(any(unix, windows))]
@@ -1716,6 +1724,51 @@ impl NativeStore {
             }
         }
         antichess_proof_limit(counts)
+    }
+
+    /// Validates that every registered WDL table eligible for `--tablebase-wins`
+    /// (up to `proof_pieces`) can be opened and decoded, then returns the
+    /// canonical SHA-256 hex digest of their sorted material keys (or empty
+    /// when none are eligible).
+    pub(super) fn wdl_fingerprint(&self, proof_pieces: u32) -> Result<String, String> {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+
+        let mut keys = Vec::new();
+        for slot in &self.wdl.slots {
+            if slot.key == 0 || slot.pieces > proof_pieces as usize {
+                continue;
+            }
+            let opened = slot
+                .loaded
+                .get_or_init(|| {
+                    let source = slot.source.as_ref()?;
+                    MappedTable::open(source, self.format, slot.key, slot.pieces, false)
+                })
+                .is_some();
+            if !opened {
+                let what = slot
+                    .source
+                    .as_ref()
+                    .map_or_else(|| "Syzygy WDL table".to_owned(), TableSource::label);
+                return Err(format!("{what}: cannot open or decode Syzygy WDL table"));
+            }
+            keys.push(slot.key);
+        }
+        if keys.is_empty() {
+            return Ok(String::new());
+        }
+        keys.sort_unstable();
+        let mut hasher = Sha256::new();
+        for key in keys {
+            hasher.update(key.to_le_bytes());
+        }
+        let digest: [u8; 32] = hasher.finalize().into();
+        let mut hex = String::with_capacity(64);
+        for byte in digest {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        Ok(hex)
     }
 
     #[cfg(any(unix, windows))]

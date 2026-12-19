@@ -585,6 +585,17 @@ impl Rules for CrazyhouseOnShakmaty {
     const SHORTCUT: bool = true;
 }
 
+/// Antichess on provari's own board without offering-move grouping, shedding
+/// potential, or exact horizon pruning: held against `AntichessOnShakmaty`.
+enum PlainAntichess {}
+
+impl Rules for PlainAntichess {
+    type Pos = Antichess;
+    type Board = provari::chess::position::Position<provari::chess::position::Anti>;
+    type Aid = ();
+    const NAME: &'static str = "antichess";
+}
+
 /// The same for Antichess.
 enum AntichessOnShakmaty {}
 
@@ -1414,7 +1425,7 @@ const GIVEAWAYS: [&str; 20] = [
 fn antichess_searches_node_for_node_as_on_shakmatys_board() {
     on_a_deep_stack(|| {
         let mut random = Random(0x0A27_1C4E_55B0_A2D1);
-        let mut pair = Pair::<variant::Antichess, AntichessOnShakmaty>::new();
+        let mut pair = Pair::<PlainAntichess, AntichessOnShakmaty>::new();
         for pieces in GIVEAWAYS {
             for _ in 0..10 {
                 let root = scattered_antichess(&mut random, pieces, &[0, 0, 0, 96, 98, 99]);

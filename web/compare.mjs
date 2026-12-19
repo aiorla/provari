@@ -17,6 +17,7 @@
 //   node web/compare.mjs [NODES] [DIR] [BUILD]
 // where DIR is web/build.sh's output, web/dist by default, and BUILD the
 // manifest's build: wasm (the plain one, by default) or relaxed.
+import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -33,6 +34,13 @@ const manifest = JSON.parse(readFileSync(join(dist, "manifest.json"), "utf8"));
 const atomic = manifest.games.atomic;
 const build = process.argv[4] ?? "wasm";
 const memory = 256;
+
+// The package lists every public game, even those built without a network.
+const uci = execFileSync(native, ["uci"], { input: "uci\nquit\n", encoding: "utf8" });
+const variants = uci.split(/\r?\n/).find(line => line.startsWith("option name UCI_Variant "));
+assert(variants, "native UCI_Variant missing");
+const games = variants.split(" var ").slice(1).sort();
+assert.deepEqual(Object.keys(manifest.games).sort(), games, "packaged games vs UCI_Variant");
 
 // The worker's choice, with and without relaxed SIMD.
 const worker = readFileSync(new URL("./worker.js", import.meta.url), "utf8");
@@ -157,6 +165,27 @@ const must = (reply) => {
   return reply;
 };
 
+// Browsing without a proof takes its rules from the worker's game. The
+// same castle is written differently in chess and Chess960.
+const castle = "4k3/8/8/8/8/8/8/4K2R w K - 0 1";
+const castled = "4k3/8/8/8/8/8/8/5RK1 b - - 1 1";
+const examples = {
+  atomic: ["rnbqkb1r/pppppppp/5n2/4N3/8/8/PPPPPPPP/RNBQKB1R w KQkq - 2 2", "e5d7",
+    "rn3b1r/ppp1pppp/5n2/8/8/8/PPPPPPPP/RNBQKB1R b KQ - 0 2"],
+  chess: [castle, "e1g1", castled],
+  chess960: [castle, "e1h1", castled],
+  "3check": ["4k3/8/8/8/8/8/q7/4K3 b - - 3+1 0 1", "a2a1", "4k3/8/8/8/8/8/8/q3K3 w - - 3+0 1 2"],
+  crazyhouse: ["4k3/8/8/8/8/8/8/4K3[Pn] w - - 7 30", "P@e4", "4k3/8/8/8/4P3/8/8/4K3[n] b - - 0 30"],
+  antichess: ["7k/P7/8/8/8/8/8/7r w - - 0 1", "a7a8k", "K6k/8/8/8/8/8/8/7r b - - 0 1"],
+};
+
+async function checkPosition(ask, game) {
+  const [fen, uci, after] = examples[game];
+  const here = await ask("position", { fen });
+  assert.equal(here.value, null, `${game} without a proof`);
+  assert.equal(here.moves.find((move) => move.uci === uci)?.fen, after, `${game} after ${uci}`);
+}
+
 // Ask every worker for the same build and check what it actually loaded.
 const base = pathToFileURL(join(dist, "/")).href;
 const selected = build === "relaxed" ? manifest : { ...manifest, relaxed: undefined };
@@ -166,6 +195,7 @@ async function loadGame(ask, game, stop) {
     throw new Error(`${game} loaded ${loaded.build}, expected ${manifest[build]}`);
   }
   console.log(`checking ${loaded.build} for ${game}`);
+  await checkPosition(ask, game);
   return loaded;
 }
 
@@ -315,6 +345,22 @@ if (atomic.tables.includes("KQvKP.atbw")) {
   ok &&= agree;
   console.log(`attacker: White to win with Black to move, found ${ours.found}/${theirs.found}, ` +
     `nodes ${ours.nodes}/${theirs.nodes}, mate ${ours.mate}/${theirs.mate}, ${agree ? "agree" : "DISAGREE"}`);
+}
+// Defender-root Atomic probe cut short by a node budget: native (262K eval
+// cache) and WebAssembly (32K eval cache) must agree on nodes, root numbers,
+// and stopped line.
+{
+  const fen = "rnb1kbnr/pp2p1pp/2pq1p2/3p2N1/4P3/2N5/PPPP1PPP/R1BQKB1R w KQkq - 0 1";
+  const ours = must(await request("prove", {
+    request: { fen, attacker: "black", nodes: 532, memory_mb: 32, progress: 1000 },
+  }));
+  const theirs = run("prove", fen, "--json", "--attacker", "black", "--nodes", "532",
+    "--memory", "32", "--progress", "1000", ...inputs);
+  const agree = ours.found === theirs.found && ours.nodes === theirs.nodes &&
+    same(ours.root ?? [], theirs.root ?? []) && same(ours.line ?? [], theirs.line ?? []);
+  ok &&= agree;
+  console.log(`defender probe: found ${ours.found}/${theirs.found}, nodes ${ours.nodes}/${theirs.nodes}, ` +
+    `root ${JSON.stringify(ours.root)}/${JSON.stringify(theirs.root)}, ${agree ? "agree" : "DISAGREE"}`);
 }
 // Games already over, a king exploded and a stalemate: not searched, both
 // say how each ended.
@@ -506,9 +552,9 @@ const GAMES = {
     "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1",
   ],
 };
+assert.deepEqual(["atomic", ...Object.keys(GAMES)].sort(), games, "search cases vs UCI_Variant");
 for (const [game, fens] of Object.entries(GAMES)) {
   const files = manifest.games[game];
-  if (files === undefined) continue;
   const worker = new BrowserWorker(new URL("./worker.js", import.meta.url));
   const asked = new Map();
   const shorter = [];
@@ -563,6 +609,15 @@ for (const [game, fens] of Object.entries(GAMES)) {
       const byNative = run("check", webProof);
       const byWeb = await ask("check", { proof: nativeBytes });
       const opened = await ask("open", { proof: ours.proof });
+      // Open the same proof in the Atomic worker. The proof's game must
+      // take precedence until close, then Atomic must be back.
+      if (won.length === 1) {
+        assert.deepEqual(await request("open", { proof: ours.proof }), opened);
+        const root = { fen: opened.root };
+        assert.deepEqual(await request("position", root), await ask("position", root));
+        await request("close");
+        await checkPosition(request, "atomic");
+      }
       const view = opened.variant === game && opened.mate === ours.mate &&
         (await walk(webProof, opened.root, opened.longest));
       const tree = decoder.decode((await ask("pgn")).pgn);

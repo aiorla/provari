@@ -29,7 +29,7 @@ use std::path::Path;
 
 use shakmaty::{Bitboard, Board, Color, Move, Position as _, Role, variant::Antichess};
 
-use crate::antichess::rules::{self, LAST_COUNTER, Status};
+use crate::antichess::rules::LAST_COUNTER;
 use crate::chess::position::{Anti, Position, side as pos_side};
 
 pub use reader::unpack;
@@ -271,6 +271,7 @@ mod reader {
 /// every line of it, so that each position after it is one they settle too.
 pub(crate) fn quickest(
     tables: Tablebases,
+    shared: Option<&crate::antichess::aid::AnswerCache>,
     answers: &mut HashMap<u64, Option<Entry>>,
     pos: &Antichess,
     budget: u32,
@@ -279,22 +280,97 @@ pub(crate) fn quickest(
     if pos.board().occupied().count() > MOST_PIECES {
         return None;
     }
+    let fast = crate::chess::position::Position::<crate::chess::position::Anti>::of(pos);
     let mut best: Option<(u32, Move)> = None;
     for &m in ordered {
-        let mut after = pos.clone();
-        after.play_unchecked(m);
-        if rules::status_counted(&after, rules::count_moves(&after)) != Status::Open {
+        let after = fast.play(crate::chess::packed(m));
+        if after.ending(usize::from(after.has_legal_move())) != crate::chess::Ending::Open {
             continue;
         }
-        let entry = *answers
-            .entry(rules::key(&after))
-            .or_insert_with(|| tables.probe(&after));
+        let key = after.key();
+        let entry = if let Some(entry) = shared.and_then(|cache| cache.get(key)) {
+            entry
+        } else {
+            *answers.entry(key).or_insert_with(|| {
+                let entry = tables.probe_position(&after, true);
+                if let Some(cache) = shared {
+                    cache.put(key, entry);
+                }
+                entry
+            })
+        };
         if let Some(Entry::Loss(plies)) = entry
             && plies / 2 < budget
             && after.halfmoves() + plies <= LAST_COUNTER + 1
             && best.is_none_or(|(soonest, _)| plies < soonest)
         {
             best = Some((plies, m));
+        }
+    }
+    best.map(|(_, m)| m)
+}
+
+/// Bitboard counterpart of [`quickest`] operating directly on `Position<Anti>`
+/// and packed moves for fast bit-identical Antichess proof writing.
+pub(crate) fn quickest_pos(
+    tables: Tablebases,
+    shared: Option<&crate::antichess::aid::AnswerCache>,
+    answers: &mut HashMap<u64, Option<Entry>>,
+    pos: &Position<Anti>,
+    budget: u32,
+    ordered: &[crate::board::Move],
+) -> Option<crate::board::Move> {
+    if pos.pieces() as usize > MOST_PIECES {
+        return None;
+    }
+    let parent_key = pos.key();
+    let parent_entry = if let Some(entry) = shared.and_then(|cache| cache.get(parent_key)) {
+        entry
+    } else if shared.is_some() {
+        let entry = tables.probe_position(pos, true);
+        if let Some(cache) = shared {
+            cache.put(parent_key, entry);
+        }
+        entry
+    } else {
+        *answers
+            .entry(parent_key)
+            .or_insert_with(|| tables.probe_position(pos, true))
+    };
+    let target_plies = match parent_entry {
+        Some(Entry::Win(w)) => w.saturating_sub(1),
+        // Only positions the tables themselves mark as a win can be played out
+        // by the tables along descending DTW.
+        Some(Entry::Draw | Entry::Loss(_)) => return None,
+        None => 0,
+    };
+    let mut best: Option<(u32, crate::board::Move)> = None;
+    for &m in ordered {
+        let after = pos.play(m);
+        if after.ending(usize::from(after.has_legal_move())) != crate::chess::Ending::Open {
+            continue;
+        }
+        let key = after.key();
+        let entry = if let Some(entry) = shared.and_then(|cache| cache.get(key)) {
+            entry
+        } else if let Some(cache) = shared {
+            let entry = tables.probe_position(&after, true);
+            cache.put(key, entry);
+            entry
+        } else {
+            *answers
+                .entry(key)
+                .or_insert_with(|| tables.probe_position(&after, true))
+        };
+        if let Some(Entry::Loss(plies)) = entry
+            && plies / 2 < budget
+            && after.halfmoves() + plies <= LAST_COUNTER + 1
+            && best.is_none_or(|(soonest, _)| plies < soonest)
+        {
+            best = Some((plies, m));
+            if plies <= target_plies {
+                break;
+            }
         }
     }
     best.map(|(_, m)| m)

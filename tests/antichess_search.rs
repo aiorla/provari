@@ -762,7 +762,7 @@ fn both_commands_take_a_network() {
         let out = dir.join(format!("bench-{guided}.jsonl"));
         let mut command = Command::new(env!("CARGO_BIN_EXE_provari"));
         command.arg("bench").arg(&positions);
-        command.args(["--variant", "antichess", "--nodes", "300000"]);
+        command.args(["--variant", "antichess", "--nodes", "600000"]);
         command.args(["--memory", "64", "--out"]).arg(&out);
         if guided {
             command.arg("--network").arg(&network);
@@ -775,8 +775,10 @@ fn both_commands_take_a_network() {
     };
     let run_serve = || -> Vec<(bool, u64)> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_provari"));
-        command.args(["serve", "--variant", "antichess", "--nodes", "300000"]);
-        command.args(["--memory", "64", "--network"]).arg(&network);
+        command.args(["serve", "--variant", "antichess", "--nodes", "600000"]);
+        command
+            .args(["--memory", "64", "--table", "32", "--network"])
+            .arg(&network);
         command.stdin(File::open(&positions).unwrap());
         let output = command.output().unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -787,7 +789,7 @@ fn both_commands_take_a_network() {
     assert_eq!(common, own);
     // The longer search ends within its nodes, and the shorter one's nodes
     // run out in both.
-    assert!(own[1].0 && own[1].1 < 300_000, "{own:?}");
+    assert!(own[1].0 && own[1].1 < 600_000, "{own:?}");
     assert_ne!(common, run_bench(false));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -1196,4 +1198,32 @@ fn counted_moves_match_shakmatys() {
         en_passant > 10 && promoting > 100,
         "{en_passant} {promoting}"
     );
+}
+
+/// The bitboard Antichess proof writer (`from_search_antichess`) produces
+/// bit-for-bit identical `.pvr` bytes to the generic `shakmaty` walk
+/// (`from_search_with_tables`), including promotions, en passant, and 50-move
+/// counters.
+#[test]
+fn bitboard_antichess_writer_matches_shakmaty_writer_byte_for_byte() {
+    use provari::chess::format::{from_search_antichess, from_search_with_tables};
+    use provari::dfpn::Dfpn as GenericDfpn;
+    use provari::variant;
+
+    let mut checked = 0;
+    for root in random_positions(0xba5e_f00d_1234_5678, 120, 3, 0..=99) {
+        let mut search =
+            GenericDfpn::<variant::Antichess>::for_rules(Color::White, (4, 8), 1).unwrap();
+        search.set_bound(Some(4));
+        let Some(length) = search.solve(&root) else {
+            continue;
+        };
+        let slow = from_search_with_tables(&search, &root, length, None).unwrap();
+        let fast = from_search_antichess(&search, &root, length, None).unwrap();
+        assert_eq!(fast.header, slow.header, "{}", rules::fen(&root));
+        assert_eq!(fast.walked, slow.walked, "{}", rules::fen(&root));
+        assert_eq!(fast.bytes, slow.bytes, "{}", rules::fen(&root));
+        checked += 1;
+    }
+    assert!(checked > 25, "only {checked} proofs cross-checked");
 }

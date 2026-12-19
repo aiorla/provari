@@ -4,6 +4,8 @@
 
 pub mod antichess;
 pub mod board;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod checkpoint;
 pub mod chess;
 pub mod clock;
 pub mod defaults;
@@ -27,8 +29,7 @@ pub mod walk;
 pub mod web;
 
 use shakmaty::{
-    CastlingMode, Color, KnownOutcome, Outcome, Position, PositionError, PositionErrorKinds, Setup,
-    fen::Fen, variant::Atomic,
+    CastlingMode, Color, PositionError, PositionErrorKinds, Setup, fen::Fen, variant::Atomic,
 };
 
 /// The stack of a search thread: deep lines recurse deeply.
@@ -110,27 +111,7 @@ fn flaws(kinds: PositionErrorKinds, turn: Color) -> String {
 /// exploded, checkmate or stalemate, and draws it with too little material
 /// to win or after fifty moves without a capture or a pawn move.
 pub fn ending(pos: &Atomic) -> Option<(Option<Color>, &'static str)> {
-    match pos.variant_outcome() {
-        Outcome::Known(KnownOutcome::Decisive { winner }) => {
-            return Some((Some(winner), "variant_loss"));
-        }
-        Outcome::Known(KnownOutcome::Draw) => return Some((None, "variant_draw")),
-        Outcome::Unknown => {}
-    }
-    if pos.legal_moves().is_empty() {
-        return Some(if pos.is_check() {
-            (Some(!pos.turn()), "checkmate")
-        } else {
-            (None, "stalemate")
-        });
-    }
-    if pos.is_insufficient_material() {
-        return Some((None, "insufficient_material"));
-    }
-    if pos.halfmoves() >= 100 {
-        return Some((None, "fifty_moves"));
-    }
-    None
+    chess::search::over(pos)
 }
 
 #[cfg(test)]
@@ -180,20 +161,28 @@ mod tests {
     #[test]
     fn tells_how_a_game_ended() {
         let ended = |fen: &str| ending(&position(fen).unwrap());
+        // These outcomes take precedence over the 50-move rule.
+        for (board, end) in [
+            (
+                "rnbq1bnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQ -",
+                (Some(Color::White), "variant_loss"),
+            ),
+            (
+                "R5k1/5ppp/8/8/8/8/5PPP/6K1 b - -",
+                (Some(Color::White), "checkmate"),
+            ),
+            ("k7/8/1Q6/8/8/8/8/6K1 b - -", (None, "stalemate")),
+            (
+                "4k3/8/8/8/8/8/8/4K2N w - -",
+                (None, "insufficient_material"),
+            ),
+        ] {
+            for clock in [0, 100] {
+                let fen = format!("{board} {clock} 80");
+                assert_eq!(ended(&fen), Some(end), "{fen}");
+            }
+        }
         for (fen, end) in [
-            (
-                "rnbq1bnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQ - 0 1",
-                Some((Some(Color::White), "variant_loss")),
-            ),
-            (
-                "R5k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1",
-                Some((Some(Color::White), "checkmate")),
-            ),
-            ("k7/8/1Q6/8/8/8/8/6K1 b - - 0 1", Some((None, "stalemate"))),
-            (
-                "4k3/8/8/8/8/8/8/4K2N w - - 0 1",
-                Some((None, "insufficient_material")),
-            ),
             (
                 "4k3/8/8/8/8/8/2QQ4/4K3 w - - 100 80",
                 Some((None, "fifty_moves")),

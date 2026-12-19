@@ -5,9 +5,8 @@
 //! string`.
 //!
 //! The status line gives the seconds, the nodes and their rate, the root's
-//! proof number rebuilt from the search's line with its peak, or once it is
-//! below half its peak, "closing in", and the line itself in SAN, with the
-//! defences not yet beaten after each attacker move:
+//! proof number and its peak. The search line follows in SAN, with the
+//! defences not yet beaten after each attacker move.
 //!
 //! ```text
 //!  88 s  16.0M nodes   181k/s  pn 16.0k (peak 17.2k)  1. Nc7+ (1 left) Qxc7 2. c3 (7 left) b5
@@ -71,16 +70,6 @@ fn name(side: Color) -> &'static str {
     }
 }
 
-/// The root's proof number as the status line gives it: with its peak, or
-/// once below half of it, "closing in", a sign that a proof may be near.
-pub fn closeness(proof: u64, peak: u64) -> String {
-    if 2 * proof < peak {
-        format!("pn {}, closing in", short(proof))
-    } else {
-        format!("pn {} (peak {})", short(proof), short(peak))
-    }
-}
-
 /// A line of UCI moves from `root` in SAN, a string for each ply, numbered as
 /// PGN numbers moves, each attacker move with the replies still open after
 /// it, `open[i]` being the moves still open where the `i`th was played:
@@ -119,11 +108,11 @@ pub fn progress<P: Position + Clone>(
     root: &P,
     attacker: Color,
 ) -> (String, Vec<String>) {
-    let number = |key: &str| record[key].as_u64().unwrap_or_default();
+    let count = |key: &str| short(record[key].as_u64().unwrap_or_default());
     let empty = Vec::new();
     let list = |key: &str| record[key].as_array().unwrap_or(&empty);
     (
-        closeness(number("proof"), number("peak")),
+        format!("pn {} (peak {})", count("proof"), count("peak")),
         plies(root, attacker, list("line"), list("open")),
     )
 }
@@ -200,11 +189,30 @@ impl Status {
         })
     }
 
+    /// Prints a transient status message on standard error (e.g. while loading
+    /// or saving a checkpoint). On a terminal it overwrites the status line in
+    /// place; elsewhere it prints a line of its own.
+    pub fn note(&self, message: &str) {
+        let mut stderr = std::io::stderr().lock();
+        if self.terminal {
+            let room = columns().saturating_sub(1);
+            let mut text: String = message.chars().take(room).collect();
+            let shown = text.chars().count();
+            for _ in shown..room {
+                text.push(' ');
+            }
+            let _ = write!(stderr, "\r{text}").and_then(|()| stderr.flush());
+        } else {
+            let _ = writeln!(stderr, "{message}");
+        }
+    }
+
     /// Clears the status line from a terminal, before the result.
     pub fn clear(&self) {
-        if self.every.is_some() && self.terminal {
+        if self.terminal {
             let blank = " ".repeat(columns().saturating_sub(1));
-            eprint!("\r{blank}\r");
+            let mut stderr = std::io::stderr().lock();
+            let _ = write!(stderr, "\r{blank}\r").and_then(|()| stderr.flush());
         }
     }
 }
@@ -385,7 +393,11 @@ pub fn result<P: Position + Clone>(
         };
         text.push_str(&format!(", settled in {ms} and {searched}."));
     } else if result.get("found").is_some() {
-        text = format!("No win found for {side} in {ms} and {searched}.");
+        text = if result["paused"] == true {
+            format!("Paused search for {side} after {ms} and {searched}.")
+        } else {
+            format!("No win found for {side} in {ms} and {searched}.")
+        };
         let line = plies(root, attacker, list("line"), list("open"));
         if !line.is_empty() {
             text.push_str(&format!("\nHardest line: {}", line.join(" ")));
@@ -399,6 +411,11 @@ pub fn result<P: Position + Clone>(
             ));
         }
     }
+    if let Some(checkpoint) = result["checkpoint"].as_str()
+        && !text.is_empty()
+    {
+        text.push_str(&format!("\nCheckpoint written to {checkpoint}."));
+    }
     text
 }
 
@@ -407,7 +424,7 @@ mod tests {
     use serde_json::json;
     use shakmaty::Color;
 
-    use super::{closeness, duration, result, short, status};
+    use super::{duration, progress, result, short, status};
 
     #[test]
     fn counts_fit_five_characters() {
@@ -434,13 +451,12 @@ mod tests {
         assert_eq!(duration(165_400), "165 s");
     }
 
-    /// Below half its peak, the proof number is closing in.
     #[test]
-    fn closes_in_below_half_the_peak() {
-        assert_eq!(closeness(17_246, 17_246), "pn 17.2k (peak 17.2k)");
-        assert_eq!(closeness(8_623, 17_246), "pn 8.6k (peak 17.2k)");
-        assert_eq!(closeness(8_622, 17_246), "pn 8.6k, closing in");
-        assert_eq!(closeness(1_733, 17_246), "pn 1.7k, closing in");
+    fn progress_keeps_the_peak_when_the_proof_number_falls() {
+        let root = shakmaty::Chess::default();
+        let record = json!({ "proof": 1_733, "peak": 17_246 });
+        let (numbers, _) = progress(&record, &root, Color::White);
+        assert_eq!(numbers, "pn 1.7k (peak 17.2k)");
     }
 
     /// A status line counts, gives the root's numbers and plays its line in
@@ -555,6 +571,16 @@ mod tests {
         assert_eq!(
             result(&over, &exploded, Color::Black, None, "atomic"),
             "The game is over: Black's king has exploded, and White has won."
+        );
+        let paused = json!({
+            "found": false, "paused": true, "nodes": 2_000_000, "ms": 12_000,
+            "root": [16_012, 3_201], "checkpoint": "run.ckpt",
+        });
+        assert_eq!(
+            result(&paused, &root, Color::White, None, "atomic"),
+            "Paused search for White after 12.0 s and 2.0M nodes.\n\
+             The root's numbers: pn 16.0k, dn 3.2k.\n\
+             Checkpoint written to run.ckpt."
         );
     }
 }

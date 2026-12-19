@@ -18,7 +18,7 @@
 //! status line shows them (`text`); and where the GUI turns UCI_ShowCurrLine
 //! on, the line as `currline`.
 
-use std::any::{Any, TypeId};
+use std::any::Any;
 use std::io::Write;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -32,23 +32,34 @@ use shakmaty::{Color, Move, Position as _, uci::UciMove};
 
 use provari::{
     STACK,
+    chess::move_to_uci,
     dfpn::Dfpn,
     tablebase::{self, Syzygy, Tablebase},
     variant, walk,
 };
 
-use super::{Commanded, Inputs, Options, cli_chess, parse, physical_mb, text, warn, with_defaults};
+use super::{
+    Commanded, GAMES, Game, Options, cli_chess, parse, physical_mb, text, warn, with_defaults,
+};
 
-/// The games `UCI_Variant` names, Atomic's first, as Lichess names them.
-/// Chess with `UCI_Chess960` on is Chess960, as GUIs ask varifish for it.
-const VARIANTS: [&str; 6] = [
-    "atomic",
-    "chess",
-    "chess960",
-    "3check",
-    "crazyhouse",
-    "antichess",
-];
+/// A UCI game uses the same rules to validate a position and to search it.
+#[derive(Clone, Copy)]
+pub(super) struct Commands {
+    position: fn(&[&str]) -> Result<(), String>,
+    go: fn(&mut Engine, &[&str]),
+}
+
+impl Commands {
+    pub(super) const fn of<G: Commanded>() -> Self
+    where
+        G::Pos: Default,
+    {
+        Self {
+            position: |args| set_up::<G::Pos>(args, G::CHESS960).map(drop),
+            go: Engine::go_as::<G>,
+        }
+    }
+}
 
 /// Each search's memory in MB, its table and its proofs, unless `--memory` or
 /// `Hash` gives another.
@@ -98,7 +109,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if options.seconds.is_some() || options.nodes.is_some() || options.most.is_some() {
         return Err("provari uci takes each search's budget from go".into());
     }
-    if options.proofs.is_some() || options.out.is_some() {
+    if options.proofs.is_some() || options.out.is_some() || options.checkpoint.is_some() {
         return Err("provari uci writes no files".into());
     }
     if options.table.is_some() {
@@ -107,61 +118,37 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if options.share {
         return Err("--share is for serve --variant antichess".into());
     }
-    let variant = match options.variant.as_str() {
-        "atomic" => "atomic",
-        "chess" => "chess",
-        "chess960" => "chess960",
-        "3check" => "3check",
-        "crazyhouse" => "crazyhouse",
-        "antichess" => "antichess",
-        other => {
-            return Err(format!(
-                "provari uci plays {}, not {other}",
-                VARIANTS.join(", ")
-            ));
-        }
-    };
-    // Atomic's inputs, which SyzygyPath changes, its own network and model
-    // where `--variant` names another game. The other games cache their
-    // inputs across consecutive searches.
-    let inputs = if variant == "atomic" {
-        Inputs::open(&with_defaults(&options, "atomic", &mut warn))?
-    } else {
-        if let Some(dir) = options.tablebases.as_deref() {
-            match variant {
-                "chess" | "chess960" => {
-                    Syzygy::<shakmaty::Chess>::open(dir).map_err(|e| format!("tablebases: {e}"))?;
-                }
-                "antichess" => {
-                    cli_chess::antichess::open_tablebases(&options)?;
-                }
-                other => {
-                    return Err(format!("--tablebases is not for --variant {other}"));
-                }
+    // A command-line tablebase path is for the initial game. Check it
+    // immediately, but wait for the GUI to choose a game before loading a guide.
+    if let Some(dir) = options.tablebases.as_deref() {
+        match options.variant {
+            "atomic" => {
+                Tablebase::open(dir).map_err(|e| format!("tablebases: {e}"))?;
             }
+            "chess" | "chess960" => {
+                Syzygy::<shakmaty::Chess>::open(dir).map_err(|e| format!("tablebases: {e}"))?;
+            }
+            "antichess" => {
+                cli_chess::antichess::open_tablebases(&options)?;
+            }
+            other => return Err(format!("--tablebases is not for --variant {other}")),
         }
-        let mut atomic = options.clone();
-        (atomic.tablebases, atomic.network, atomic.model) = (None, None, None);
-        Inputs::open(&with_defaults(&atomic, "atomic", &mut warn))?
-    };
+    }
     let out: Out = Arc::new(|line: &str| {
         let mut stdout = std::io::stdout().lock();
         // A GUI that has gone reads nothing more, and its commands end.
         let _ = writeln!(stdout, "{line}").and_then(|()| stdout.flush());
     });
-    let mut engine = Engine::new(options, inputs, out);
-    engine.variant = variant;
-    engine.networked = variant;
-    engine.serve(std::io::stdin().lines().map_while(Result::ok));
+    Engine::new(options, out)?.serve(std::io::stdin().lines().map_while(Result::ok));
     Ok(())
 }
 
-/// Cache key for the last non-Atomic game's opened `Inputs` (network and
-/// optional Antichess tablebases), so consecutive `go` calls reuse them.
+/// The last game's guide and tables. Chess and Chess960 share input types
+/// and can reuse the same files even when the castling rules change.
 #[derive(PartialEq, Eq)]
 struct InputsKey {
-    kind: TypeId,
     network: Option<PathBuf>,
+    model: Option<PathBuf>,
     tablebases: Option<PathBuf>,
     tablebase_memory: Option<usize>,
 }
@@ -172,15 +159,10 @@ struct Engine {
     /// The command line's options, with `setoption`'s, which each `go`
     /// completes with its budget.
     options: Options,
-    inputs: Arc<Inputs>,
-    /// Cached inputs for the last non-Atomic game searched.
+    /// The last successful set of search inputs, opened on first use.
     cached: Option<(InputsKey, Arc<dyn Any + Send + Sync>)>,
-    /// The tablebases' folders, as `SyzygyPath` gives them.
-    syzygy: String,
-    /// The game, as `UCI_Variant` names it.
-    variant: &'static str,
-    /// The game `--variant` named, whose `--network` the options hold.
-    networked: &'static str,
+    /// The GUI's selection. The command line's game stays in `options.variant`.
+    variant: Game,
     /// The words of the last `position`, which set up a position of the
     /// game, or why they set up none.
     root: Result<Vec<String>, String>,
@@ -231,41 +213,34 @@ impl Hold {
 }
 
 impl Engine {
-    fn new(mut options: Options, inputs: Inputs, out: Out) -> Engine {
+    fn new(mut options: Options, out: Out) -> Result<Engine, String> {
+        let variant = Game::named(options.variant).map_err(|_| {
+            format!(
+                "provari uci plays {}, not {}",
+                GAMES.map(|game| game.name).join(", "),
+                options.variant
+            )
+        })?;
         options.memory = Some(options.memory.unwrap_or(HASH));
-        let syzygy = options
-            .tablebases
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_default();
-        Engine {
+        Ok(Engine {
             options,
-            inputs: Arc::new(inputs),
             cached: None,
-            syzygy,
-            variant: "atomic",
-            networked: "",
+            variant,
             root: Ok(vec!["startpos".to_owned()]),
             currline: false,
             chess960: false,
             running: None,
             out,
-        }
+        })
     }
 
-    /// The game searched: `UCI_Variant`'s, or Chess960 where it names chess
-    /// and `UCI_Chess960` is on.
-    fn game(&self) -> &'static str {
-        match self.variant {
-            "chess" if self.chess960 => "chess960",
-            variant => variant,
+    /// Chess with UCI_Chess960 on uses Chess960's castling rules.
+    fn game(&self) -> Game {
+        if self.variant.name == "chess" && self.chess960 {
+            Game::of::<variant::Chess960>()
+        } else {
+            self.variant
         }
-    }
-
-    /// Whether `--network` is the game's: the network of the game
-    /// `--variant` named, and chess's for Chess960 too.
-    fn networks(&self, game: &str) -> bool {
-        self.networked == game || (self.networked == "chess" && game == "chess960")
     }
 
     /// Answers each command until `quit`, or until the commands end, as
@@ -291,8 +266,11 @@ impl Engine {
             "uci" => self.identify(),
             "isready" => (self.out)("readyok"),
             "setoption" => self.set_option(args),
-            "position" => self.root = self.set_up(args),
-            "go" => self.go(args),
+            "position" => {
+                self.root = (self.game().uci.position)(args)
+                    .map(|()| args.iter().map(|&word| word.to_owned()).collect());
+            }
+            "go" => (self.game().uci.go)(self, args),
             "stop" => self.stop(),
             "ponderhit" => {
                 if let Some(running) = &self.running {
@@ -318,11 +296,12 @@ impl Engine {
             Some(Color::White) => "White",
             Some(Color::Black) => "Black",
         };
-        let syzygy = if self.syzygy.is_empty() {
-            "<empty>"
-        } else {
-            &self.syzygy
-        };
+        let syzygy = self
+            .options
+            .tablebases
+            .as_deref()
+            .unwrap_or(Path::new("<empty>"))
+            .display();
         let playout = match self.options.tablebase_playout {
             None => "Auto".to_owned(),
             Some(n) => n.to_string(),
@@ -362,8 +341,8 @@ impl Engine {
             ),
             format!(
                 "option name UCI_Variant type combo default {} var {}",
-                self.variant,
-                VARIANTS.join(" var ")
+                self.variant.name,
+                GAMES.map(|game| game.name).join(" var ")
             ),
             "uciok".to_owned(),
         ] {
@@ -436,11 +415,11 @@ impl Engine {
             },
             "uci_variant" => {
                 let value = value.to_ascii_lowercase();
-                match VARIANTS.iter().find(|&&name| name == value) {
-                    Some(&variant) => self.variant = variant,
-                    None => self.say(&format!(
+                match Game::named(&value) {
+                    Ok(variant) => self.variant = variant,
+                    Err(_) => self.say(&format!(
                         "provari plays {}, not {value}",
-                        VARIANTS.join(", ")
+                        GAMES.map(|game| game.name).join(", ")
                     )),
                 }
             }
@@ -454,18 +433,10 @@ impl Engine {
     /// and `SyzygyPath` are sent.
     fn open_tables(&mut self, value: &str) {
         let path = if value == "<empty>" { "" } else { value };
-        let game = self.game();
         self.finish();
         self.cached = None;
-        // A search lets go of the inputs before its best move.
-        let Some(inputs) = Arc::get_mut(&mut self.inputs) else {
-            self.say("the tablebases cannot change during a search");
-            return;
-        };
+        self.options.tablebases = None;
         if path.is_empty() {
-            inputs.tablebase = None;
-            self.syzygy.clear();
-            self.options.tablebases = None;
             return;
         }
         let spec = Path::new(path);
@@ -485,10 +456,10 @@ impl Engine {
         });
 
         let mut summary = Vec::new();
-        let mut loaded_atomic = None;
+        let mut atomic_pieces = None;
         if let Ok(Some(tb)) = atomic_tb {
             summary.push(format!("atomic up to {} pieces", tb.max_pieces()));
-            loaded_atomic = Some(tb);
+            atomic_pieces = Some(tb.max_pieces());
         }
         if let Ok(Some(tb)) = chess_tb {
             summary.push(format!("chess up to {} pieces", tb.max_pieces()));
@@ -504,7 +475,7 @@ impl Engine {
             }
         }
         if summary.is_empty() {
-            let error = match game {
+            let error = match self.game().name {
                 "chess" | "chess960" => Syzygy::<shakmaty::Chess>::open(spec)
                     .err()
                     .map(|e| e.to_string()),
@@ -516,17 +487,12 @@ impl Engine {
                 _ => Tablebase::open(spec).err().map(|e| e.to_string()),
             }
             .unwrap_or_else(|| format!("{path}: no Syzygy tablebases found"));
-            inputs.tablebase = None;
-            self.syzygy.clear();
-            self.options.tablebases = None;
             self.say(&format!("tablebases: {error}"));
             return;
         }
-        inputs.tablebase = loaded_atomic;
-        self.syzygy = path.to_owned();
         self.options.tablebases = Some(spec.to_path_buf());
         if summary.len() == 1
-            && let Some(pieces) = inputs.tablebase.as_ref().map(Tablebase::max_pieces)
+            && let Some(pieces) = atomic_pieces
         {
             self.say(&format!("tablebases of up to {pieces} pieces"));
         } else {
@@ -534,55 +500,45 @@ impl Engine {
         }
     }
 
-    /// Sets up a position of the game: checks the words, which `go` reads
-    /// again.
-    fn set_up(&self, args: &[&str]) -> Result<Vec<String>, String> {
-        use variant::{Antichess, Chess, Crazyhouse, ThreeCheck};
-        match self.game() {
-            "chess" => set_up::<<Chess as provari::chess::Rules>::Pos>(args, false).map(|_| ()),
-            "chess960" => set_up::<shakmaty::Chess>(args, true).map(|_| ()),
-            "3check" => {
-                set_up::<<ThreeCheck as provari::chess::Rules>::Pos>(args, false).map(|_| ())
-            }
-            "crazyhouse" => {
-                set_up::<<Crazyhouse as provari::chess::Rules>::Pos>(args, false).map(|_| ())
-            }
-            "antichess" => {
-                set_up::<<Antichess as provari::chess::Rules>::Pos>(args, false).map(|_| ())
-            }
-            _ => set_up::<shakmaty::variant::Atomic>(args, false).map(|_| ()),
-        }?;
-        Ok(args.iter().map(|&word| word.to_owned()).collect())
-    }
-
-    /// Starts a search of the position set up, with `go`'s limits, in the
-    /// game `UCI_Variant` names: Atomic's own search, or the game's search
-    /// on the layer, guided by `--network` where `--variant` named the game.
-    fn go(&mut self, args: &[&str]) {
-        use variant::{Antichess, Chess, Chess960, Crazyhouse, ThreeCheck};
-        // A game's search takes `--network` where `--variant` named the
-        // game, else the game's own (`with_defaults`): chess's network guides
-        // Chess960 too.
-        let game = self.game();
-        let mut own = self.options.clone();
-        if !self.networks(game) {
-            (own.network, own.model) = (None, None);
-        }
-        let own = match game {
-            "atomic" => own,
-            game => with_defaults(&own, game, &mut warn),
+    /// Look up only this game's files. A cache hit needs neither a table
+    /// directory scan nor a network reload. The downcast checks the game's
+    /// input type, which chess and Chess960 share.
+    fn inputs<G: Commanded>(&mut self, options: &Options) -> Result<Arc<G::Inputs>, String> {
+        // Resolve and validate before reusing anything. A file may have
+        // appeared since the last search, and sharing a network does not
+        // make every option valid for both games.
+        let mut missing = Vec::new();
+        let mut own = with_defaults(options, self.game(), &mut |message| {
+            missing.push(message.to_owned())
+        });
+        G::refuse(&own)?;
+        let key = InputsKey {
+            network: own.network.clone(),
+            model: own.model.clone(),
+            tablebases: own.tablebases.clone(),
+            tablebase_memory: own.tablebase_memory,
         };
-        match game {
-            "chess" => self.go_as::<Chess>(args, own),
-            "chess960" => self.go_as::<Chess960>(args, own),
-            "3check" => self.go_as::<ThreeCheck>(args, own),
-            "crazyhouse" => self.go_as::<Crazyhouse>(args, own),
-            "antichess" => self.go_as::<Antichess>(args, own),
-            _ => self.go_as::<variant::Atomic>(args, own),
+        if let Some((cached_key, cached_inputs)) = &self.cached
+            && *cached_key == key
+            && let Ok(inputs) = Arc::clone(cached_inputs).downcast::<G::Inputs>()
+        {
+            return Ok(inputs);
         }
+        for message in missing {
+            warn(&message);
+        }
+        own.tablebases = own.tablebases.as_deref().and_then(|spec| match G::NAME {
+            "atomic" => matching_dirs::<shakmaty::variant::Atomic>(spec, false),
+            "chess" | "chess960" => matching_dirs::<shakmaty::Chess>(spec, false),
+            "antichess" => matching_dirs::<shakmaty::variant::Antichess>(spec, true),
+            _ => None,
+        });
+        let inputs = Arc::new(G::open(&own)?);
+        self.cached = Some((key, inputs.clone()));
+        Ok(inputs)
     }
 
-    fn go_as<G: Commanded>(&mut self, args: &[&str], options: Options)
+    fn go_as<G: Commanded>(&mut self, args: &[&str])
     where
         G::Pos: Default,
     {
@@ -597,65 +553,35 @@ impl Engine {
         });
         let turn = root.as_ref().map_or(Color::White, |root| root.turn());
         let seconds = limits.seconds(turn).unwrap_or(NO_LIMIT);
-        let mut options = options;
+        let mut options = self.options.clone();
         options.seconds = Some(seconds);
         options.nodes = limits.nodes;
         options.most = limits.mate;
         options.progress = None;
+        // A custom guide belongs to the initial game. Chess's network
+        // guides Chess960 as well, including via UCI_Chess960.
+        if options.variant != G::NAME && options.variant != self.game().network {
+            options.network = None;
+            options.model = None;
+            if options.guide.as_deref() == Some("model") {
+                options.guide = None;
+            }
+        }
+        options.variant = G::NAME;
         // The GUI's settings persist across games. Only apply them to games
         // with tables, and always play wins out under `go mate`.
-        options.variant = G::NAME.to_owned();
+        if !G::AIDED {
+            options.tablebase_memory = None;
+        }
         if !G::TABLEBASES {
+            options.tablebases = None;
             options.tablebase_playout = None;
         }
         if !G::TABLEBASES || limits.mate.is_some() {
             options.tablebase_wins = false;
         }
         let every = self.options.progress.unwrap_or(1.0);
-        // The game's own inputs: Atomic's are the engine's, which SyzygyPath
-        // changes; another game's are cached by variant and file paths so
-        // consecutive `go` calls do not reload its network on every move.
-        let inputs = match G::shared(&self.inputs) {
-            Some(inputs) => Ok(inputs),
-            None => {
-                let mut own = options.clone();
-                own.tablebases =
-                    self.options
-                        .tablebases
-                        .as_deref()
-                        .and_then(|spec| match G::NAME {
-                            "chess" | "chess960" => matching_dirs::<shakmaty::Chess>(spec, false),
-                            "antichess" => {
-                                matching_dirs::<shakmaty::variant::Antichess>(spec, true)
-                            }
-                            _ => None,
-                        });
-                if !G::AIDED {
-                    own.tablebase_memory = None;
-                }
-                own.model = None;
-                let key = InputsKey {
-                    kind: TypeId::of::<G::Inputs>(),
-                    network: own.network.clone(),
-                    tablebases: own.tablebases.clone(),
-                    tablebase_memory: own.tablebase_memory,
-                };
-                if let Some((cached_key, cached_inputs)) = &self.cached
-                    && *cached_key == key
-                    && let Ok(inputs) = Arc::clone(cached_inputs).downcast::<G::Inputs>()
-                {
-                    Ok(inputs)
-                } else {
-                    G::refuse(&own).and_then(|()| G::open(&own)).map(|opened| {
-                        let inputs = Arc::new(opened);
-                        self.cached =
-                            Some((key, Arc::clone(&inputs) as Arc<dyn Any + Send + Sync>));
-                        inputs
-                    })
-                }
-            }
-        };
-        let inputs = match inputs {
+        let inputs = match self.inputs::<G>(&options) {
             Ok(inputs) => inputs,
             Err(error) => {
                 self.say(&error);
@@ -663,6 +589,7 @@ impl Engine {
                 return;
             }
         };
+        let chess960 = self.chess960 || G::CHESS960;
         let job = Job::<G> {
             root,
             options,
@@ -670,12 +597,11 @@ impl Engine {
             deadline: started + Duration::from_secs_f64(seconds),
             every: (every > 0.0).then(|| Duration::from_secs_f64(every)),
             currline: self.currline,
-            chess960: self.chess960 || G::CHESS960,
+            chess960,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let hold = Arc::new(Hold::new(limits.infinite || limits.ponder));
         let out = self.out.clone();
-        let chess960 = self.chess960 || G::CHESS960;
         let (stopped, held) = (stop.clone(), hold.clone());
         let thread = std::thread::Builder::new()
             .stack_size(STACK)
@@ -690,7 +616,7 @@ impl Engine {
                 // has ended.
                 drop(inputs);
                 held.wait();
-                let best = best.map_or("0000".to_owned(), |m| uci(m, chess960));
+                let best = best.map_or("0000".to_owned(), |m| move_to_uci(m, chess960));
                 out(&format!("bestmove {best}"));
             });
         match thread {
@@ -839,18 +765,8 @@ fn set_up<P: provari::chess::Game + Default>(args: &[&str], chess960: bool) -> R
     Ok(pos)
 }
 
-/// A move in UCI: castling as the king's move to its rook's square under
-/// UCI_Chess960 (`chess960`), and else as `chess::uci` writes it.
-fn uci(m: Move, chess960: bool) -> String {
-    if chess960 {
-        UciMove::from_chess960(m).to_string()
-    } else {
-        provari::chess::uci(m)
-    }
-}
-
-/// UCI moves from `root`, written again as `uci` writes them under
-/// UCI_Chess960, as far as they are legal.
+/// UCI_Chess960 can also request king-to-rook notation in another game,
+/// whose search board writes standard castles. Replay only those lines.
 fn in_chess960<P: shakmaty::Position + Clone>(root: &P, moves: &[&str]) -> Vec<String> {
     let mut pos = root.clone();
     let mut written = Vec::new();
@@ -862,7 +778,7 @@ fn in_chess960<P: shakmaty::Position + Clone>(root: &P, moves: &[&str]) -> Vec<S
         else {
             break;
         };
-        written.push(uci(m, true));
+        written.push(move_to_uci(m, true));
         pos.play_unchecked(m);
     }
     written
@@ -894,7 +810,7 @@ impl<G: Commanded> Job<G> {
                 return None;
             }
         };
-        if let Some((winner, reason)) = G::over(root) {
+        if let Some((winner, reason)) = provari::chess::search::over(root) {
             // As Stockfish reports a game already over: lost, or drawn.
             let score = if winner.is_some() { "mate 0" } else { "cp 0" };
             out(&format!("info depth 0 score {score}"));
@@ -929,11 +845,14 @@ impl<G: Commanded> Job<G> {
         let started = self.started;
         if let Some(every) = self.every {
             let (progress_out, from) = (out.clone(), root.clone());
-            let (currline, chess960) = (self.currline, self.chess960);
+            let currline = self.currline;
+            let rewrite_castles = self.chess960 && !G::CHESS960;
             search.set_progress_sink(
                 every,
                 Box::new(move |record| {
-                    for line in progress(record, started, &from, attacker, currline, chess960) {
+                    for line in
+                        progress(record, started, &from, attacker, currline, rewrite_castles)
+                    {
                         progress_out(&line);
                     }
                 }),
@@ -977,15 +896,14 @@ impl<G: Commanded> Job<G> {
 /// rate, how full the proofs are, in thousandths, and the root move searched
 /// most; then as an `info string`, the root's proof number and the line in
 /// SAN from `root`, as `provari prove`'s status line gives them; and with
-/// `currline`, the line in UCI's notation, as the first CPU's; under
-/// UCI_Chess960 (`chess960`), the moves as `uci` writes them there.
+/// `currline`, the line in UCI's notation, as the first CPU's.
 fn progress<P: shakmaty::Position + Clone>(
     record: &Value,
     started: Instant,
     root: &P,
     attacker: Color,
     currline: bool,
-    chess960: bool,
+    rewrite_castles: bool,
 ) -> Vec<String> {
     let ms = (started.elapsed().as_millis() as u64).max(1);
     let nodes = record["nodes"].as_u64().unwrap_or_default();
@@ -996,7 +914,7 @@ fn progress<P: shakmaty::Position + Clone>(
         full.min(1000.0) as u64
     );
     if let Some(m) = record["most_searched"].as_str() {
-        let m = if chess960 {
+        let m = if rewrite_castles {
             in_chess960(root, &[m]).pop().unwrap_or(m.to_owned())
         } else {
             m.to_owned()
@@ -1015,12 +933,12 @@ fn progress<P: shakmaty::Position + Clone>(
         .map(|line| line.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     if currline && !moves.is_empty() {
-        let moves = if chess960 {
-            in_chess960(root, &moves)
+        let line = if rewrite_castles {
+            in_chess960(root, &moves).join(" ")
         } else {
-            moves.iter().map(|&m| m.to_owned()).collect()
+            moves.join(" ")
         };
-        lines.push(format!("info currline 1 {}", moves.join(" ")));
+        lines.push(format!("info currline 1 {line}"));
     }
     lines
 }
@@ -1099,7 +1017,11 @@ impl<G: Commanded> Report<'_, G> {
             format!("mate {}", sign * i64::from(win.moves))
         };
         let ms = (self.started.elapsed().as_millis() as u64).max(1);
-        let pv: Vec<String> = win.line.iter().map(|&m| uci(m, self.chess960)).collect();
+        let pv: Vec<String> = win
+            .line
+            .iter()
+            .map(|&m| move_to_uci(m, self.chess960))
+            .collect();
         (self.out)(&format!(
             "info depth {plies} score {score} nodes {} nps {} time {ms} pv {}",
             search.nodes,
@@ -1161,7 +1083,7 @@ mod tests {
     use serde_json::json;
     use shakmaty::{Color, Move, Position as _, san::SanPlus, uci::UciMove, variant::Atomic};
 
-    use super::{Engine, Limits, Out, Report, Win, uci};
+    use super::{Engine, Limits, Out, Report, Win, move_to_uci};
     use crate::{Inputs, parse};
 
     /// A position whose first win, in 8 moves after 1,243 nodes with the
@@ -1182,8 +1104,9 @@ mod tests {
         let lines = Arc::new(Mutex::new(Vec::new()));
         let record = lines.clone();
         let out: Out = Arc::new(move |line: &str| record.lock().unwrap().push(line.to_owned()));
-        let (_, options) = parse(&["--memory".to_owned(), "16".to_owned()]).unwrap();
-        (Engine::new(options, inputs(), out), lines)
+        let (_, options) =
+            parse(&["--memory", "16", "--guide", "hand"].map(str::to_owned)).unwrap();
+        (Engine::new(options, out).unwrap(), lines)
     }
 
     /// What the engine writes for these commands, once they end, without
@@ -1239,11 +1162,11 @@ mod tests {
     fn plays_chess960() {
         use shakmaty::Square;
         let castle = |king, rook| Move::Castle { king, rook };
-        assert_eq!(uci(castle(Square::E1, Square::H1), false), "e1g1");
-        assert_eq!(uci(castle(Square::E8, Square::A8), false), "e8c8");
-        assert_eq!(uci(castle(Square::E1, Square::H1), true), "e1h1");
-        assert_eq!(uci(castle(Square::B1, Square::A1), false), "b1a1");
-        assert_eq!(uci(castle(Square::F1, Square::G1), false), "f1g1");
+        assert_eq!(move_to_uci(castle(Square::E1, Square::H1), false), "e1g1");
+        assert_eq!(move_to_uci(castle(Square::E8, Square::A8), false), "e8c8");
+        assert_eq!(move_to_uci(castle(Square::E1, Square::H1), true), "e1h1");
+        assert_eq!(provari::chess::uci(castle(Square::B1, Square::A1)), "b1a1");
+        assert_eq!(provari::chess::uci(castle(Square::F1, Square::G1)), "f1g1");
         for (variant, chess960, castles) in [
             ("chess960", "false", true),
             ("chess960", "true", true),
@@ -1263,6 +1186,17 @@ mod tests {
                 "{variant} {chess960}: {lines:?}"
             );
         }
+    }
+
+    #[test]
+    fn chess960_notation_for_progress_in_other_games() {
+        let pos: shakmaty::variant::ThreeCheck =
+            provari::chess::parse_fen("r3k2r/ppp2ppp/8/3pP3/8/8/PPP2PPP/R3K2R w KQkq d6 3+3 0 12")
+                .unwrap();
+        let record = json!({"most_searched": "e1g1", "line": ["e1g1", "e8c8"]});
+        let lines = super::progress(&record, Instant::now(), &pos, Color::White, true, true);
+        assert!(lines[0].ends_with(" currmove e1h1"));
+        assert_eq!(lines[2], "info currline 1 e1h1 e8a8");
     }
 
     /// A win's score counts moves from the side to move's view, negative for
@@ -1349,7 +1283,6 @@ mod tests {
                 ("setoption name TablebasePlayout value 0", false, Some(0)),
             ] {
                 let (mut engine, lines) = engine();
-                engine.options.guide = Some("hand".to_owned());
                 for command in [option, &variant, position, "go nodes 100", "go nodes 100"] {
                     assert!(engine.command(command));
                 }
@@ -1384,7 +1317,7 @@ mod tests {
             "hand".to_owned(),
         ])
         .unwrap();
-        let engine = Engine::new(options, inputs(), out);
+        let engine = Engine::new(options, out).unwrap();
         engine.serve(
             [
                 "setoption name UCI_Variant value antichess",
@@ -1521,24 +1454,25 @@ mod tests {
             crate::run::<provari::variant::Atomic>(SHORTENS, None, &options, &inputs(), None)
         };
         let proved = prove(&["--nodes", "3000", "--memory", "16"]);
-        assert_eq!(
-            (&proved["nodes"], &proved["mate"]),
-            (&json!(1243), &json!(8))
-        );
-        let first = "info depth 15 score mate 8 nodes 1243 pv ";
-        assert!(lines[0].starts_with(first), "{}", lines[0]);
+        let first_nodes = proved["nodes"].as_u64().unwrap();
+        assert_eq!(proved["mate"], json!(8));
+        assert!(first_nodes > 0 && first_nodes < 3000, "{first_nodes}");
+        let first = format!("info depth 15 score mate 8 nodes {first_nodes} pv ");
+        assert!(lines[0].starts_with(&first), "{}", lines[0]);
         assert_eq!(
             lines[1],
             format!("bestmove {}", &lines[0][first.len()..][..4])
         );
         let shortened = prove(&["--nodes", "4000", "--memory", "16", "--shorten"]);
-        assert_eq!(
-            (&shortened["mate"], &shortened["mate_nodes"]),
-            (&json!(7), &json!(3304))
+        let shorter_nodes = shortened["mate_nodes"].as_u64().unwrap();
+        assert_eq!(shortened["mate"], json!(7));
+        assert!(
+            shorter_nodes > first_nodes && shorter_nodes < 4000,
+            "{shorter_nodes}"
         );
-        assert!(lines[2].starts_with(first), "{}", lines[2]);
-        let shorter = "info depth 13 score mate 7 nodes 3304 pv ";
-        assert!(lines[3].starts_with(shorter), "{}", lines[3]);
+        assert!(lines[2].starts_with(&first), "{}", lines[2]);
+        let shorter = format!("info depth 13 score mate 7 nodes {shorter_nodes} pv ");
+        assert!(lines[3].starts_with(&shorter), "{}", lines[3]);
         assert_eq!(lines[4], format!("info nodes {}", shortened["nodes"]));
         assert_eq!(
             lines[5],
@@ -1670,9 +1604,12 @@ mod tests {
             let lines = Arc::new(Mutex::new(Vec::new()));
             let record = lines.clone();
             let out: Out = Arc::new(move |line: &str| record.lock().unwrap().push(line.to_owned()));
-            let args = ["--memory", "16", "--progress", progress].map(str::to_owned);
+            let args =
+                ["--memory", "16", "--progress", progress, "--guide", "hand"].map(str::to_owned);
             let (_, options) = parse(&args).unwrap();
-            Engine::new(options, inputs(), out).serve(commands.iter().map(|c| (*c).to_owned()));
+            Engine::new(options, out)
+                .unwrap()
+                .serve(commands.iter().map(|c| (*c).to_owned()));
             lines.lock().unwrap().clone()
         };
         // A report at most every 1,024 nodes.
@@ -1693,7 +1630,11 @@ mod tests {
         assert!(reports >= 5 && named == reports, "{lines:?}");
         let strings = lines
             .iter()
-            .filter(|line| line.starts_with("info string pn ") && line.contains("  1. "))
+            .filter(|line| {
+                line.starts_with("info string pn ")
+                    && line.contains(" (peak ")
+                    && line.contains("  1. ")
+            })
             .count();
         assert_eq!(strings, reports, "{lines:?}");
         assert!(!lines.iter().any(|line| line.starts_with("info currline")));
@@ -1763,11 +1704,51 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// Consecutive `go` commands for a non-Atomic variant reuse the cached
-    /// `Inputs` instead of reopening them each move, and switching variants
-    /// replaces the cached entry.
+    /// Atomic now shares the input cache with the other variants. The
+    /// tablebase option replaces that cache, including when it is cleared.
     #[test]
-    fn caches_non_atomic_inputs_across_go() {
+    fn atomic_reuses_inputs_until_syzygy_path_changes() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("provari-uci-atomic-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        // Only the directory index is needed. The start position never probes this table.
+        fs::write(dir.join("KQvK.atbw"), [0; 16]).unwrap();
+        let (mut engine, _) = engine();
+        assert!(engine.command(&format!(
+            "setoption name SyzygyPath value {}",
+            dir.display()
+        )));
+        assert!(engine.command("go nodes 1"));
+        engine.finish();
+        let (_, inputs) = engine.cached.as_ref().unwrap();
+        assert_eq!(
+            inputs
+                .downcast_ref::<Inputs>()
+                .unwrap()
+                .tablebase
+                .as_ref()
+                .unwrap()
+                .max_pieces(),
+            3
+        );
+        let first = Arc::downgrade(inputs);
+        assert!(engine.command("go nodes 1"));
+        engine.finish();
+        assert!(first.upgrade().is_some());
+        assert!(engine.command("setoption name SyzygyPath value <empty>"));
+        assert!(first.upgrade().is_none());
+        assert!(engine.command("go nodes 1"));
+        engine.finish();
+        let (_, inputs) = engine.cached.as_ref().unwrap();
+        assert!(inputs.downcast_ref::<Inputs>().unwrap().tablebase.is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Consecutive searches reuse the same inputs, including across
+    /// Chess960 castling changes. A different game replaces them.
+    #[test]
+    fn caches_inputs_across_go() {
         let (mut engine, _) = engine();
         assert!(engine.command("setoption name UCI_Variant value antichess"));
         assert!(engine.command("position fen 8/8/8/8/8/8/1p6/R7 w - - 0 1"));

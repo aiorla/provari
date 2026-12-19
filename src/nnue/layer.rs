@@ -49,6 +49,7 @@ impl Transformed {
     /// Lists the nonzero chunks of a network with `H` first-layer values a
     /// side (so each side's active outputs sit in the first `H / 2` bytes of
     /// its 512-byte half, with the rest zero).
+    #[cfg(any(test, not(target_arch = "aarch64")))]
     pub(super) fn list_half<const H: usize>(&mut self) {
         const { assert!(H.is_multiple_of(64) && H <= LAYER) };
         #[cfg(target_arch = "aarch64")]
@@ -85,7 +86,7 @@ impl Transformed {
 
     /// `list_half` with NEON, 32 outputs at a time: their eight chunks'
     /// nonzero bits looked up as indices.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(test, target_arch = "aarch64"))]
     fn list_neon<const H: usize>(&mut self) {
         use std::arch::aarch64::{
             vadd_u16, vaddvq_u32, vandq_u32, vdup_n_u16, vld1_u16, vld1q_u8, vld1q_u32, vorrq_u32,

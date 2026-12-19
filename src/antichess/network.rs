@@ -31,8 +31,8 @@ use shakmaty::{Bitboard, Board, Color, Role, Square, attacks};
 
 use crate::chess::position::{Anti, Position, code as square_code, side as pos_side};
 use crate::nnue::{
-    Dense, List, PRUNED, Transformed, VERSION, change_and_transform, change_rows, changed_squares,
-    pairs, squares, transform_single,
+    Dense, List, PRUNED, Transformed, VERSION, change_rows, changed_squares, pairs, squares,
+    transform_single,
 };
 
 /// The first layer's values a side in unpruned varifish Antichess networks.
@@ -369,6 +369,7 @@ impl<const H: usize> Acc<H> {
     }
 }
 
+#[cfg(test)]
 impl AccKind {
     fn pieces(&self) -> &Pieces {
         match self {
@@ -382,7 +383,7 @@ impl AccKind {
 
 impl Accumulator {
     /// Whether this first layer was computed from `pos`'s board.
-    #[cfg(any(feature = "antichess", test))]
+    #[cfg(test)]
     pub(crate) fn matches(&self, pos: &Position<Anti>) -> bool {
         self.0.pieces().codes == pos.squares
     }
@@ -390,24 +391,22 @@ impl Accumulator {
 
 /// Computes the removed and added first-layer rows (attacks, pawn pairs,
 /// and piece-squares) between `before` and the child board described by
-/// `after_codes`/`after_pawns`/`after_occupied`. When `out_attacks` is
-/// `Some`, copies and updates per-square attack bitboards into it.
+/// `after_codes`/`after_pawns`/`after_occupied`, updating per-square attack
+/// bitboards into `out_attacks`.
 #[inline(always)]
 fn diff_rows(
     before: &Pieces,
     after_codes: &[u8; 64],
     after_pawns: (u64, u64),
     after_occupied: u64,
-    mut out_attacks: Option<&mut [u64; 64]>,
+    out_attacks: &mut [u64; 64],
     removed: &mut [List; 2],
     added: &mut [List; 2],
 ) {
     let changed = changed_squares(&before.codes, after_codes);
     let (old, new) = (before.occupied, after_occupied);
     let tables = tables();
-    if let Some(attacks) = out_attacks.as_deref_mut() {
-        *attacks = before.attacks;
-    }
+    *out_attacks = before.attacks;
     let occ_changed = old ^ new;
     let same_occ_changed = changed & !occ_changed;
     let recompute = changed
@@ -419,9 +418,7 @@ fn diff_rows(
     for from in squares(recompute) {
         let was = before.attacks[from];
         let is = attacked_by(after_codes[from], from, new);
-        if let Some(attacks) = out_attacks.as_deref_mut() {
-            attacks[from] = is;
-        }
+        out_attacks[from] = is;
         // An attack stays if neither of its squares changed.
         let stays = if changed >> from & 1 != 0 {
             0
@@ -643,7 +640,7 @@ impl<const H: usize> Inner<H> {
             &out.pieces.codes,
             after_pawns,
             after_occupied,
-            Some(&mut out.pieces.attacks),
+            &mut out.pieces.attacks,
             &mut removed,
             &mut added,
         );
@@ -666,33 +663,6 @@ impl<const H: usize> Inner<H> {
         let us = seen_of(turn);
         let them = us ^ 1;
         transform_single([&acc.values[us], &acc.values[them]], out);
-    }
-
-    /// Applies precomputed row diffs from `acc` directly into `transformed`
-    /// and runs the dense layers without building a child `Accumulator` or
-    /// scratch buffer.
-    fn apply_and_eval(
-        &self,
-        acc: &Acc<H>,
-        turn: Color,
-        stack: usize,
-        removed: &[List; 2],
-        added: &[List; 2],
-        transformed: &mut Transformed,
-    ) -> i32 {
-        let us = seen_of(turn);
-        let them = us ^ 1;
-        // SAFETY: every row lies below `ATTACKS + PAIRS + BLOCKS * BLOCK`.
-        unsafe {
-            change_and_transform(
-                &self.weights,
-                [&acc.values[us], &acc.values[them]],
-                [removed[us].as_slice(), removed[them].as_slice()],
-                [added[us].as_slice(), added[them].as_slice()],
-                transformed,
-            );
-        }
-        self.dense.output(stack, transformed)
     }
 
     fn stack_of(acc: &Acc<H>, turn: Color) -> usize {
@@ -889,53 +859,6 @@ impl Network {
         transformed
     }
 
-    /// Evaluates `child` directly from `parent`'s accumulator without building
-    /// a child `Accumulator` (no `Pieces`, `attacks`, or scratch buffer copy).
-    pub(crate) fn evaluate_child(
-        &self,
-        parent: &Accumulator,
-        child: &Position<Anti>,
-        transformed: &mut Transformed,
-    ) -> i32 {
-        let mut removed = [List::new(), List::new()];
-        let mut added = [List::new(), List::new()];
-        let child_pawns = child.roles[Role::Pawn as usize].0;
-        let pawns_after = (
-            child_pawns & child.colors[pos_side(Color::White)].0,
-            child_pawns & child.colors[pos_side(Color::Black)].0,
-        );
-        diff_rows(
-            parent.0.pieces(),
-            &child.squares,
-            pawns_after,
-            child.occupied.0,
-            None,
-            &mut removed,
-            &mut added,
-        );
-        let (us, them) = (pos_side(child.turn), pos_side(!child.turn));
-        let count = |side: usize| child.colors[side].0.count_ones() as usize;
-        let has_pawns = |side: usize| (child_pawns & child.colors[side].0) != 0;
-        let stack = (band(count(us)) * 6 + band(count(them))) * 4
-            + 2 * usize::from(has_pawns(us))
-            + usize::from(has_pawns(them));
-        match (&self.0, &parent.0) {
-            (Kind::Whole(net), AccKind::Whole(acc)) => {
-                net.apply_and_eval(acc, child.turn, stack, &removed, &added, transformed)
-            }
-            (Kind::Half(net), AccKind::Half(acc)) => {
-                net.apply_and_eval(acc, child.turn, stack, &removed, &added, transformed)
-            }
-            (Kind::ThreeEighths(net), AccKind::ThreeEighths(acc)) => {
-                net.apply_and_eval(acc, child.turn, stack, &removed, &added, transformed)
-            }
-            (Kind::Quarter(net), AccKind::Quarter(acc)) => {
-                net.apply_and_eval(acc, child.turn, stack, &removed, &added, transformed)
-            }
-            _ => unreachable!("an accumulator of this network's width"),
-        }
-    }
-
     /// The evaluation for the side to move, from its first layer, reusing
     /// `transformed`, in varifish's units.
     pub(crate) fn evaluate_into(
@@ -1108,10 +1031,6 @@ pub(crate) mod tests {
             let value = network.evaluate_for(&updated, pos.turn());
             assert_eq!(value, evaluate(pos));
             assert_eq!(
-                network.evaluate_child(&parent_pos, &child_pos, &mut transformed),
-                value
-            );
-            assert_eq!(
                 network.evaluate_into(&scratch, child_pos.turn(), &mut transformed),
                 value
             );
@@ -1176,22 +1095,15 @@ pub(crate) mod tests {
                 checked += 1;
                 let before_pos = Position::<Anti>::of(before);
                 let child_pos = Position::<Anti>::of(pos);
-                let whole_parent = whole.refresh_position(&before_pos);
                 let whole_acc = whole.refresh_position(&child_pos);
                 let whole_layer = whole.layer_for(&whole_acc, pos.turn()).values;
-                assert_eq!(
-                    whole.evaluate_child(&whole_parent, &child_pos, &mut transformed),
-                    whole.evaluate_for(&whole_acc, child_pos.turn()),
-                );
 
                 let parent_acc = pruned.refresh_position(&before_pos);
                 pruned.update_position(&parent_acc, &child_pos, &mut scratch);
                 let fresh_acc = pruned.refresh_position(&child_pos);
                 assert!(same_accumulator(&scratch, &fresh_acc));
 
-                let direct = pruned.evaluate_child(&parent_acc, &child_pos, &mut transformed);
                 let value = pruned.evaluate_into(&scratch, child_pos.turn(), &mut transformed);
-                assert_eq!(direct, value);
                 assert_eq!(value, pruned.evaluate_for(&fresh_acc, child_pos.turn()));
                 let kept_len = keep.len();
                 for (place, &output) in keep.iter().enumerate() {

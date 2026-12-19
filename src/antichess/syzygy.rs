@@ -20,6 +20,17 @@ impl Syzygy {
         }
         crate::lines::Verdicts::verdict(self, pos)
     }
+
+    pub fn proof_verdict_pos(
+        &self,
+        pos: &crate::chess::position::Position<crate::chess::position::Anti>,
+    ) -> Option<bool> {
+        if pos.pieces() > self.proof_pieces || pos.halfmoves() != 0 {
+            return None;
+        }
+        let anti = pos.to_antichess()?;
+        self.proof_verdict(&anti)
+    }
 }
 
 /// Default minimum attacker moves left at which Syzygy tables are probed on

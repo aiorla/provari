@@ -39,11 +39,14 @@ directory or next to the program, where `fetch.sh` puts them (`fetch.sh [DIR
 adds support for Tolius's 2–4 piece depth-to-win `.an0` tables via
 `--tablebases` (and the `serve` / `unpack-tables` commands).
 
-Chess960 is chess but for castling, from the king's and its rook's own
-squares: its FEN writes the rights as X-FEN or Shredder-FEN does (`HAha`
-for the rooks' files), and its proofs keep the FEN as their root. Chess
-and the other games castle only with the king on the e-file and the rooks
-in the corners, and drop any other rights a FEN gives.
+In Chess960 the king and rook castle from their own starting squares.
+The root FEN in a proof keeps the castling rights in X-FEN or Shredder-FEN
+notation (`HAha` for the rooks' files). Other games drop any castling
+rights that require a king off the e-file or a rook outside a corner.
+
+In Chess960, UCI writes castling as the king's move to its rook's square,
+including in JSON progress lines. With a king on e1 and a rook on h1,
+kingside castling is `e1h1` in Chess960 and `e1g1` in standard chess.
 
 ## Proving a position
 
@@ -63,18 +66,17 @@ was on, the hardest it met. If the game is already over, it says how it ended.
 If something goes wrong, such as a bad FEN or a proof it cannot write, it says
 what on standard error and exits with 2.
 
-While it searches on a terminal, a status line, rewritten every second, shows
-how it is going:
+On a terminal, provari updates the status line every second.
 
 ```
-  4 s   836k nodes   181k/s  pn 2.1k, closing in    1. d6 (3 left) Bg7 2. dxc7 (1 left) d5
+  4 s   836k nodes   181k/s  pn 2.1k (peak 7.4k)    1. d6 (3 left) Bg7 2. dxc7 (1 left) d5
 ```
 
-the time, the nodes searched and their speed, the proof number (`pn`, how
-much work the search reckons a proof still needs), and the line it is on, with
-the defences not yet beaten after each attacker move. The proof number shows
-its peak, `pn 7.1k (peak 7.4k)`, until it falls below half of it: then
-`closing in`, a sign that a proof may be near, though no promise.
+After the elapsed time, nodes searched and nodes per second come the root's
+proof number (`pn`) and the highest value reported in this search pass
+(`peak`). The search uses proof numbers to choose which moves to explore.
+They can rise or fall and do not tell you how much time remains. The line
+shows how many defences are still open after each attacker move.
 
 With `--json`, for programs, it prints a line of JSON instead: whether it
 `found` a win, the win's length in moves (`mate`), the nodes searched, the
@@ -97,6 +99,8 @@ without `--progress` a search keeps none.
 | `--attacker white\|black` | the side to move | Whose win to prove. |
 | `--most N` | none | Only wins in at most N moves (with `--tablebase-wins`, a tablebase win counts where reached). |
 | `--shorten` | off | After a win, looks for shorter ones within the budget. |
+| `--checkpoint PATH` | none | Save progress to `PATH` when `prove` stops unfinished and resume from it later. |
+| `--checkpoint-every S` | none | Also save a checkpoint every S seconds while running (requires `--checkpoint`). |
 | `--tablebases DIR` | none | Syzygy WDL/DTZ tables (`.rtbw`/`.rtbz`, `.atbw`/`.atbz`, `.gtbw`/`.stbw`/`.gtbz`/`.stbz`, plus Tolius `.an0` with `--features antichess-tablebases`), separated by `:` (`;` on Windows). |
 | `--tablebase-wins` | off | Allow lines to end at tablebase wins. A proof that uses such an ending needs the tables to check it. |
 | `--tablebase-playout M` | `auto` | For searches without a move bound, `auto` tries DTZ-guided play at the root and in selected small endings. Set a piece-count cap `N` or use `0` to disable playout while keeping refutations and bounds. |
@@ -109,6 +113,52 @@ without `--progress` a search keeps none.
 | `--guide model\|network\|hand\|none` | the strongest available | What guides the search. |
 | `--model FILE`, `--network FILE` | the game's own, by name in the working directory or next to the program | Another model or network. Atomic's network is one of varifish's (SFNNv20) pruned for provari, from provari's `networks` release, and a model is fitted to one network; another game's network is varifish's for it, from varifish's `networks` release. `data/networks.txt` names each game's, and `fetch.sh` downloads them; a search without its own says where to download it and searches without it (with the hand-crafted guide in Atomic). |
 | `--seed S` | 0 | Varies the search, deterministically. |
+
+### Pausing and resuming
+
+Pass `--checkpoint FILE` to `provari prove` to save the search's full state
+(table, proofs, move history, and Atomic's probe cache) whenever a search
+stops before finishing — whether from `--seconds`, `--nodes`, full proofs,
+`Ctrl+C`/`SIGTERM`, or while shortening (`--shorten`). Add
+`--checkpoint-every S` to also write periodic checkpoints every `S` seconds
+during long runs. Each write streams compressed data with a SHA-256 trailer
+into a sibling temporary file and atomically renames it into place, so a crash
+mid-write leaves any previous checkpoint intact.
+
+With `--checkpoint`, the first `Ctrl+C` or `SIGTERM` unwinds the search
+cleanly, saves the checkpoint, and exits with status 0 (`"paused": true` in
+`--json`); a second signal terminates immediately. If a `--shorten` run stops
+after finding a win, `--proofs` still receives the best proof found so far and
+the checkpoint records the shortening state so resuming continues from the
+next shorter bound.
+
+To resume, repeat the command or use the short form:
+
+```sh
+provari prove --checkpoint run.ckpt --seconds 3600 --proofs win.pvr
+```
+
+When the FEN is omitted on resume, provari infers `--variant`, the root FEN,
+`--attacker`, `--most`, and `--shorten` (including any in-progress shortening
+state) from the checkpoint. `--seconds` and `--nodes` budget the additional
+work of the new invocation; `--json` reports cumulative `nodes` and `ms`
+alongside `"resumed": true`, `session_nodes`, and `session_ms`.
+
+- **Threads and bounds**: `--threads` can change freely between runs (single-
+  and multi-threaded tables convert on load). Switching between bounded
+  (`--most`) and unbounded search keeps stored proofs and skips incompatible
+  table entries, except that an unbounded checkpoint that already dropped
+  short proofs cannot resume under `--most`.
+- **Memory**: Resuming keeps the saved table size and refuses a `--memory`
+  smaller than the checkpoint. When the saved proofs table is at least 160 MB,
+  passing a larger `--memory` grows it losslessly, allowing a `proofs_full`
+  checkpoint to continue with more memory.
+- **Compatibility**: Checkpoints are ephemeral scratch files tied to the
+  current `provari` version (unlike archival `.pvr` proofs). Resuming also
+  requires matching variant, root position, attacker, and `--tablebase-wins`
+  mode, the same Syzygy WDL tablebase set when `--tablebase-wins` was used,
+  and Tolius `.an0` tables if an Antichess checkpoint used them. Use distinct
+  paths for `--checkpoint` and `--proofs`.
 
 ## Searching many positions
 
@@ -194,8 +244,18 @@ supply those tables for refinement. Check the refined proof like any other.
 `provari uci` makes provari an engine for chess GUIs, of the game that
 `UCI_Variant` names: `atomic`, `chess`, `chess960`, `3check`,
 `crazyhouse` or `antichess`, chess with `UCI_Chess960` on being Chess960,
-as GUIs ask for it. `--variant V` sets its first game, and `--network FILE` guides
-that game alone; every other game takes its own network, as `prove` does.
+as GUIs ask for it. `--variant V` sets the initial game. A custom network
+(`--network FILE`) guides that game alone, with chess's network also used
+for Chess960. Other games take their own defaults, as `prove` does.
+
+You can install just the files for the games you play. The first `go` loads
+the selected game's guide, which counts against that search's time limit.
+Consecutive searches reuse the same files. If a default file is missing,
+provari warns and searches without it where possible. If a guide cannot
+load, for example when an Atomic model needs a missing network, provari
+reports why in an `info string`, sends `bestmove 0000` and stays available
+for other games.
+
 Each `go` searches for a win as `provari prove` does, limited by `mate N`, `nodes`,
 `movetime` or the clock, or with `infinite` until `stop`. A win is reported
 as a mate (`score mate N`), or as a tablebase win (`score cp`, 20000 less the
@@ -203,9 +263,10 @@ line's plies) when its lines may end in the tablebases, which under `mate N`
 they never do: that search plays tablebase wins out. Without a win the
 best move is `0000`, and an `info string` says why. While it searches, every
 second (`--progress S`), it sends the time, the nodes, their speed, how full
-its memory is, and the root move it has searched most (`currmove`); then the
-proof number and the line as `provari prove` shows them, in an
-`info string`; and with `UCI_ShowCurrLine`, the line itself (`currline`).
+its memory is, and the root move it has searched most (`currmove`). An
+`info string` gives the proof number, its peak and the line as `provari prove`
+shows them. With `UCI_ShowCurrLine` it also sends the line in UCI notation
+(`currline`).
 
 | Option | Default | What it does |
 |---|---|---|
@@ -246,8 +307,8 @@ Atomic by default) and the files the build gives it:
 ```sh
 web/build.sh --network atomic=data/network-3d76258c556c.nnue \
     --model data/model-51be8f472304.json --tablebases DIR \
-    --network chess=data/chess-6abd563d6cfa.nnue \
-    --network chess960=data/chess-6abd563d6cfa.nnue \
+    --network chess=data/chess-f12a5c2e781c.nnue \
+    --network chess960=data/chess-f12a5c2e781c.nnue \
     --network 3check=data/3check-ae396b7e8123.nnue \
     --network crazyhouse=data/crazyhouse-b39a7a9b9831.nnue \
     --network antichess=data/antichess-f0223e0d8dbd.nnue \
@@ -269,6 +330,7 @@ browsers allow only on a cross-origin isolated page (served with
 `Cross-Origin-Opener-Policy: same-origin` and
 `Cross-Origin-Embedder-Policy: require-corp`). The build needs clang for
 zstd's C code, `rustup target add wasm32-wasip1-threads` and
-`rustup component add llvm-tools`. `node web/compare.mjs` checks the browser
-build against the native one for every game it has, with the worker running
-in Node (`web/node.mjs`).
+`rustup component add llvm-tools`. `node web/compare.mjs` checks that the
+manifest lists the same games as the native engine's `UCI_Variant`, then
+compares the browser and native builds for each game, with the worker
+running in Node (`web/node.mjs`).

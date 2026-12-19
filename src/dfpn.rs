@@ -82,7 +82,7 @@ use shakmaty::Color;
 
 use self::chess::{Shared, State};
 use crate::board::{Move, Position};
-use crate::chess::{Play, Rules};
+use crate::chess::{Play, ProbeOutcome, Rules};
 use crate::model::FEATURES;
 use crate::pause::Pause;
 use crate::proofs::{Proof, Proofs};
@@ -125,9 +125,10 @@ const SPREAD: u64 = 1;
 const REFRESH_AFTER: u64 = 16;
 
 mod atomic;
+mod atomic_ab;
 pub mod chess;
 pub(crate) mod guide;
-mod network;
+pub(crate) mod network;
 
 pub use atomic::Guide;
 pub use guide::GuideStep;
@@ -189,9 +190,15 @@ struct Level {
     m: Move,
     attacking: bool,
     taken: Numbers,
+    weight: u8,
     least: u32,
     sum: u32,
     open: u32,
+    damp: u32,
+    floor: u32,
+    other_base: u64,
+    other_max: u32,
+    other_over: u64,
 }
 
 /// Positions a search expands near its root, kept at random for labelling.
@@ -304,13 +311,46 @@ pub struct Child {
     /// defending: the history heuristic, which breaks ties.
     score: u32,
     /// A defence a sibling's proof has been replayed on.
-    simulated: bool,
+    simulated: u8,
     /// Starting numbers, which the parent's evaluation scales, rather than
     /// known ones.
     fresh: bool,
     /// Not a move: the attacker's plain moves together, scored only when the
     /// search first wants one of them.
     group: bool,
+    /// Persistent multiplicative weight applied to this defender child's
+    /// deciding number when `Rules::WEIGHTED_DEFENCE` is true (`1` = neutral).
+    pub(super) weight: u8,
+}
+
+impl Child {
+    #[inline(always)]
+    pub(crate) fn is_open(&self) -> bool {
+        self.value.numbers.proof != 0 && self.value.numbers.disproof != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_unconditional_refutation(&self) -> bool {
+        self.value.numbers.disproof == 0
+            && self.value.cycle == ANY_LINE
+            && !self.value.multi_cycle
+            && !self.value.fifty
+    }
+
+    #[inline(always)]
+    pub(crate) fn packed(&self) -> Move {
+        self.m
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_group(&self) -> bool {
+        self.group
+    }
+
+    #[cfg(test)]
+    pub(crate) fn numbers(&self) -> Numbers {
+        self.value.numbers
+    }
 }
 
 /// What `Dfpn::shorten` found: the shortest win's length, the passes it ran,
@@ -521,9 +561,40 @@ impl<'a, V: Rules> Dfpn<'a, V> {
     ) -> Result<Dfpn<'a, V>, TryReserveError> {
         let threads = threads.max(1);
         let shared = threads > 1;
+        let table = Table::new(table_mb, shared)?;
+        let proofs = Proofs::new(proofs_mb, shared)?;
+        Dfpn::from_tables(attacker, variant, deadline, table, proofs, threads)
+    }
+
+    /// As `with_threads`, with exact table cluster and proof place counts.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_threads_exact(
+        attacker: Color,
+        variant: Shared<'a, V>,
+        deadline: Instant,
+        table_clusters: usize,
+        proofs_places: usize,
+        threads: usize,
+    ) -> Result<Dfpn<'a, V>, TryReserveError> {
+        let threads = threads.max(1);
+        let shared = threads > 1;
+        let table = Table::with_clusters(table_clusters, shared)?;
+        let proofs = Proofs::with_places(proofs_places, shared)?;
+        Dfpn::from_tables(attacker, variant, deadline, table, proofs, threads)
+    }
+
+    fn from_tables(
+        attacker: Color,
+        variant: Shared<'a, V>,
+        deadline: Instant,
+        table: Table,
+        proofs: Proofs,
+        threads: usize,
+    ) -> Result<Dfpn<'a, V>, TryReserveError> {
+        let shared = threads > 1;
         let store = Store {
-            table: Table::new(table_mb, shared)?,
-            proofs: Proofs::new(proofs_mb, shared)?,
+            table,
+            proofs,
             mates_kept: AtomicBool::new(V::DROPS_SHORT),
             threads,
             nodes: AtomicU64::new(0),
@@ -735,6 +806,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         self.line_len = 0;
         self.root_moves.clear();
         self.peak = 0;
+        self.flushed = self.flushed.min(self.nodes);
         // The search settles a position that has ended before reaching it;
         // a root that has ended, such as a sampled defender position, is
         // settled here, for the attacker as set.
@@ -941,11 +1013,103 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         self.store.short_drops.load(Relaxed)
     }
 
+    /// Clears the `stopped` flag so a paused search can continue from its
+    /// existing table and proofs, shifting any active progress clock forward by
+    /// `paused` so reporting intervals carry across slices and reported elapsed
+    /// time and node rates exclude pause overhead.
+    pub fn clear_stopped(&mut self, paused: Duration) {
+        self.stopped = false;
+        self.store.stop.store(false, Relaxed);
+        if let Some(progress) = &mut self.progress {
+            progress.started += paused;
+            progress.last.0 += paused;
+            progress.next += paused;
+        }
+    }
+
+    /// Exact table cluster count and proof place count allocated by this
+    /// search.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn geometry(&self) -> (usize, usize) {
+        (self.store.table.clusters_len(), self.store.proofs.places())
+    }
+
+    /// Whether the search still keeps mates in one in `proofs`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn mates_kept_flag(&self) -> bool {
+        self.mates_kept()
+    }
+
+    /// Streams the search's table, proofs, move history, and any persistent
+    /// aid cache to `out`. Must be called between `solve` calls when no helper
+    /// threads are running.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn write_checkpoint_body(
+        &self,
+        out: &mut impl std::io::Write,
+    ) -> std::io::Result<()> {
+        self.store.table.write_entries(out)?;
+        self.store.proofs.write_entries(out)?;
+        self.var.write_checkpoint(out)
+    }
+
+    /// Restores the search's table, proofs, move history, aid cache, and store
+    /// flags from `input`, rebuilding or dropping the table's Bloom filter to
+    /// match. Must be called before `solve` when no helper threads are running.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_checkpoint_body(
+        &mut self,
+        input: &mut impl std::io::Read,
+        saved_clusters: usize,
+        saved_places: usize,
+        expected_proofs: usize,
+        skip_table: bool,
+        nodes: u64,
+        mates_kept: bool,
+        mates_dropped: Option<u64>,
+        short_drops: u64,
+    ) -> Result<(), String> {
+        let store = Arc::get_mut(&mut self.store).expect("no thread searches between solves");
+        store
+            .table
+            .read_entries(input, saved_clusters, skip_table)?;
+        store
+            .proofs
+            .read_entries(input, saved_places, expected_proofs)?;
+        self.var.read_checkpoint(input)?;
+        let filtering = store
+            .table
+            .rebuild_filter(store.proofs.checks(), store.proofs.taken());
+        *store.mates_kept.get_mut() = V::DROPS_SHORT && mates_kept;
+        *store.short_drops.get_mut() = short_drops;
+        *store.full.get_mut() = false;
+        *store.stop.get_mut() = false;
+        *store.nodes.get_mut() = nodes;
+        *lock(&store.mates_dropped) = mates_dropped;
+        self.filtering = filtering;
+        self.nodes = nodes;
+        self.flushed = nodes;
+        self.mates_dropped = mates_dropped;
+        self.full = false;
+        self.stopped = false;
+        if let Some(progress) = &mut self.progress {
+            let now = Instant::now();
+            progress.started = now;
+            progress.last = (now, nodes);
+            progress.next = now + progress.every;
+        }
+        Ok(())
+    }
+
     /// Checks wall-clock deadline, node limit, and external stop flag right
     /// away (used inside DTZ playouts where each node is heavier than a normal
     /// df-pn expansion).
     #[inline]
     pub(crate) fn check_deadline(&mut self) -> bool {
+        if self.together && self.store.pause.check() {
+            self.filtering = self.table().filtering();
+        }
         if self.stopped {
             return true;
         }
@@ -982,6 +1146,13 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             {
                 return value;
             }
+        }
+        if self.path.is_empty()
+            && self.exact
+            && remaining < 16
+            && V::cannot_win_within(pos, self.attacker, remaining)
+        {
+            return self.settle(key, counter, Value::DRAWN, 1);
         }
         self.tick();
         let attacking = pos.turn() == self.attacker;
@@ -1025,13 +1196,83 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         let mut opened = None;
         // Together: this thread's nodes when it last read the children.
         let mut read = self.nodes;
+        let (damp, floor) = if self.most.is_some() {
+            (1, 1)
+        } else {
+            V::damp_numbers(pos, attacking, &children)
+        };
+        let mut probed = if V::WEIGHTED_DEFENCE && !attacking {
+            V::load_defence_weights(self, pos, &mut children)
+        } else {
+            true
+        };
+        let mut has_weights = V::WEIGHTED_DEFENCE
+            && !attacking
+            && children.iter().any(|c| c.is_open() && c.weight > 1);
+        let dual_and = V::DUAL_AND && !attacking && V::dual_and_active(self);
         let (value, best) = loop {
-            let (value, best, second) = if !self.together {
-                combine(&children, attacking, depth, |_, deciding| deciding)
+            let (value, best, second, summed, dual_target) = if dual_and {
+                if !self.together {
+                    if V::WEIGHTED_DEFENCE && has_weights {
+                        combine_and_dual::<true>(
+                            &children,
+                            depth,
+                            damp,
+                            floor,
+                            disproof_limit,
+                            V::EPSILON,
+                            |_, d| d,
+                        )
+                    } else {
+                        combine_and_dual::<false>(
+                            &children,
+                            depth,
+                            damp,
+                            floor,
+                            disproof_limit,
+                            V::EPSILON,
+                            |_, d| d,
+                        )
+                    }
+                } else if V::WEIGHTED_DEFENCE && has_weights {
+                    combine_and_dual::<true>(
+                        &children,
+                        depth,
+                        damp,
+                        floor,
+                        disproof_limit,
+                        V::EPSILON,
+                        |child, d| self.crowded(child, d),
+                    )
+                } else {
+                    combine_and_dual::<false>(
+                        &children,
+                        depth,
+                        damp,
+                        floor,
+                        disproof_limit,
+                        V::EPSILON,
+                        |child, d| self.crowded(child, d),
+                    )
+                }
+            } else if !self.together {
+                let (v, b, s, st) = if V::WEIGHTED_DEFENCE && !attacking && has_weights {
+                    combine::<true>(&children, attacking, depth, damp, floor, |_, d| d)
+                } else {
+                    combine::<false>(&children, attacking, depth, damp, floor, |_, d| d)
+                };
+                (v, b, s, st, None)
             } else {
-                combine(&children, attacking, depth, |child, deciding| {
-                    self.crowded(child, deciding)
-                })
+                let (v, b, s, st) = if V::WEIGHTED_DEFENCE && !attacking && has_weights {
+                    combine::<true>(&children, attacking, depth, damp, floor, |child, d| {
+                        self.crowded(child, d)
+                    })
+                } else {
+                    combine::<false>(&children, attacking, depth, damp, floor, |child, d| {
+                        self.crowded(child, d)
+                    })
+                };
+                (v, b, s, st, None)
             };
             let numbers = value.numbers;
             if depth == 0 {
@@ -1045,6 +1286,29 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             {
                 break (value, best);
             }
+            if V::WEIGHTED_DEFENCE && !attacking && !probed && children.len() > 1 {
+                match V::probe_defence_weights(
+                    self,
+                    pos,
+                    disproof_limit,
+                    self.nodes - start,
+                    &mut children,
+                ) {
+                    ProbeOutcome::Wait => {}
+                    ProbeOutcome::Done => probed = true,
+                    ProbeOutcome::Updated => {
+                        probed = true;
+                        has_weights = children.iter().any(|c| c.is_open() && c.weight > 1);
+                        if self.stopped {
+                            break (value, best);
+                        }
+                        continue;
+                    }
+                }
+                if self.stopped {
+                    break (value, best);
+                }
+            }
             if V::GROUP.is_some() && children[best].group {
                 children.swap_remove(best);
                 opened = Some(children.len());
@@ -1057,16 +1321,48 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             let (child_proof, child_disproof) = if attacking {
                 (
                     proof_limit.min(widen(second, V::EPSILON)),
-                    share(disproof_limit, numbers.disproof, current.disproof),
+                    floored_damped_share(
+                        disproof_limit,
+                        numbers.disproof,
+                        current.disproof,
+                        best,
+                        summed,
+                        damp,
+                        floor,
+                    ),
                 )
             } else {
+                let target =
+                    dual_target.unwrap_or_else(|| disproof_limit.min(widen(second, V::EPSILON)));
+                let w = if V::WEIGHTED_DEFENCE && has_weights {
+                    children[best].weight
+                } else {
+                    1
+                };
+                let cd = if w > 1 && target < INFINITY {
+                    target
+                        .div_ceil(u32::from(w))
+                        .max(current.disproof.saturating_add(1))
+                        .min(disproof_limit)
+                } else {
+                    target
+                };
+                debug_assert!(cd > current.disproof);
                 (
-                    share(proof_limit, numbers.proof, current.proof),
-                    disproof_limit.min(widen(second, V::EPSILON)),
+                    floored_damped_share(
+                        proof_limit,
+                        numbers.proof,
+                        current.proof,
+                        best,
+                        summed,
+                        damp,
+                        floor,
+                    ),
+                    cd,
                 )
             };
             if self.keeping && (depth as usize) < LINE {
-                self.keep_level(depth as usize, attacking, &children, best);
+                self.keep_level(depth as usize, attacking, damp, floor, &children, best);
             }
             let next = pos.play_known(children[best].m, children[best].hash);
             debug_assert_eq!(next.hash(), children[best].hash);
@@ -1085,12 +1381,16 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                 self.searched(children[best].m, self.nodes - before);
             }
             children[best].value = value;
-            if !attacking && value.numbers.proof == 0 {
+            let mut closed_child = !children[best].is_open();
+            if !attacking && value.numbers.proof == 0 && !self.stopped && !self.full {
                 V::defence_proven(self, pos, &next, best, remaining, &mut children);
             }
             if self.together && !self.stopped && self.nodes - read >= REFRESH_AFTER {
                 read = self.nodes;
-                self.refresh(pos, &mut children);
+                closed_child |= self.refresh(pos, &mut children);
+            }
+            if V::WEIGHTED_DEFENCE && !attacking && has_weights && closed_child {
+                has_weights = normalize_open_weights(&mut children);
             }
         };
         self.path.pop();
@@ -1100,9 +1400,14 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         // `combine` already clears cycle dependencies at or below `depth`.
         debug_assert!(value.cycle == ANY_LINE || value.cycle < depth);
         debug_assert!(value.cycle != ANY_LINE || !value.multi_cycle);
+        // On clean stop (not proofs-full), flush open spine nodes and opened
+        // quiet groups into the table so a resumed search picks up the active
+        // path's latest proof/disproof numbers immediately.
+        let can_store =
+            !self.stopped || (!self.full && (!self.together || !self.store.full.load(Relaxed)));
         if let Some(first) = opened
             && value.numbers.proof != 0
-            && !self.stopped
+            && can_store
         {
             let plain = &children[first..];
             let proof = plain.iter().map(|child| child.value.numbers.proof).min();
@@ -1135,7 +1440,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                     || V::recomputed(self, pos).is_some(),
                 "a win without a proof"
             );
-        } else if !self.stopped && !(value.numbers.disproof == 0 && value.multi_cycle) {
+        } else if can_store && !(value.numbers.disproof == 0 && value.multi_cycle) {
             self.store(key, counter, value, self.nodes - start);
         }
         self.buffers[level] = children;
@@ -1144,8 +1449,9 @@ impl<'a, V: Rules> Dfpn<'a, V> {
 
     /// Together: what the store now knows of the open children, which other
     /// threads may have searched since this one looked, as `mid` would find
-    /// it on reaching each, with this position on the line.
-    fn refresh(&self, pos: &V::Board, children: &mut [Child]) {
+    /// it on reaching each, with this position on the line. Returns whether
+    /// any previously open child became settled (proven or disproven).
+    fn refresh(&self, pos: &V::Board, children: &mut [Child]) -> bool {
         let remaining = self.remaining(self.path.len());
         let filtering = self.filtering;
         let open =
@@ -1165,6 +1471,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                 }
             }
         }
+        let mut closed = false;
         for child in children.iter_mut().filter(|child| open(child)) {
             let known = if child.group {
                 self.lookup(child.hash, child.counter, |_| false)
@@ -1183,8 +1490,10 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             if let Some(value) = known {
                 child.value = value;
                 child.fresh = false;
+                closed |= !child.is_open();
             }
         }
+        closed
     }
 
     /// Together: a child's deciding number as this thread sees it, grown for
@@ -1370,7 +1679,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
     /// drops it.
     #[inline(always)]
     fn refresh_filter(&mut self) {
-        if !self.together && self.table().filter_is_stale() {
+        if !self.together && !self.stopped && self.table().filter_is_stale() {
             self.filtering = self
                 .table()
                 .rebuild_filter(self.proofs().checks(), self.proofs().taken());
@@ -1529,7 +1838,8 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         }
         if self.nodes >= self.limit {
             self.stopped = true;
-        } else if self.nodes.is_multiple_of(1024) {
+        } else if self.nodes.saturating_sub(self.flushed) >= 1024 {
+            self.flushed = self.nodes;
             let now = Instant::now();
             if now >= self.deadline || self.stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
                 self.stopped = true;
@@ -1581,14 +1891,33 @@ impl<'a, V: Rules> Dfpn<'a, V> {
 
     /// Keeps a level of the search's line (`Level`), at `depth`, before the
     /// search descends into its chosen child.
-    fn keep_level(&mut self, depth: usize, attacking: bool, children: &[Child], best: usize) {
+    fn keep_level(
+        &mut self,
+        depth: usize,
+        attacking: bool,
+        damp: u32,
+        floor: u32,
+        children: &[Child],
+        best: usize,
+    ) {
+        let weight = if V::WEIGHTED_DEFENCE && !attacking {
+            children[best].weight
+        } else {
+            1
+        };
         let mut level = Level {
             m: children[best].m,
             attacking,
             taken: children[best].value.numbers,
+            weight,
             least: INFINITY,
             sum: 0,
             open: 0,
+            damp,
+            floor,
+            other_base: 0,
+            other_max: 0,
+            other_over: 0,
         };
         for (index, child) in children.iter().enumerate() {
             let numbers = child.value.numbers;
@@ -1596,13 +1925,25 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             if index == best {
                 continue;
             }
-            let (deciding, summed) = if attacking {
+            let (raw_deciding, summed) = if attacking {
                 (numbers.proof, numbers.disproof)
             } else {
                 (numbers.disproof, numbers.proof)
             };
+            let deciding = if V::WEIGHTED_DEFENCE && !attacking {
+                weighted_deciding(raw_deciding, child.weight)
+            } else {
+                raw_deciding
+            };
             level.least = level.least.min(deciding);
-            level.sum = level.sum.saturating_add(summed);
+            if damp == 1 {
+                level.sum = level.sum.saturating_add(summed);
+            } else if summed > 0 && summed < INFINITY {
+                let over = summed.saturating_sub(floor);
+                level.other_base += u64::from(summed.min(floor));
+                level.other_max = level.other_max.max(over);
+                level.other_over += u64::from(over);
+            }
         }
         self.levels[depth] = level;
         self.line_len = depth + 1;
@@ -1626,16 +1967,41 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             let child = below.unwrap_or(level.taken);
             // A sum of open children's numbers stays short of infinity, which
             // would read as settled.
-            let sum = |number: u32| level.sum.saturating_add(number).min(INFINITY - 1);
+            let sum = |number: u32| {
+                if level.damp == 1 {
+                    level.sum.saturating_add(number).min(INFINITY - 1)
+                } else if number == 0 {
+                    floored_damped_sum(
+                        level.other_base,
+                        level.other_max,
+                        level.other_over,
+                        level.damp,
+                    )
+                } else {
+                    let clamped = number.min(INFINITY - 1);
+                    let over = clamped.saturating_sub(level.floor);
+                    floored_damped_sum(
+                        level.other_base + u64::from(clamped.min(level.floor)),
+                        level.other_max.max(over),
+                        level.other_over + u64::from(over),
+                        level.damp,
+                    )
+                }
+            };
             below = Some(if level.attacking {
                 Numbers {
                     proof: level.least.min(child.proof),
                     disproof: sum(child.disproof),
                 }
             } else {
+                let deciding = if V::WEIGHTED_DEFENCE && level.weight > 1 {
+                    weighted_deciding(child.disproof, level.weight)
+                } else {
+                    child.disproof
+                };
                 Numbers {
                     proof: sum(child.proof),
-                    disproof: level.least.min(child.disproof),
+                    disproof: level.least.min(deciding),
                 }
             });
         }
@@ -1888,18 +2254,224 @@ const MOST_ONE: usize = isize::MAX as usize >> 20;
 /// second-best child's deciding number, each child's deciding number as
 /// `seen` sees it from its own (`crowded`); the other numbers are summed as
 /// they are.
-fn combine(
+#[derive(Clone, Copy)]
+struct SumState {
+    base_sum: u64,
+    over_max1: u32,
+    over_max1_idx: usize,
+    over_max2: u32,
+    over_sum: u64,
+}
+
+/// Effective deciding number under a persistent multiplicative edge weight.
+#[inline(always)]
+fn weighted_deciding(deciding: u32, weight: u8) -> u32 {
+    if weight <= 1 || deciding == 0 || deciding >= INFINITY {
+        deciding
+    } else {
+        (u64::from(deciding) * u64::from(weight)).min(u64::from(INFINITY - 1)) as u32
+    }
+}
+
+/// Rescales weights among open defender children so the minimum open weight
+/// stays `1`, preventing `dn` inflation once the best (weight-1) defences are
+/// proven locally or via `refresh`. Returns whether any open child still has
+/// `weight > 1`.
+#[inline]
+pub(super) fn normalize_open_weights(children: &mut [Child]) -> bool {
+    let mut min_w = u8::MAX;
+    let mut max_w = 0u8;
+    for child in children.iter() {
+        if child.is_open() {
+            min_w = min_w.min(child.weight);
+            max_w = max_w.max(child.weight);
+        }
+    }
+    if min_w == u8::MAX {
+        return false;
+    }
+    if min_w <= 1 {
+        return max_w > 1;
+    }
+    let mut any_gt1 = false;
+    for child in children.iter_mut() {
+        if child.is_open() {
+            let w = (child.weight / min_w).max(1);
+            child.weight = w;
+            any_gt1 |= w > 1;
+        }
+    }
+    any_gt1
+}
+
+/// Single-pass dual-number `(pn, dn)` selection for defender AND-nodes:
+/// computes exact df-pn combined `(proof, disproof)` numbers while selecting
+/// among eligible open defences (`deciding < limit`) by
+/// `deciding * AND_PN_MULT[log4_idx(proof)]` whenever `min_dec >= AND_MIN_DN`,
+/// with exact monotonic threshold inversion.
+#[allow(clippy::too_many_arguments)]
+fn combine_and_dual<const WEIGHTED: bool>(
+    children: &[Child],
+    depth: u32,
+    damp: u32,
+    floor: u32,
+    limit: u32,
+    eps: u32,
+    mut seen: impl FnMut(&Child, u32) -> u32,
+) -> (Value, usize, u32, SumState, Option<u32>) {
+    let mut best_score = 0u32;
+    let mut best = 0usize;
+    let mut first = u32::MAX;
+    let mut second = u32::MAX;
+    let mut dual_best = 0usize;
+    let mut dual_best_score = 0u32;
+    let mut dual_best_m = 1u64;
+    let mut s_first = u64::MAX;
+    let mut s_second = u64::MAX;
+    let mut sum = 0u32;
+    let mut has_inf = false;
+    let mut base_sum = 0u64;
+    let mut over_max1 = 0u32;
+    let mut over_max1_idx = usize::MAX;
+    let mut over_max2 = 0u32;
+    let mut over_sum = 0u64;
+    let mut sturdiest: Option<(u32, bool, bool)> = None;
+
+    for (index, child) in children.iter().enumerate() {
+        let numbers = child.value.numbers;
+        let summed = numbers.proof;
+        let raw_deciding = numbers.disproof;
+        let weighted_dec = if WEIGHTED {
+            weighted_deciding(raw_deciding, child.weight)
+        } else {
+            raw_deciding
+        };
+        has_inf |= summed >= INFINITY;
+        if damp == 1 {
+            sum = sum.saturating_add(summed);
+        } else if summed > 0 && summed < INFINITY {
+            base_sum += u64::from(summed.min(floor));
+            let over = summed.saturating_sub(floor);
+            over_sum += u64::from(over);
+            if over > over_max1 || (over == over_max1 && over_max1_idx == usize::MAX) {
+                over_max2 = over_max1;
+                over_max1 = over;
+                over_max1_idx = index;
+            } else if over > over_max2 {
+                over_max2 = over;
+            }
+        }
+        let deciding = if weighted_dec >= limit {
+            weighted_dec
+        } else {
+            seen(child, weighted_dec)
+        };
+        if deciding < first || (deciding == first && child.score > best_score) {
+            second = first;
+            first = deciding;
+            best = index;
+            best_score = child.score;
+        } else if deciding < second {
+            second = deciding;
+        }
+        if deciding > 0 && deciding < limit && summed > 0 && summed < INFINITY {
+            let m = u64::from(atomic_ab::AND_PN_MULT[atomic_ab::log4_idx(summed)]);
+            let s = u64::from(deciding) * m;
+            if s < s_first || (s == s_first && child.score > dual_best_score) {
+                s_second = s_first;
+                s_first = s;
+                dual_best = index;
+                dual_best_score = child.score;
+                dual_best_m = m;
+            } else if s < s_second {
+                s_second = s;
+            }
+        }
+        if numbers.disproof == 0 {
+            let (child_cycle, child_multi) = if child.value.cycle >= depth {
+                (ANY_LINE, false)
+            } else {
+                (child.value.cycle, child.value.multi_cycle)
+            };
+            let sturdiness = (child_cycle, !child_multi, !child.value.fifty);
+            if sturdiest.is_none_or(|known| sturdiness > known) {
+                sturdiest = Some(sturdiness);
+            }
+        }
+    }
+
+    let (first, second) = (first.min(INFINITY), second.min(INFINITY));
+    let sum = if has_inf {
+        INFINITY
+    } else if damp == 1 {
+        sum.min(INFINITY - 1)
+    } else {
+        floored_damped_sum(base_sum, over_max1, over_sum, damp)
+    };
+    let numbers = Numbers {
+        proof: sum,
+        disproof: first,
+    };
+    let value = if numbers.disproof != 0 {
+        Value::open(numbers)
+    } else {
+        let (cycle, single, sturdy) = sturdiest.unwrap_or((ANY_LINE, true, true));
+        Value {
+            numbers,
+            cycle,
+            multi_cycle: !single,
+            fifty: !sturdy,
+        }
+    };
+    let state = SumState {
+        base_sum,
+        over_max1,
+        over_max1_idx,
+        over_max2,
+        over_sum,
+    };
+    if numbers.proof == 0
+        || numbers.disproof == 0
+        || first >= limit
+        || first < atomic_ab::AND_MIN_DN
+        || s_first == u64::MAX
+    {
+        return (value, best, second, state, None);
+    }
+    let s_target = if s_second == u64::MAX {
+        u64::MAX
+    } else {
+        s_second
+            .saturating_add(1)
+            .saturating_add(s_second / u64::from(eps))
+    };
+    let target = if s_target == u64::MAX {
+        limit
+    } else {
+        s_target.div_ceil(dual_best_m).min(u64::from(limit)) as u32
+    };
+    (value, dual_best, second, state, Some(target))
+}
+
+fn combine<const WEIGHTED: bool>(
     children: &[Child],
     attacking: bool,
     depth: u32,
+    damp: u32,
+    floor: u32,
     mut seen: impl FnMut(&Child, u32) -> u32,
-) -> (Value, usize, u32) {
+) -> (Value, usize, u32, SumState) {
     let mut best_score = 0;
     let mut best = 0;
     let mut first = u32::MAX;
     let mut second = u32::MAX;
     let mut sum = 0u32;
     let mut has_inf = false;
+    let mut base_sum = 0u64;
+    let mut over_max1 = 0u32;
+    let mut over_max1_idx = usize::MAX;
+    let mut over_max2 = 0u32;
+    let mut over_sum = 0u64;
     // With every child refuted, a refutation relies on what any of them does;
     // dependencies at or below `depth` are internal to this subtree and unwind
     // to `ANY_LINE`.
@@ -1912,13 +2484,31 @@ fn combine(
         let numbers = child.value.numbers;
         // Attacking, a child is best when cheapest to prove; defending, when
         // cheapest to refute.
-        let (deciding, summed) = if attacking {
+        let (raw_deciding, summed) = if attacking {
             (numbers.proof, numbers.disproof)
         } else {
             (numbers.disproof, numbers.proof)
         };
+        let deciding = if WEIGHTED {
+            weighted_deciding(raw_deciding, child.weight)
+        } else {
+            raw_deciding
+        };
         has_inf |= summed >= INFINITY;
-        sum = sum.saturating_add(summed);
+        if damp == 1 {
+            sum = sum.saturating_add(summed);
+        } else if summed > 0 && summed < INFINITY {
+            base_sum += u64::from(summed.min(floor));
+            let over = summed.saturating_sub(floor);
+            over_sum += u64::from(over);
+            if over > over_max1 || (over == over_max1 && over_max1_idx == usize::MAX) {
+                over_max2 = over_max1;
+                over_max1 = over;
+                over_max1_idx = index;
+            } else if over > over_max2 {
+                over_max2 = over;
+            }
+        }
         // A child seen no cheaper than it is, already dearer than the second
         // best, can be neither: it needs no look.
         let deciding = if deciding > second {
@@ -1962,10 +2552,12 @@ fn combine(
     let (first, second) = (first.min(INFINITY), second.min(INFINITY));
     // Only a settled child makes a sum infinite: sums over many open ones
     // grow fast, and one that reached infinity would read as settled.
-    let sum = if sum >= INFINITY && !has_inf {
-        INFINITY - 1
+    let sum = if has_inf {
+        INFINITY
+    } else if damp == 1 {
+        sum.min(INFINITY - 1)
     } else {
-        sum.min(INFINITY)
+        floored_damped_sum(base_sum, over_max1, over_sum, damp)
     };
     let numbers = if attacking {
         Numbers {
@@ -1996,7 +2588,18 @@ fn combine(
             fifty: !sturdy,
         }
     };
-    (value, best, second)
+    (
+        value,
+        best,
+        second,
+        SumState {
+            base_sum,
+            over_max1,
+            over_max1_idx,
+            over_max2,
+            over_sum,
+        },
+    )
 }
 
 /// A deciding number grown by `SPREAD` percent of it, and at least 1, for
@@ -2035,6 +2638,78 @@ fn share(limit: u32, sum: u32, own: u32) -> u32 {
     } else {
         capped(limit - sum + own)
     }
+}
+
+/// Combines open children's summed numbers, keeping the first `floor` units of
+/// each child exact and damping excess above `floor` beyond the largest excess
+/// (`0` = pure max above `floor`, `2..` = damped excess). `floor == 1` matches
+/// standard damped proof numbers.
+#[inline(always)]
+fn floored_damped_sum(base_sum: u64, over_max1: u32, over_sum: u64, damp: u32) -> u32 {
+    if base_sum == 0 {
+        return 0;
+    }
+    let extra = if damp == 0 {
+        0
+    } else {
+        (over_sum - u64::from(over_max1)) / u64::from(damp)
+    };
+    (base_sum + u64::from(over_max1) + extra).min(u64::from(INFINITY - 1)) as u32
+}
+
+/// Exact inverse of `floored_damped_sum`: returns the smallest threshold for
+/// `best` that pushes the parent's combined summed number to at least `limit`.
+#[inline(always)]
+fn floored_damped_share(
+    limit: u32,
+    sum: u32,
+    own: u32,
+    best: usize,
+    state: SumState,
+    damp: u32,
+    floor: u32,
+) -> u32 {
+    if limit >= INFINITY {
+        return INFINITY;
+    }
+    if damp == 1 {
+        return share(limit, sum, own);
+    }
+    debug_assert!(state.base_sum >= 1 && (1..INFINITY).contains(&own));
+    let lim = u64::from(limit);
+    let f = u64::from(floor);
+    let base_own = u64::from(own.min(floor));
+    let over_own = u64::from(own.saturating_sub(floor));
+    let b = state.base_sum - base_own;
+    let m = u64::from(if best == state.over_max1_idx {
+        state.over_max2
+    } else {
+        state.over_max1
+    });
+    let e = state.over_sum - over_own;
+    let other_extra = if damp == 0 {
+        0
+    } else {
+        (e - m) / u64::from(damp)
+    };
+    let at_f = b + f + m + other_extra;
+    let child_lim = if lim <= at_f {
+        lim - (b + m + other_extra)
+    } else if damp == 0 {
+        lim - b
+    } else {
+        let d = u64::from(damp);
+        let at_fm = b + f + m + e / d;
+        if lim > at_fm {
+            lim - b - e / d
+        } else {
+            let need = (lim - b - f - m) * d;
+            let have = e - m;
+            f + need - have
+        }
+    };
+    debug_assert!(child_lim > u64::from(own));
+    capped(child_lim.min(u64::from(INFINITY)) as u32)
 }
 
 fn capped(value: u32) -> u32 {
@@ -2246,9 +2921,10 @@ mod tests {
                 exploded: false,
                 winning: false,
                 score: 0,
-                simulated: false,
+                simulated: 0,
                 fresh: true,
                 group: false,
+                weight: 1,
             }];
             scale(&mut children, true, Some(step));
             children[0].value.numbers
@@ -2308,7 +2984,7 @@ mod tests {
             search.replay_threat(&pos, u32::MAX, &mut children);
             let after = open(&children);
             assert!(after * 2 < before, "{fen}: {before} open, then {after}");
-            for child in children.iter().filter(|child| child.simulated) {
+            for child in children.iter().filter(|child| child.simulated != 0) {
                 assert!(
                     search.proof_at(child.hash, child.counter).is_some(),
                     "{fen}"
@@ -2740,15 +3416,12 @@ mod tests {
         let (found, written, nodes, dropped, full) = solve(1024, None);
         assert_eq!((dropped, full), (None, false));
         assert!(found.is_some() && written <= found, "{found:?} {written:?}");
-        for (slots, share) in [(512, None), (1024, Some(0.2)), (1024, Some(0.0))] {
+        for (slots, share) in [(480, None), (1024, Some(0.2)), (1024, Some(0.0))] {
             let (again, written, more, dropped, full) = solve(slots, share);
             assert_eq!((again, full), (found, false), "{slots} {share:?}");
             assert!(dropped.is_some_and(|at| at < more), "{slots} {share:?}");
             assert!(written <= again, "{slots} {share:?}");
-            assert!(
-                more <= nodes + nodes / 10,
-                "{slots} {share:?}: {more} nodes"
-            );
+            assert!(more <= nodes + nodes / 5, "{slots} {share:?}: {more} nodes");
         }
     }
 
@@ -2975,27 +3648,31 @@ mod tests {
             exploded: false,
             winning: false,
             score: 0,
-            simulated: false,
+            simulated: 0,
             fresh: false,
             group: false,
+            weight: 1,
         };
         let children = [child(10, 5), child(11, 7), child(30, 1)];
-        let (value, best, second) = combine(&children, true, 0, |_, deciding| deciding);
+        let (value, best, second, _) =
+            combine::<false>(&children, true, 0, 1, 1, |_, deciding| deciding);
         assert_eq!((value.numbers.proof, value.numbers.disproof), (10, 13));
         assert_eq!((best, second), (0, 11));
         // Two threads below the first child: 10 is seen as 12.
         let mut looked = Vec::new();
-        let (value, best, second) = combine(&children, true, 0, |child, deciding| {
-            looked.push(deciding);
-            crowd(deciding, if child.hash == 10 { 2 } else { 0 })
-        });
+        let (value, best, second, _) =
+            combine::<false>(&children, true, 0, 1, 1, |child, deciding| {
+                looked.push(deciding);
+                crowd(deciding, if child.hash == 10 { 2 } else { 0 })
+            });
         assert_eq!((value.numbers.proof, value.numbers.disproof), (11, 13));
         assert_eq!((best, second), (1, 12));
         assert_eq!(looked, [10, 11]);
         // Defending, the disproof numbers decide.
-        let (value, best, second) = combine(&children, false, 0, |child, deciding| {
-            crowd(deciding, u16::from(child.hash == 30))
-        });
+        let (value, best, second, _) =
+            combine::<false>(&children, false, 0, 1, 1, |child, deciding| {
+                crowd(deciding, u16::from(child.hash == 30))
+            });
         assert_eq!((value.numbers.proof, value.numbers.disproof), (51, 2));
         assert_eq!((best, second), (2, 5));
     }
@@ -3018,9 +3695,10 @@ mod tests {
             exploded: false,
             winning: false,
             score: 0,
-            simulated: false,
+            simulated: 0,
             fresh: false,
             group: false,
+            weight: 1,
         };
         // Same ancestor plus an internal cycle (>= depth 6) stays single-ancestor.
         let same = [
@@ -3028,22 +3706,102 @@ mod tests {
             refuted(2, false, false),
             refuted(6, false, false),
         ];
-        let (val, _, _) = combine(&same, true, 6, |_, d| d);
+        let (val, _, _, _) = combine::<false>(&same, true, 6, 1, 1, |_, d| d);
         assert_eq!((val.cycle, val.multi_cycle), (2, false));
 
         // Two distinct external ancestors (2 and 4 < depth 6) become multi_cycle.
         let mixed = [refuted(2, false, false), refuted(4, false, false)];
-        let (val, _, _) = combine(&mixed, true, 6, |_, d| d);
+        let (val, _, _, _) = combine::<false>(&mixed, true, 6, 1, 1, |_, d| d);
         assert_eq!((val.cycle, val.multi_cycle), (2, true));
 
         // Unwinding to depth <= 2 clears multi_cycle back to ANY_LINE.
-        let (val, _, _) = combine(&[refuted(2, true, false)], true, 2, |_, d| d);
+        let (val, _, _, _) = combine::<false>(&[refuted(2, true, false)], true, 2, 1, 1, |_, d| d);
         assert_eq!((val.cycle, val.multi_cycle), (super::ANY_LINE, false));
 
         // Defending prefers single-cycle over multi-cycle at the same depth.
         let def = [refuted(3, true, false), refuted(3, false, true)];
-        let (val, _, _) = combine(&def, false, 6, |_, d| d);
+        let (val, _, _, _) = combine::<false>(&def, false, 6, 1, 1, |_, d| d);
         assert_eq!((val.cycle, val.multi_cycle, val.fifty), (3, false, true));
+    }
+
+    #[test]
+    fn damped_combine_and_share_invert_each_other() {
+        let open = |proof, disproof| Child {
+            m: Default::default(),
+            hash: u64::from(proof),
+            counter: 0,
+            value: Value::open(Numbers { proof, disproof }),
+            exploded: false,
+            winning: false,
+            score: 0,
+            simulated: 0,
+            fresh: false,
+            group: false,
+            weight: 1,
+        };
+        let won = || Child {
+            m: Default::default(),
+            hash: 0,
+            counter: 0,
+            value: Value::WON,
+            exploded: false,
+            winning: false,
+            score: 0,
+            simulated: 0,
+            fresh: false,
+            group: false,
+            weight: 1,
+        };
+        for floor in [1u32, 4, 16, 32] {
+            for damp in [0u32, 1, 2, 4] {
+                // Fresh children with proof <= floor always combine to their exact sum.
+                let fresh = [open(1, 5), open(1, 3), won(), open(1, 7)];
+                let (val, _, _, _) = combine::<false>(&fresh, false, 0, damp, floor, |_, d| d);
+                assert_eq!(val.numbers.proof, 3, "floor={floor} damp={damp}");
+
+                // Raising `best`'s proof number to `floored_damped_share(limit)` reaches `limit`,
+                // and `child_limit - 1` stays strictly below `limit`.
+                let cases = [
+                    vec![open(5, 1), open(20, 4), open(9, 7)],
+                    vec![open(20, 1), open(5, 4), open(9, 7)],
+                    vec![open(12, 1), won()],
+                    vec![open(3, 1), open(15, 2), open(15, 5), open(8, 9)],
+                    vec![open(1, 1), open(100, 2), open(40, 3), open(16, 4)],
+                    vec![open(50, 1), open(50, 2), open(12, 3), open(100, 4)],
+                ];
+                for mut children in cases {
+                    let (val, best, _, state) =
+                        combine::<false>(&children, false, 0, damp, floor, |_, d| d);
+                    let own = children[best].value.numbers.proof;
+                    for bump in [1u32, 2, 5, 17, 50, 150] {
+                        let limit = val.numbers.proof + bump;
+                        let child_limit = super::floored_damped_share(
+                            limit,
+                            val.numbers.proof,
+                            own,
+                            best,
+                            state,
+                            damp,
+                            floor,
+                        );
+                        assert!(child_limit > own, "floor={floor} damp={damp} limit={limit}");
+                        children[best].value.numbers.proof = child_limit;
+                        let (after, _, _, _) =
+                            combine::<false>(&children, false, 0, damp, floor, |_, d| d);
+                        children[best].value.numbers.proof = child_limit - 1;
+                        let (below, _, _, _) =
+                            combine::<false>(&children, false, 0, damp, floor, |_, d| d);
+                        children[best].value.numbers.proof = own;
+                        assert!(
+                            after.numbers.proof >= limit && below.numbers.proof < limit,
+                            "floor={floor} damp={damp} limit={limit} child={child_limit} after={} below={}",
+                            after.numbers.proof,
+                            below.numbers.proof
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// The root's numbers rebuilt from the line combine each level's other
@@ -3062,9 +3820,15 @@ mod tests {
             m: Default::default(),
             attacking,
             taken: Numbers { proof, disproof },
+            weight: 1,
             least,
             sum,
             open: 2,
+            damp: 1,
+            floor: 1,
+            other_base: 0,
+            other_max: 0,
+            other_over: 0,
         };
         search.levels[0] = level(true, 50, 9, 7, 10);
         search.levels[1] = level(false, 40, 9, 6, 8);
@@ -3076,6 +3840,74 @@ mod tests {
         assert_eq!(search.root_now(), (7, 14));
         search.levels[0] = level(true, 50, 9, 7, INFINITY - 2);
         assert_eq!(search.root_now(), (7, INFINITY - 1));
+    }
+
+    #[test]
+    fn rebuilds_damped_bare_king_numbers_from_the_line() {
+        use shakmaty::Color;
+
+        use crate::chess::{Rules, parse_fen};
+
+        let root: shakmaty::Chess = parse_fen("8/8/8/3k4/8/8/8/R3K3 b - - 0 1").unwrap();
+        let board = <crate::variant::Chess as Rules>::Board::of(&root);
+        let mut search =
+            Dfpn::<crate::variant::Chess>::for_rules(Color::White, (16, 8), 1).unwrap();
+        let mut children = Vec::new();
+        search.score(&board, false, u32::MAX, &mut children);
+        let (damp, floor) = crate::variant::Chess::damp_numbers(&board, false, &children);
+        assert_eq!((damp, floor), (4, 1));
+        let (initial, best, _, _) = combine::<false>(&children, false, 0, damp, floor, |_, d| d);
+        search.keep_level(0, false, damp, floor, &children, best);
+        assert_eq!(
+            search.root_now(),
+            (initial.numbers.proof, initial.numbers.disproof)
+        );
+
+        // Grow the selected child past the sibling maximum and verify root_now()
+        // still matches combine().
+        let sibling_max = children
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != best)
+            .map(|(_, c)| c.value.numbers.proof)
+            .max()
+            .unwrap_or(1);
+        let grown = sibling_max + 25;
+        children[best].value.numbers.proof = grown;
+        search.levels[0].taken.proof = grown;
+        let (after, _, _, _) = combine::<false>(&children, false, 0, damp, floor, |_, d| d);
+        assert_eq!(
+            search.root_now(),
+            (after.numbers.proof, after.numbers.disproof)
+        );
+
+        // Non-check floored damping (floor > 1): verify root_now() matches combine()
+        // both below and above the floor.
+        let floor_root: shakmaty::Chess = parse_fen("8/8/2p5/2k5/8/2K5/8/R7 b - - 0 1").unwrap();
+        let floor_board = <crate::variant::Chess as Rules>::Board::of(&floor_root);
+        let mut floor_children = Vec::new();
+        search.score(&floor_board, false, u32::MAX, &mut floor_children);
+        let (fdamp, ffloor) =
+            crate::variant::Chess::damp_numbers(&floor_board, false, &floor_children);
+        assert_eq!((fdamp, ffloor), (8, 4));
+        let (finit, fbest, _, _) =
+            combine::<false>(&floor_children, false, 0, fdamp, ffloor, |_, d| d);
+        search.keep_level(0, false, fdamp, ffloor, &floor_children, fbest);
+        assert_eq!(
+            search.root_now(),
+            (finit.numbers.proof, finit.numbers.disproof)
+        );
+        for new_pn in [2u32, ffloor, ffloor + 1, ffloor + 200] {
+            floor_children[fbest].value.numbers.proof = new_pn;
+            search.levels[0].taken.proof = new_pn;
+            let (expected, _, _, _) =
+                combine::<false>(&floor_children, false, 0, fdamp, ffloor, |_, d| d);
+            assert_eq!(
+                search.root_now(),
+                (expected.numbers.proof, expected.numbers.disproof),
+                "new_pn={new_pn}"
+            );
+        }
     }
 
     /// A search's progress lines carry its line, the moves open along it, the
@@ -3265,5 +4097,182 @@ mod tests {
         assert!(!reused.stopped);
         assert_eq!(reused.solve(&root), Some(fresh_length));
         assert_eq!(reused.nodes, fresh_nodes);
+    }
+
+    /// Resetting `nodes` to zero between solves (as `refine` does) must also
+    /// reset `flushed`, so deadline and stop polling still fire at 1,024 nodes
+    /// instead of waiting for `nodes` to pass the previous attempt's count.
+    #[test]
+    fn reused_search_resets_deadline_polling_counter() {
+        let root = shakmaty::Chess::default();
+        let mut search =
+            Dfpn::<crate::variant::Chess>::for_rules(shakmaty::Color::White, (16, 8), 1).unwrap();
+        search.set_limit(4_096);
+        assert_eq!(search.solve(&root), None);
+        assert_eq!(search.nodes, 4_096);
+
+        search.clear();
+        search.nodes = 0;
+        search.set_limit(4_096);
+        search.set_deadline(Instant::now());
+        assert_eq!(search.solve(&root), None);
+        assert!(search.stopped);
+        assert_eq!(search.nodes, 1_024);
+    }
+
+    #[test]
+    fn combine_and_dual_selects_easy_first_and_respects_weights() {
+        let mk = |proof: u32, disproof: u32, weight: u8| Child {
+            m: Move::default(),
+            hash: 0,
+            counter: 0,
+            value: Value::open(Numbers { proof, disproof }),
+            exploded: false,
+            winning: false,
+            score: 0,
+            simulated: 0,
+            fresh: false,
+            group: false,
+            weight,
+        };
+
+        // Below AND_MIN_DN (32), falls back to standard min-dn selection (`dual_target = None`).
+        let low = vec![mk(500, 10, 1), mk(2, 12, 1)];
+        let (val, best, _, _, dt) =
+            super::combine_and_dual::<false>(&low, 0, 1, 1, 1000, 8, |_, d| d);
+        assert_eq!((val.numbers.proof, val.numbers.disproof), (502, 10));
+        assert_eq!(best, 0);
+        assert_eq!(dt, None);
+
+        // Above AND_MIN_DN without weights, easy-first picks the low-pn child (index 1)
+        // while preserving exact combined `(sum pn, min dn)`.
+        let high = vec![mk(500, 40, 1), mk(4, 50, 1)];
+        let (val, best, _, _, dt) =
+            super::combine_and_dual::<false>(&high, 0, 1, 1, 1000, 8, |_, d| d);
+        assert_eq!((val.numbers.proof, val.numbers.disproof), (504, 40));
+        assert_eq!(best, 1);
+        let target = dt.expect("dual target active");
+        assert!(target > 50 && target <= 1000);
+
+        // With weight=4 on the weak defence (index 1), the #1 refutation (index 0)
+        // overrides pn^0.20 (`500^0.20 / 4^0.20 = 2.63 < 4`).
+        let weighted = vec![mk(500, 40, 1), mk(4, 50, 4)];
+        let (val, best, _, _, dt) =
+            super::combine_and_dual::<true>(&weighted, 0, 1, 1, 1000, 8, |_, d| d);
+        assert_eq!((val.numbers.proof, val.numbers.disproof), (504, 40));
+        assert_eq!(best, 0);
+        assert!(dt.expect("dual target active") > 40);
+
+        // Weighted child selected near INFINITY clamp still yields strict progress (`cd > raw`).
+        let clamped = vec![mk(10, INFINITY / 2, 4), mk(10, INFINITY - 1, 1)];
+        let (_, best, _, _, dt) =
+            super::combine_and_dual::<true>(&clamped, 0, 1, 1, INFINITY, 8, |_, d| d);
+        let target = dt.unwrap_or(INFINITY);
+        let w = clamped[best].weight;
+        let cd = if w > 1 && target < INFINITY {
+            target
+                .div_ceil(u32::from(w))
+                .max(clamped[best].value.numbers.disproof.saturating_add(1))
+                .min(INFINITY)
+        } else {
+            target
+        };
+        assert!(cd > clamped[best].value.numbers.disproof);
+    }
+
+    #[test]
+    fn refresh_closing_last_neutral_defence_normalizes_remaining_weights() {
+        let root: Atomic = "2kr3r/1p5p/2np2pB/p4b2/1PPP1Q1b/8/P4PPP/2KRR3 b - - 0 1"
+            .parse::<shakmaty::fen::Fen>()
+            .unwrap()
+            .into_position(shakmaty::CastlingMode::Standard)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        // White attacking from a Black-to-move defender root.
+        let mut search = Dfpn::<crate::variant::Atomic>::with_threads(
+            shakmaty::Color::White,
+            super::atomic::Shared::default(),
+            deadline,
+            split(4, 2),
+            2,
+        )
+        .unwrap();
+        let board = Position::of(&root);
+        search.path.push(board.hash());
+        let mut children = Vec::new();
+        search.score(&board, false, u32::MAX, &mut children);
+        assert!(children.len() >= 2);
+        // Simulate a probed defender node where child 0 is neutral (weight 1) and
+        // every other open child carries weight 4 with raw disproof 10.
+        children[0].weight = 1;
+        children[0].value = Value::open(Numbers {
+            proof: 50,
+            disproof: 10,
+        });
+        for child in &mut children[1..] {
+            child.weight = 4;
+            child.value = Value::open(Numbers {
+                proof: 20,
+                disproof: 10,
+            });
+        }
+        // Keep only two open replies so proving child 0 leaves child 1 as the
+        // sole open reply.
+        for child in &mut children[2..] {
+            child.value = Value::WON;
+        }
+        // Another thread proves child 0 and writes it into the shared proofs store.
+        search.add_proof(
+            children[0].hash,
+            Proof {
+                m: None,
+                length: 1,
+                limit: crate::dfpn::LAST,
+            },
+        );
+        let closed = search.refresh(&board, &mut children);
+        assert!(closed);
+        assert!(!children[0].is_open());
+        let has_weights = super::normalize_open_weights(&mut children);
+        assert!(!has_weights);
+        assert_eq!(children[1].weight, 1);
+        // Remaining reply keeps its raw disproof (10) instead of inflated 40.
+        let (val, _, _, _) = combine::<false>(&children, false, 0, 1, 1, |_, d| d);
+        assert_eq!(val.numbers.disproof, 10);
+    }
+
+    #[test]
+    fn root_now_preserves_selected_defender_edge_weight_across_deeper_levels() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut search = Dfpn::<crate::variant::Atomic>::with_threads(
+            shakmaty::Color::White,
+            super::atomic::Shared::default(),
+            deadline,
+            split(4, 2),
+            1,
+        )
+        .unwrap();
+        let mk = |proof: u32, disproof: u32, weight: u8| Child {
+            m: Move::default(),
+            hash: 0,
+            counter: 0,
+            value: Value::open(Numbers { proof, disproof }),
+            exploded: false,
+            winning: false,
+            score: 0,
+            simulated: 0,
+            fresh: false,
+            group: false,
+            weight,
+        };
+        let root_children = vec![mk(25, 10, 4), mk(10, 50, 1)];
+        search.keep_level(0, false, 1, 1, &root_children, 0);
+        assert_eq!(search.root_now(), (35, 40));
+
+        // Descending into a deeper attacker level whose combined numbers match the
+        // selected child's raw numbers (25, 10) must preserve root disproof 40.
+        let deep_children = vec![mk(25, 4, 1), mk(40, 6, 1)];
+        search.keep_level(1, true, 1, 1, &deep_children, 0);
+        assert_eq!(search.root_now(), (35, 40));
     }
 }

@@ -12,8 +12,8 @@ mod sfnnv20;
 pub use layer::Transformed;
 pub use sfnnv20::{Accumulator, Evaluated, Inputs, KEPT, Network, RefreshCache, WHOLE, prune};
 pub(crate) use sfnnv20::{
-    Dense, List, PRUNED, VERSION, change_and_transform, change_rows, changed_squares, file_with,
-    pairs, squares, transform_single,
+    Dense, List, PRUNED, VERSION, change_rows, changed_squares, file_with, pairs, squares,
+    transform_single,
 };
 
 #[cfg(test)]

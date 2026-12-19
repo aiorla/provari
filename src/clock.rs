@@ -9,7 +9,7 @@ pub use web::Instant;
 
 #[cfg(target_arch = "wasm32")]
 mod web {
-    use std::ops::{Add, Sub};
+    use std::ops::{Add, AddAssign, Sub};
     use std::time::Duration;
 
     #[link(wasm_import_module = "provari")]
@@ -46,6 +46,12 @@ mod web {
 
         fn add(self, duration: Duration) -> Instant {
             Instant(self.0 + duration.as_secs_f64() * 1000.0)
+        }
+    }
+
+    impl AddAssign<Duration> for Instant {
+        fn add_assign(&mut self, duration: Duration) {
+            self.0 += duration.as_secs_f64() * 1000.0;
         }
     }
 

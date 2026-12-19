@@ -73,6 +73,12 @@ impl<const N: usize> Moves<N> {
         // `MaybeUninit<Move>` has a `Move`'s layout.
         unsafe { std::slice::from_raw_parts(self.moves.as_ptr().cast(), self.len) }
     }
+
+    pub fn as_mut_slice(&mut self) -> &mut [Move] {
+        // SAFETY: the first `len` moves were written by `push`, and a
+        // `MaybeUninit<Move>` has a `Move`'s layout.
+        unsafe { std::slice::from_raw_parts_mut(self.moves.as_mut_ptr().cast(), self.len) }
+    }
 }
 
 /// Castling rights as bits: the white king side, the white queen side, then
@@ -211,6 +217,149 @@ pub(crate) fn piece_hash(square: Square, piece: Piece) -> u64 {
     Zobrist64::zobrist_for_piece(square, piece).0
 }
 
+const fn rook_ray(sq: usize) -> u64 {
+    let file = 0x0101_0101_0101_0101u64 << (sq & 7);
+    let rank = 0xFFu64 << (sq & 56);
+    (file | rank) ^ (1u64 << sq)
+}
+
+const fn bishop_ray(sq: usize) -> u64 {
+    let file = (sq & 7) as i32;
+    let rank = (sq >> 3) as i32;
+    let d1 = rank - file;
+    let rise = if d1 >= 0 {
+        0x8040_2010_0804_0201u64 << (8 * d1)
+    } else {
+        0x8040_2010_0804_0201u64 >> (-8 * d1)
+    };
+    let d2 = rank + file - 7;
+    let fall = if d2 >= 0 {
+        0x0102_0408_1020_4080u64 << (8 * d2)
+    } else {
+        0x0102_0408_1020_4080u64 >> (-8 * d2)
+    };
+    (rise | fall) ^ (1u64 << sq)
+}
+
+const fn king_adj(sq: usize) -> u64 {
+    let f = (sq & 7) as i32;
+    let r = (sq >> 3) as i32;
+    let mut mask = 0u64;
+    let mut dr = -1;
+    while dr <= 1 {
+        let mut df = -1;
+        while df <= 1 {
+            if dr != 0 || df != 0 {
+                let nf = f + df;
+                let nr = r + dr;
+                if nf >= 0 && nf < 8 && nr >= 0 && nr < 8 {
+                    mask |= 1u64 << ((nr * 8 + nf) as usize);
+                }
+            }
+            df += 1;
+        }
+        dr += 1;
+    }
+    mask
+}
+
+const fn knight_adj(sq: usize) -> u64 {
+    let f = (sq & 7) as i32;
+    let r = (sq >> 3) as i32;
+    let deltas = [
+        (-2, -1),
+        (-2, 1),
+        (-1, -2),
+        (-1, 2),
+        (1, -2),
+        (1, 2),
+        (2, -1),
+        (2, 1),
+    ];
+    let mut mask = 0u64;
+    let mut i = 0;
+    while i < 8 {
+        let nf = f + deltas[i].0;
+        let nr = r + deltas[i].1;
+        if nf >= 0 && nf < 8 && nr >= 0 && nr < 8 {
+            mask |= 1u64 << ((nr * 8 + nf) as usize);
+        }
+        i += 1;
+    }
+    mask
+}
+
+const ROOK_RAYS: [Bitboard; 64] = {
+    let mut table = [Bitboard::EMPTY; 64];
+    let mut sq = 0;
+    while sq < 64 {
+        table[sq] = Bitboard(rook_ray(sq));
+        sq += 1;
+    }
+    table
+};
+
+const BISHOP_RAYS: [Bitboard; 64] = {
+    let mut table = [Bitboard::EMPTY; 64];
+    let mut sq = 0;
+    while sq < 64 {
+        table[sq] = Bitboard(bishop_ray(sq));
+        sq += 1;
+    }
+    table
+};
+
+const ROOK_BOX: [Bitboard; 64] = {
+    let mut table = [Bitboard::EMPTY; 64];
+    let mut king = 0;
+    while king < 64 {
+        let mut adj = king_adj(king);
+        let mut mask = 0u64;
+        while adj != 0 {
+            let sq = adj.trailing_zeros() as usize;
+            mask |= rook_ray(sq);
+            adj &= adj - 1;
+        }
+        table[king] = Bitboard(mask);
+        king += 1;
+    }
+    table
+};
+
+const BISHOP_BOX: [Bitboard; 64] = {
+    let mut table = [Bitboard::EMPTY; 64];
+    let mut king = 0;
+    while king < 64 {
+        let mut adj = king_adj(king);
+        let mut mask = 0u64;
+        while adj != 0 {
+            let sq = adj.trailing_zeros() as usize;
+            mask |= bishop_ray(sq);
+            adj &= adj - 1;
+        }
+        table[king] = Bitboard(mask);
+        king += 1;
+    }
+    table
+};
+
+const KNIGHT_BOX: [Bitboard; 64] = {
+    let mut table = [Bitboard::EMPTY; 64];
+    let mut king = 0;
+    while king < 64 {
+        let mut adj = king_adj(king);
+        let mut mask = 0u64;
+        while adj != 0 {
+            let sq = adj.trailing_zeros() as usize;
+            mask |= knight_adj(sq);
+            adj &= adj - 1;
+        }
+        table[king] = Bitboard(mask);
+        king += 1;
+    }
+    table
+};
+
 /// The squares of the diagonal through a square that climbs toward the
 /// h-file, and of the one that climbs toward the a-file.
 fn diagonals(square: Square) -> (Bitboard, Bitboard) {
@@ -302,6 +451,55 @@ impl Sink for Moves {
                 self.push(Move::promote(before(to, offset), to, role));
             }
         }
+    }
+}
+
+/// The moves handed to it, counted, also tracking the side-to-move king's
+/// non-castling legal move count (`king_moves`).
+struct CountWithKing {
+    total: usize,
+    king: Square,
+    king_moves: u32,
+}
+
+impl Sink for CountWithKing {
+    #[inline(always)]
+    fn drops(&mut self, roles: &[Role], to: Bitboard) {
+        self.total += roles.len() * to.count();
+    }
+
+    #[inline(always)]
+    fn crowns(&mut self, to: Bitboard, _: i32) {
+        self.total += to.count();
+    }
+
+    #[inline(always)]
+    fn any(&self) -> bool {
+        self.total > 0
+    }
+
+    #[inline(always)]
+    fn one(&mut self, _: Move) {
+        self.total += 1;
+    }
+
+    #[inline(always)]
+    fn piece(&mut self, from: Square, to: Bitboard) {
+        let n = to.count();
+        self.total += n;
+        if from == self.king {
+            self.king_moves = n as u32;
+        }
+    }
+
+    #[inline(always)]
+    fn pawns(&mut self, to: Bitboard, _: i32) {
+        self.total += to.count();
+    }
+
+    #[inline(always)]
+    fn promotions(&mut self, to: Bitboard, _: i32) {
+        self.total += 4 * to.count();
     }
 }
 
@@ -431,6 +629,54 @@ pub trait Movers<'a, K: Kind>: Sized {
     }
 }
 
+/// Enemy-attack masks computed once per expanded attacker node in Antichess,
+/// classifying non-offering quiet moves as `plain` for `Rules::GROUP`.
+/// Whenever `!pos.has_capture()` and `(enemy & ours).is_empty()`, moving a
+/// piece off `from` cannot unmask any enemy slider attack onto `ours`, so any
+/// non-double-push move landing outside `enemy` guarantees the opponent has no
+/// capture reply.
+pub struct AntiMover<'a> {
+    pos: &'a Position<Anti>,
+    offers: Bitboard,
+    active: bool,
+}
+
+impl<'a> Movers<'a, Anti> for AntiMover<'a> {
+    #[inline(always)]
+    fn of(pos: &'a Position<Anti>) -> AntiMover<'a> {
+        AntiMover {
+            pos,
+            offers: Bitboard::EMPTY,
+            active: false,
+        }
+    }
+
+    #[inline(always)]
+    fn of_for(pos: &'a Position<Anti>, attacking: bool, need_plain: bool) -> AntiMover<'a> {
+        if !attacking || !need_plain || pos.has_capture() {
+            return Self::of(pos);
+        }
+        let us = pos.turn;
+        let ours = pos.colors[side(us)];
+        let enemy = pos.pseudo_attacks(!us);
+        if (enemy & ours).any() {
+            return Self::of(pos);
+        }
+        AntiMover {
+            pos,
+            offers: enemy,
+            active: true,
+        }
+    }
+}
+
+impl AntiMover<'_> {
+    #[inline(always)]
+    fn is_plain(&self, m: Move) -> bool {
+        self.active && !self.offers.contains(m.to()) && self.pos.passed(m).is_none()
+    }
+}
+
 /// Nothing, in a game whose moves are Antichess's.
 impl<'a, K: Kind> Movers<'a, K> for () {
     #[inline(always)]
@@ -498,7 +744,7 @@ impl<K: Kind> CheckMover<'_, K> {
 /// position is compiled for, so that standard chess pays for none of it.
 pub trait Kind: Clone + Send + Sync + Sized + 'static {
     /// shakmaty's position of the game.
-    type Shakmaty: shakmaty::Position;
+    type Shakmaty: super::Game;
     /// What a position holds beyond chess's.
     type More: Copy + Send + Sync + 'static;
     /// What a position keeps of the checks and pins on its king: `Lines` in
@@ -508,7 +754,7 @@ pub trait Kind: Clone + Send + Sync + Sized + 'static {
     /// the key after a move tells whether the move gives check.
     const COUNTS_CHECKS: bool = false;
     /// Whether the 50-move rule draws the game (`chess::Game::FIFTY`).
-    const FIFTY: bool = true;
+    const FIFTY: bool = <Self::Shakmaty as super::Game>::FIFTY;
     /// Whether the game is played with Antichess's moves in place of
     /// chess's: a king is a piece like the others, with no check to answer
     /// and no castling, a pawn promotes to one too, and a side that can take
@@ -791,7 +1037,6 @@ impl Kind for Crazy {
     type Pins = Lines;
     type Effect = ();
     type Mover<'a> = CheckMover<'a, Crazy>;
-    const FIFTY: bool = false;
     const DROPS: bool = true;
 
     fn more(pos: &Crazyhouse) -> Hands {
@@ -896,7 +1141,7 @@ impl Kind for Anti {
     type More = ();
     type Pins = ();
     type Effect = ();
-    type Mover<'a> = ();
+    type Mover<'a> = AntiMover<'a>;
     const ANTI: bool = true;
 
     fn more(_: &Antichess) {}
@@ -909,51 +1154,43 @@ impl Kind for Anti {
     fn cannot_win(_: &Position<Anti>, _: Color) -> bool {
         false
     }
+
+    #[inline(always)]
+    fn plain(mover: &AntiMover<'_>, m: Move) -> bool {
+        mover.is_plain(m)
+    }
+}
+
+impl<K: Kind> Position<K> {
+    /// Squares attacked by any piece of `color` on `self.occupied`.
+    #[inline]
+    pub(crate) fn pseudo_attacks(&self, color: Color) -> Bitboard {
+        let theirs = self.colors[side(color)];
+        let pawns = self.roles[Role::Pawn as usize] & theirs;
+        let (west, east) = if color.is_white() { (7, 9) } else { (-9, -7) };
+        let mut att = (pawns & !Bitboard::from_file(File::A)).shift(west)
+            | (pawns & !Bitboard::from_file(File::H)).shift(east);
+        for sq in self.roles[Role::Knight as usize] & theirs {
+            att |= attacks::knight_attacks(sq);
+        }
+        for sq in self.roles[Role::King as usize] & theirs {
+            att |= attacks::king_attacks(sq);
+        }
+        for sq in (self.roles[Role::Bishop as usize] | self.roles[Role::Queen as usize]) & theirs {
+            att |= attacks::bishop_attacks(sq, self.occupied);
+        }
+        for sq in (self.roles[Role::Rook as usize] | self.roles[Role::Queen as usize]) & theirs {
+            att |= attacks::rook_attacks(sq, self.occupied);
+        }
+        att
+    }
 }
 
 impl Position<Anti> {
     /// Whether the side to move has at least one legal Antichess capture.
     #[inline]
     pub fn has_capture(&self) -> bool {
-        let us = self.turn;
-        let ours = self.colors[side(us)];
-        let theirs = self.colors[side(!us)];
-        let role = |r: Role| self.roles[r as usize] & ours;
-        let pawns = role(Role::Pawn);
-        let (west, east) = if us.is_white() { (7, 9) } else { (-9, -7) };
-        if (((pawns & !Bitboard::from_file(File::A)).shift(west)
-            | (pawns & !Bitboard::from_file(File::H)).shift(east))
-            & theirs)
-            .any()
-        {
-            return true;
-        }
-        if let Some(to) = self.ep
-            && (pawns & attacks::pawn_attacks(!us, to)).any()
-        {
-            return true;
-        }
-        for from in role(Role::Knight) {
-            if (attacks::knight_attacks(from) & theirs).any() {
-                return true;
-            }
-        }
-        for from in role(Role::Bishop) | role(Role::Queen) {
-            if (attacks::bishop_attacks(from, self.occupied) & theirs).any() {
-                return true;
-            }
-        }
-        for from in role(Role::Rook) | role(Role::Queen) {
-            if (attacks::rook_attacks(from, self.occupied) & theirs).any() {
-                return true;
-            }
-        }
-        for from in role(Role::King) {
-            if (attacks::king_attacks(from) & theirs).any() {
-                return true;
-            }
-        }
-        false
+        self.anti_has_capture()
     }
 
     /// shakmaty's position of this one, for what reads shakmaty's, as the
@@ -1086,6 +1323,12 @@ impl<K: Kind> Position<K> {
     #[inline(always)]
     pub fn has_ep(&self) -> bool {
         self.ep.is_some()
+    }
+
+    /// The legal en passant destination square, if one is currently available.
+    #[inline(always)]
+    pub fn ep(&self) -> Option<Square> {
+        self.ep
     }
 
     /// Per-side 24-bit material counts `(white, black)`, four bits per role
@@ -1335,6 +1578,130 @@ impl<K: Kind> Position<K> {
                 | (attacks::pawn_attacks(!color, square) & roles[Role::Pawn as usize]))
     }
 
+    /// Whether any piece of `color` attacks `square` with `occupied`, short-
+    /// circuiting cheap non-slider checks before slider magic lookups.
+    #[inline(always)]
+    fn is_attacked(&self, square: Square, color: Color, occupied: Bitboard) -> bool {
+        let theirs = self.colors[side(color)];
+        let roles = &self.roles;
+        if (theirs
+            & ((attacks::pawn_attacks(!color, square) & roles[Role::Pawn as usize])
+                | (attacks::knight_attacks(square) & roles[Role::Knight as usize])
+                | (attacks::king_attacks(square) & roles[Role::King as usize])))
+            .any()
+        {
+            return true;
+        }
+        let diagonal = theirs & (roles[Role::Bishop as usize] | roles[Role::Queen as usize]);
+        if diagonal.any() && (attacks::bishop_attacks(square, occupied) & diagonal).any() {
+            return true;
+        }
+        let straight = theirs & (roles[Role::Rook as usize] | roles[Role::Queen as usize]);
+        straight.any() && (attacks::rook_attacks(square, occupied) & straight).any()
+    }
+
+    /// Subset of `candidates` (adjacent to `king`) not attacked by `!defender`
+    /// with `occupied`, eliminating pawn/king/knight attacks in bulk and
+    /// checking only the smaller of remaining candidates vs box-aligned sliders.
+    #[inline(always)]
+    fn safe_king_squares(
+        &self,
+        king: Square,
+        defender: Color,
+        mut candidates: Bitboard,
+        occupied: Bitboard,
+    ) -> Bitboard {
+        if candidates.is_empty() {
+            return Bitboard::EMPTY;
+        }
+        let attacker = !defender;
+        let theirs = self.colors[side(attacker)];
+        let roles = &self.roles;
+        if let Some(enemy_king) = (theirs & roles[Role::King as usize]).first() {
+            candidates &= !attacks::king_attacks(enemy_king);
+        }
+        let pawns = theirs & roles[Role::Pawn as usize];
+        if pawns.any() {
+            let a_file = Bitboard::from_file(File::A);
+            let h_file = Bitboard::from_file(File::H);
+            let pawn_attacks = if attacker.is_white() {
+                (pawns & !a_file).shift(7) | (pawns & !h_file).shift(9)
+            } else {
+                (pawns & !a_file).shift(-9) | (pawns & !h_file).shift(-7)
+            };
+            candidates &= !pawn_attacks;
+        }
+        if candidates.is_empty() {
+            return Bitboard::EMPTY;
+        }
+        let ki = king as usize;
+        for sq in theirs & roles[Role::Knight as usize] & KNIGHT_BOX[ki] {
+            candidates &= !attacks::knight_attacks(sq);
+        }
+        if candidates.is_empty() {
+            return Bitboard::EMPTY;
+        }
+        let queens = theirs & roles[Role::Queen as usize];
+        let rooks = ((theirs & roles[Role::Rook as usize]) | queens) & ROOK_BOX[ki];
+        if rooks.any() {
+            if candidates.count() < rooks.count() {
+                let mut keep = candidates;
+                for sq in candidates {
+                    if (attacks::rook_attacks(sq, occupied) & rooks).any() {
+                        keep.discard(sq);
+                    }
+                }
+                candidates = keep;
+            } else {
+                for sq in rooks {
+                    if (ROOK_RAYS[sq as usize] & candidates).any() {
+                        candidates &= !attacks::rook_attacks(sq, occupied);
+                        if candidates.is_empty() {
+                            return Bitboard::EMPTY;
+                        }
+                    }
+                }
+            }
+            if candidates.is_empty() {
+                return Bitboard::EMPTY;
+            }
+        }
+        let bishops = ((theirs & roles[Role::Bishop as usize]) | queens) & BISHOP_BOX[ki];
+        if bishops.any() {
+            if candidates.count() < bishops.count() {
+                let mut keep = candidates;
+                for sq in candidates {
+                    if (attacks::bishop_attacks(sq, occupied) & bishops).any() {
+                        keep.discard(sq);
+                    }
+                }
+                candidates = keep;
+            } else {
+                for sq in bishops {
+                    if (BISHOP_RAYS[sq as usize] & candidates).any() {
+                        candidates &= !attacks::bishop_attacks(sq, occupied);
+                        if candidates.is_empty() {
+                            return Bitboard::EMPTY;
+                        }
+                    }
+                }
+            }
+        }
+        candidates
+    }
+
+    /// Safe flight squares for `defender`'s king: adjacent squares not occupied
+    /// by `defender` and not attacked by `!defender` (sliders X-raying the king).
+    #[inline]
+    pub fn king_flights(&self, defender: Color) -> u32 {
+        let Some(king) = self.by(defender, Role::King).first() else {
+            return 0;
+        };
+        let candidates = attacks::king_attacks(king) & !self.colors[side(defender)];
+        self.safe_king_squares(king, defender, candidates, self.occupied.without(king))
+            .count() as u32
+    }
+
     /// Works out what the moves of the side to move depend on: its king, the
     /// checks on it and the blockers of its lines.
     fn look(&mut self) {
@@ -1347,20 +1714,26 @@ impl<K: Kind> Position<K> {
             .first()
             .expect("a king in a game with checks");
         let roles = &self.roles;
+        let theirs = self.colors[side(!us)];
         let diagonal = roles[Role::Bishop as usize] | roles[Role::Queen as usize];
         let straight = roles[Role::Rook as usize] | roles[Role::Queen as usize];
-        let snipers = self.colors[side(!us)]
-            & ((attacks::rook_attacks(king, Bitboard::EMPTY) & straight)
-                | (attacks::bishop_attacks(king, Bitboard::EMPTY) & diagonal));
+        let ki = king as usize;
+        let snipers = theirs & ((ROOK_RAYS[ki] & straight) | (BISHOP_RAYS[ki] & diagonal));
         let mut blockers = Bitboard::EMPTY;
+        let mut checkers = theirs
+            & ((attacks::knight_attacks(king) & roles[Role::Knight as usize])
+                | (attacks::pawn_attacks(us, king) & roles[Role::Pawn as usize])
+                | (attacks::king_attacks(king) & roles[Role::King as usize]));
         for sniper in snipers {
             let between = attacks::between(king, sniper) & self.occupied;
-            if !between.more_than_one() {
+            if between.is_empty() {
+                checkers.add(sniper);
+            } else if !between.more_than_one() {
                 blockers |= between;
             }
         }
         self.king = king;
-        self.pins = K::Pins::of(self.attackers(king, !us, self.occupied), blockers);
+        self.pins = K::Pins::of(checkers, blockers);
     }
 
     /// Whether taking en passant from a square leaves the king safe.
@@ -1395,6 +1768,29 @@ impl<K: Kind> Position<K> {
         moves
     }
 
+    /// How many legal moves there are, plus the side-to-move king's safe
+    /// adjacent flight squares (`king_flights(self.turn)`), or in Antichess
+    /// `u32::from(has_capture)`, computed in one pass.
+    pub fn count_with_king(&self) -> (usize, u32) {
+        if K::OWN_MOVES {
+            return (K::count(self), 0);
+        }
+        if K::ANTI {
+            let (count, has_capture) = self.count_unbound_with_capture();
+            return (count, u32::from(has_capture));
+        }
+        let mut count = CountWithKing {
+            total: 0,
+            king: self.king,
+            king_moves: 0,
+        };
+        self.generate(&mut count);
+        debug_assert!(
+            K::won(&self.more).is_some() || count.king_moves == self.king_flights(self.turn)
+        );
+        (count.total, count.king_moves)
+    }
+
     /// How many legal moves there are, without listing them.
     pub fn count(&self) -> usize {
         if K::OWN_MOVES {
@@ -1406,6 +1802,152 @@ impl<K: Kind> Position<K> {
         let mut count = Count(0);
         self.generate(&mut count);
         count.0
+    }
+
+    /// Whether the side to move has at least one legal move, returning on the
+    /// first move found instead of enumerating the full move count.
+    pub fn has_legal_move(&self) -> bool {
+        if K::OWN_MOVES {
+            return K::count(self) > 0;
+        }
+        if K::ANTI {
+            return self.has_anti_move();
+        }
+        if K::won(&self.more).is_some() {
+            return false;
+        }
+        let us = self.turn;
+        let ours = self.colors[side(us)];
+        let checkers = self.pins.checkers();
+        let blockers = self.pins.blockers();
+        let free = ours & !blockers;
+        if checkers.is_empty() {
+            let empty = !self.occupied;
+            let theirs = self.colors[side(!us)];
+            let free_pawns = self.roles[Role::Pawn as usize] & free;
+            if free_pawns.any() {
+                let (west, east, forward) = if us.is_white() {
+                    (7, 9, 8)
+                } else {
+                    (-9, -7, -8)
+                };
+                if (free_pawns.shift(forward) & empty).any()
+                    || (((free_pawns & !Bitboard::from_file(File::A)).shift(west)
+                        | (free_pawns & !Bitboard::from_file(File::H)).shift(east))
+                        & theirs)
+                        .any()
+                {
+                    return true;
+                }
+            }
+            for from in self.roles[Role::Knight as usize] & free {
+                if (attacks::knight_attacks(from) & !ours).any() {
+                    return true;
+                }
+            }
+            for from in
+                (self.roles[Role::Bishop as usize] | self.roles[Role::Queen as usize]) & free
+            {
+                if (attacks::bishop_attacks(from, self.occupied) & !ours).any() {
+                    return true;
+                }
+            }
+            for from in (self.roles[Role::Rook as usize] | self.roles[Role::Queen as usize]) & free
+            {
+                if (attacks::rook_attacks(from, self.occupied) & !ours).any() {
+                    return true;
+                }
+            }
+            for to in attacks::king_attacks(self.king) & !ours {
+                if !self.is_attacked(to, !us, self.occupied) {
+                    return true;
+                }
+            }
+            if (blockers & ours).any()
+                || self.ep.is_some()
+                || K::DROPS
+                || (K::CHESS960 && self.castling != 0)
+            {
+                return self.count() > 0;
+            }
+            return false;
+        }
+        let sliders = checkers
+            & (self.roles[Role::Bishop as usize]
+                | self.roles[Role::Rook as usize]
+                | self.roles[Role::Queen as usize]);
+        let mut attacked = Bitboard::EMPTY;
+        for checker in sliders {
+            attacked |= attacks::ray(checker, self.king) ^ checker;
+        }
+        for to in attacks::king_attacks(self.king) & !ours & !attacked {
+            if !self.is_attacked(to, !us, self.occupied) {
+                return true;
+            }
+        }
+        let Some(checker) = checkers.single_square() else {
+            return false;
+        };
+        let between = attacks::between(self.king, checker);
+        let target = between.with(checker);
+        for from in self.roles[Role::Knight as usize] & free {
+            if (attacks::knight_attacks(from) & target).any() {
+                return true;
+            }
+        }
+        for from in (self.roles[Role::Bishop as usize] | self.roles[Role::Queen as usize]) & free {
+            if (attacks::bishop_attacks(from, self.occupied) & target).any() {
+                return true;
+            }
+        }
+        for from in (self.roles[Role::Rook as usize] | self.roles[Role::Queen as usize]) & free {
+            if (attacks::rook_attacks(from, self.occupied) & target).any() {
+                return true;
+            }
+        }
+        let free_pawns = self.roles[Role::Pawn as usize] & free;
+        if free_pawns.any() {
+            if (free_pawns & attacks::pawn_attacks(!us, checker)).any() {
+                return true;
+            }
+            if between.any() {
+                let forward = if us.is_white() { 8 } else { -8 };
+                let single = free_pawns.shift(forward) & !self.occupied;
+                if (single & between).any() {
+                    return true;
+                }
+                let fourth = if us.is_white() {
+                    Bitboard::SOUTH
+                } else {
+                    Bitboard::NORTH
+                };
+                if (single.shift(forward) & fourth & !self.occupied & between).any() {
+                    return true;
+                }
+            }
+        }
+        if let Some(to) = self.ep {
+            for from in self.by(us, Role::Pawn) & attacks::pawn_attacks(!us, to) {
+                if self.passes_safely(from, to) {
+                    return true;
+                }
+            }
+        }
+        if let Some(hand) = K::hand(&self.more, us)
+            && between.any()
+        {
+            if hand[Role::Knight as usize] > 0
+                || hand[Role::Bishop as usize] > 0
+                || hand[Role::Rook as usize] > 0
+                || hand[Role::Queen as usize] > 0
+            {
+                return true;
+            }
+            if hand[Role::Pawn as usize] > 0 && (between & !Bitboard::BACKRANKS).any() {
+                return true;
+            }
+        }
+        false
     }
 
     /// The legal moves in shakmaty's order: taking en passant; then, out of
@@ -1501,6 +2043,11 @@ impl<K: Kind> Position<K> {
     /// piece's attacks once, for its captures and for its other moves, which
     /// count only where nothing can be taken.
     fn count_unbound(&self) -> usize {
+        self.count_unbound_with_capture().0
+    }
+
+    /// Counts Antichess legal moves and reports whether any capture exists.
+    fn count_unbound_with_capture(&self) -> (usize, bool) {
         let us = self.turn;
         let ours = self.colors[side(us)];
         let theirs = self.colors[side(!us)];
@@ -1532,7 +2079,7 @@ impl<K: Kind> Position<K> {
             for from in role(Role::King) {
                 takes += (attacks::king_attacks(from) & theirs).count();
             }
-            return takes;
+            return (takes, true);
         }
         let mut quiet = 0;
         let mut add = |attacked: Bitboard| {
@@ -1553,7 +2100,7 @@ impl<K: Kind> Position<K> {
             add(attacks::king_attacks(from));
         }
         if takes > 0 {
-            return takes;
+            return (takes, true);
         }
         let single = pawns.shift(forward) & empty;
         let fourth = if us.is_white() {
@@ -1561,7 +2108,10 @@ impl<K: Kind> Position<K> {
         } else {
             Bitboard::NORTH
         };
-        quiet + reaching(single) + (single.shift(forward) & fourth & empty).count()
+        (
+            quiet + reaching(single) + (single.shift(forward) & fourth & empty).count(),
+            false,
+        )
     }
 
     /// Antichess's moves to `target`: every piece's but the kings', then the
@@ -1595,58 +2145,65 @@ impl<K: Kind> Position<K> {
         let ours = self.colors[side(us)];
         let theirs = self.colors[side(!us)];
         let pawns = self.roles[Role::Pawn as usize] & ours;
-        // The pawns that may push, take toward the h-file as they climb the
-        // board (White's to the east, Black's to the west) and take the
-        // other way.
-        let (pushing, rising, falling) = if (self.pins.blockers() & pawns).any() {
-            let free = !self.pins.blockers();
-            let (rise, fall) = diagonals(self.king);
-            (
-                pawns & (free | Bitboard::from_file(self.king.file())),
-                pawns & (free | rise),
-                pawns & (free | fall),
-            )
-        } else {
-            (pawns, pawns, pawns)
-        };
-        let a_file = Bitboard::from_file(File::A);
-        let h_file = Bitboard::from_file(File::H);
-        // Captures toward the a-file, then toward the h-file.
-        let (west, east, forward) = if us.is_white() {
-            (7, 9, 8)
-        } else {
-            (-9, -7, -8)
-        };
-        let (west_pawns, east_pawns) = if us.is_white() {
-            (falling, rising)
-        } else {
-            (rising, falling)
-        };
-        for (takers, edge, offset) in [(west_pawns, a_file, west), (east_pawns, h_file, east)] {
-            let captures = (takers & !edge).shift(offset) & theirs & target;
-            sink.pawns(captures & !Bitboard::BACKRANKS, offset);
-            sink.promotions(captures & Bitboard::BACKRANKS, offset);
+        let blockers = self.pins.blockers();
+        if pawns.any() {
+            // The pawns that may push, take toward the h-file as they climb the
+            // board (White's to the east, Black's to the west) and take the
+            // other way.
+            let (pushing, rising, falling) = if (blockers & pawns).any() {
+                let free = !blockers;
+                let (rise, fall) = diagonals(self.king);
+                (
+                    pawns & (free | Bitboard::from_file(self.king.file())),
+                    pawns & (free | rise),
+                    pawns & (free | fall),
+                )
+            } else {
+                (pawns, pawns, pawns)
+            };
+            let a_file = Bitboard::from_file(File::A);
+            let h_file = Bitboard::from_file(File::H);
+            // Captures toward the a-file, then toward the h-file.
+            let (west, east, forward) = if us.is_white() {
+                (7, 9, 8)
+            } else {
+                (-9, -7, -8)
+            };
+            let (west_pawns, east_pawns) = if us.is_white() {
+                (falling, rising)
+            } else {
+                (rising, falling)
+            };
+            for (takers, edge, offset) in [(west_pawns, a_file, west), (east_pawns, h_file, east)] {
+                let captures = (takers & !edge).shift(offset) & theirs & target;
+                sink.pawns(captures & !Bitboard::BACKRANKS, offset);
+                sink.promotions(captures & Bitboard::BACKRANKS, offset);
+            }
+            let single = pushing.shift(forward) & !self.occupied;
+            sink.pawns(single & target & !Bitboard::BACKRANKS, forward);
+            sink.promotions(single & target & Bitboard::BACKRANKS, forward);
+            let fourth = if us.is_white() {
+                Bitboard::SOUTH
+            } else {
+                Bitboard::NORTH
+            };
+            let double = single.shift(forward) & fourth & !self.occupied;
+            sink.pawns(double & target, 2 * forward);
         }
-        let single = pushing.shift(forward) & !self.occupied;
-        sink.pawns(single & target & !Bitboard::BACKRANKS, forward);
-        sink.promotions(single & target & Bitboard::BACKRANKS, forward);
-        let fourth = if us.is_white() {
-            Bitboard::SOUTH
-        } else {
-            Bitboard::NORTH
-        };
-        let double = single.shift(forward) & fourth & !self.occupied;
-        sink.pawns(double & target, 2 * forward);
 
-        for role in [Role::Knight, Role::Bishop, Role::Rook, Role::Queen] {
+        // A pinned knight can never stay on its pin ray.
+        for from in self.roles[Role::Knight as usize] & ours & !blockers {
+            sink.piece(from, attacks::knight_attacks(from) & target);
+        }
+        let has_pins = (blockers & ours).any();
+        for role in [Role::Bishop, Role::Rook, Role::Queen] {
             for from in self.roles[role as usize] & ours {
                 let mut to = match role {
-                    Role::Knight => attacks::knight_attacks(from),
                     Role::Bishop => attacks::bishop_attacks(from, self.occupied),
                     Role::Rook => attacks::rook_attacks(from, self.occupied),
                     _ => attacks::queen_attacks(from, self.occupied),
                 } & target;
-                if self.pins.blockers().contains(from) {
+                if has_pins && blockers.contains(from) {
                     to &= attacks::ray(self.king, from);
                 }
                 sink.piece(from, to);
@@ -1656,12 +2213,8 @@ impl<K: Kind> Position<K> {
 
     /// The king's moves to the squares of `target` that are not attacked.
     fn kings<S: Sink>(&self, target: Bitboard, sink: &mut S) {
-        let mut safe = Bitboard::EMPTY;
-        for to in attacks::king_attacks(self.king) & target {
-            if self.attackers(to, !self.turn, self.occupied).is_empty() {
-                safe.add(to);
-            }
-        }
+        let candidates = attacks::king_attacks(self.king) & target;
+        let safe = self.safe_king_squares(self.king, self.turn, candidates, self.occupied);
         sink.piece(self.king, safe);
     }
 
@@ -1702,11 +2255,11 @@ impl<K: Kind> Position<K> {
             rook
         };
         let after = self.occupied ^ king ^ rook ^ castling_side.rook_to(us);
-        if self.attackers(king_to, !us, after).any() {
+        if self.is_attacked(king_to, !us, after) {
             return;
         }
         for square in attacks::between(king, king_to).with(king) {
-            if self.attackers(square, !us, self.occupied ^ king).any() {
+            if self.is_attacked(square, !us, self.occupied ^ king) {
                 return;
             }
         }
@@ -1988,11 +2541,122 @@ impl<K: Kind> Position<K> {
         next
     }
 
+    /// Whether the side to move has at least one legal Antichess capture.
+    #[inline]
+    fn anti_has_capture(&self) -> bool {
+        let us = self.turn;
+        let ours = self.colors[side(us)];
+        let theirs = self.colors[side(!us)];
+        let role = |r: Role| self.roles[r as usize] & ours;
+        let pawns = role(Role::Pawn);
+        let (west, east) = if us.is_white() { (7, 9) } else { (-9, -7) };
+        if (((pawns & !Bitboard::from_file(File::A)).shift(west)
+            | (pawns & !Bitboard::from_file(File::H)).shift(east))
+            & theirs)
+            .any()
+        {
+            return true;
+        }
+        if let Some(to) = self.ep
+            && (pawns & attacks::pawn_attacks(!us, to)).any()
+        {
+            return true;
+        }
+        for from in role(Role::Knight) {
+            if (attacks::knight_attacks(from) & theirs).any() {
+                return true;
+            }
+        }
+        for from in role(Role::Bishop) | role(Role::Queen) {
+            if (attacks::bishop_attacks(from, self.occupied) & theirs).any() {
+                return true;
+            }
+        }
+        for from in role(Role::Rook) | role(Role::Queen) {
+            if (attacks::rook_attacks(from, self.occupied) & theirs).any() {
+                return true;
+            }
+        }
+        for from in role(Role::King) {
+            if (attacks::king_attacks(from) & theirs).any() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether a packed move `m` (from a similar position's proof) is legal
     /// here, checking normal moves via bitboards without full move generation.
     pub fn is_legal(&self, m: Move) -> bool {
-        if K::OWN_MOVES || K::ANTI {
+        if K::OWN_MOVES {
             return self.moves().as_slice().contains(&m);
+        }
+        if K::ANTI {
+            if Self::dropped(m).is_some() || m.is_castle() {
+                return false;
+            }
+            let us = self.turn;
+            let (from, to) = (m.from(), m.to());
+            let Some(moved) = self.piece_at(from) else {
+                return false;
+            };
+            if moved.color != us {
+                return false;
+            }
+            if m.is_en_passant() {
+                return moved.role == Role::Pawn
+                    && self.ep == Some(to)
+                    && attacks::pawn_attacks(us, from).contains(to);
+            }
+            if self.colors[side(us)].contains(to) {
+                return false;
+            }
+            let promo = m.promotion();
+            let is_cap = self.colors[side(!us)].contains(to);
+            let pseudo = match moved.role {
+                Role::King => promo.is_none() && attacks::king_attacks(from).contains(to),
+                Role::Knight => promo.is_none() && attacks::knight_attacks(from).contains(to),
+                Role::Bishop => {
+                    promo.is_none() && attacks::bishop_attacks(from, self.occupied).contains(to)
+                }
+                Role::Rook => {
+                    promo.is_none() && attacks::rook_attacks(from, self.occupied).contains(to)
+                }
+                Role::Queen => {
+                    promo.is_none() && attacks::queen_attacks(from, self.occupied).contains(to)
+                }
+                Role::Pawn => {
+                    let back = if us.is_white() {
+                        Rank::Eighth
+                    } else {
+                        Rank::First
+                    };
+                    if (to.rank() == back) != promo.is_some() {
+                        false
+                    } else if is_cap {
+                        attacks::pawn_attacks(us, from).contains(to)
+                    } else {
+                        let step = if us.is_white() { 8i32 } else { -8i32 };
+                        let diff = i32::from(to) - i32::from(from);
+                        if diff == step {
+                            true
+                        } else if diff == 2 * step {
+                            let start_rank = if us.is_white() {
+                                Rank::Second
+                            } else {
+                                Rank::Seventh
+                            };
+                            from.rank() == start_rank
+                                && !self
+                                    .occupied
+                                    .contains(Square::new((i32::from(from) + step) as u32))
+                        } else {
+                            false
+                        }
+                    }
+                }
+            };
+            return pseudo && (is_cap || !self.anti_has_capture());
         }
         if K::won(&self.more).is_some() {
             return false;
@@ -2012,9 +2676,7 @@ impl<K: Kind> Position<K> {
         if moved.role == Role::King {
             return promo.is_none()
                 && attacks::king_attacks(from).contains(to)
-                && self
-                    .attackers(to, !us, self.occupied.without(from))
-                    .is_empty();
+                && !self.is_attacked(to, !us, self.occupied.without(from));
         }
         let checkers = self.pins.checkers();
         if let Some(checker) = checkers.single_square() {
@@ -2106,6 +2768,152 @@ impl<K: Kind> Position<K> {
         // What a check or an en passant file adds, `key` already counts.
         next.key = key;
         next
+    }
+
+    /// Lightweight play for scoring a fresh Antichess child (`Play::after`):
+    /// updates bitboards, `turn`, `ep`, and `key` without recomputing Zobrist
+    /// hashes, `halfmoves`, castling, pins/checks, or `squares`.
+    /// Callers must only invoke bitboard-based queries (`count_unbound`,
+    /// `count_unbound_with_capture`, `has_anti_move`, `ending`, `cannot_win`,
+    /// `cannot_win_within`, `has_capture`, `placed_position`) on the returned
+    /// position, or materialize `squares` via `with_squares()`.
+    #[inline(always)]
+    pub(crate) fn play_for_start_anti(&self, m: Move, key: u64) -> Position<K> {
+        debug_assert!(K::ANTI);
+        let us = self.turn;
+        let (from, to) = (m.from(), m.to());
+        let mut next: Position<K> = Position {
+            squares: [0; 64],
+            roles: self.roles,
+            colors: self.colors,
+            occupied: self.occupied,
+            turn: !us,
+            castling: 0,
+            ep: None,
+            halfmoves: 0,
+            key,
+            king: Square::A1,
+            pins: self.pins,
+            more: self.more,
+        };
+        if m.is_en_passant() {
+            next.take_bits(from, us.pawn());
+            next.take_bits(Square::from_coords(to.file(), from.rank()), (!us).pawn());
+            next.put_bits(to, us.pawn());
+        } else {
+            let moved = self.piece_at(from).expect("a piece to move");
+            next.take_bits(from, moved);
+            if let Some(captured) = self.piece_at(to) {
+                next.take_bits(to, captured);
+            }
+            next.put_bits(to, m.promotion().map_or(moved, |role| role.of(us)));
+            if moved.role == Role::Pawn && (to as i32 - from as i32).abs() == 16 {
+                let over = Square::new((from as u32 + to as u32) / 2);
+                if (attacks::pawn_attacks(us, over) & self.by(!us, Role::Pawn)).any() {
+                    next.ep = Some(over);
+                }
+            }
+        }
+        next
+    }
+
+    /// Populates `squares` from bitboards (`roles` and `colors`), for cold
+    /// paths receiving a `play_for_start*` position before calling `play()`.
+    #[inline]
+    pub(crate) fn with_squares(&self) -> Position<K> {
+        let mut full = *self;
+        full.squares = [0; 64];
+        for color in Color::ALL {
+            let side_bb = self.by_color(color);
+            for role in Role::ALL {
+                let c = code(role.of(color));
+                for sq in side_bb & self.by_role(role) {
+                    full.squares[sq as usize] = c;
+                }
+            }
+        }
+        full
+    }
+
+    /// Lightweight play for scoring a fresh child (`Play::after`): updates
+    /// bitboards, castling, pins/checks, `more` and `ep` using the known `key`
+    /// without recomputing Zobrist hashes, `halfmoves` or `squares`.
+    /// Callers must only invoke bitboard-based queries (`count`,
+    /// `count_with_king`, `has_legal_move`, `ending`, `cannot_win`,
+    /// `king_flights`, `board`) on the returned position.
+    #[inline(always)]
+    pub(crate) fn play_for_start(&self, m: Move, key: u64) -> Position<K> {
+        debug_assert!(!K::OWN_MOVES && !K::ANTI);
+        let us = self.turn;
+        let (from, to) = (m.from(), m.to());
+        let (more, _) = K::moved(self, m);
+        let mut next: Position<K> = Position {
+            squares: [0; 64],
+            roles: self.roles,
+            colors: self.colors,
+            occupied: self.occupied,
+            turn: !us,
+            castling: self.castling,
+            ep: None,
+            halfmoves: 0,
+            key,
+            king: self.king,
+            pins: self.pins,
+            more,
+        };
+        let mut passed = None;
+        if let Some(role) = Self::dropped(m) {
+            next.put_bits(to, role.of(us));
+        } else if Self::castles(m) {
+            let castling_side = CastlingSide::from_queen_side(to < from);
+            next.take_bits(from, us.king());
+            next.take_bits(to, us.rook());
+            next.put_bits(castling_side.rook_to(us), us.rook());
+            next.put_bits(castling_side.king_to(us), us.king());
+            next.castling = self.castling & !color_rights(us);
+        } else if m.is_en_passant() {
+            next.take_bits(from, us.pawn());
+            next.take_bits(Square::from_coords(to.file(), from.rank()), (!us).pawn());
+            next.put_bits(to, us.pawn());
+        } else {
+            let moved = self.piece_at(from).expect("a piece to move");
+            next.take_bits(from, moved);
+            if let Some(captured) = self.piece_at(to) {
+                next.take_bits(to, captured);
+            }
+            next.put_bits(to, m.promotion().map_or(moved, |role| role.of(us)));
+            next.castling = self.rights_after(moved, from, to);
+            if moved.role == Role::Pawn && (to as i32 - from as i32).abs() == 16 {
+                let over = Square::new((from as u32 + to as u32) / 2);
+                if (attacks::pawn_attacks(us, over) & self.by(!us, Role::Pawn)).any() {
+                    passed = Some(over);
+                }
+            }
+        }
+        next.look();
+        if K::COUNTS_CHECKS {
+            next.more = K::after(next.more, us, next.pins.checkers().any());
+        }
+        if let Some(over) = passed
+            && next.takes_in_passing(over)
+        {
+            next.ep = Some(over);
+        }
+        next
+    }
+
+    #[inline(always)]
+    fn take_bits(&mut self, square: Square, piece: Piece) {
+        self.roles[piece.role as usize].discard(square);
+        self.colors[side(piece.color)].discard(square);
+        self.occupied.discard(square);
+    }
+
+    #[inline(always)]
+    fn put_bits(&mut self, square: Square, piece: Piece) {
+        self.roles[piece.role as usize].add(square);
+        self.colors[side(piece.color)].add(square);
+        self.occupied.add(square);
     }
 
     /// Makes of a copy of `before` the position after its legal move `m`,
@@ -2215,6 +3023,238 @@ impl<K: Kind> Position<K> {
     /// Whether `color` can no longer win, whatever is played.
     pub fn cannot_win(&self, color: Color) -> bool {
         K::cannot_win(self, color)
+    }
+
+    /// Branchless 1-step legal-move existence check for Antichess: a slider can
+    /// move or capture iff at least one adjacent square along its ray is outside
+    /// `ours`, so no magic bitboards or loops are needed.
+    #[inline]
+    fn has_anti_move(&self) -> bool {
+        let us = self.turn;
+        let ours = self.colors[side(us)];
+        if ours.is_empty() {
+            return false;
+        }
+        let not_ours = !ours;
+        let empty = !self.occupied;
+        let theirs = self.colors[side(!us)];
+        let pawns = self.roles[Role::Pawn as usize] & ours;
+        if pawns.any() {
+            let (west, east, forward) = if us.is_white() {
+                (7, 9, 8)
+            } else {
+                (-9, -7, -8)
+            };
+            if (pawns.shift(forward) & empty).any()
+                || (((pawns & !Bitboard::from_file(File::A)).shift(west)
+                    | (pawns & !Bitboard::from_file(File::H)).shift(east))
+                    & theirs)
+                    .any()
+                || self
+                    .ep
+                    .is_some_and(|to| (pawns & attacks::pawn_attacks(!us, to)).any())
+            {
+                return true;
+            }
+        }
+        const NOT_A: u64 = !0x0101_0101_0101_0101;
+        const NOT_H: u64 = !0x8080_8080_8080_8080;
+        const NOT_AB: u64 = !0x0303_0303_0303_0303;
+        const NOT_GH: u64 = !0xC0C0_C0C0_C0C0_C0C0;
+        let qk = (self.roles[Role::Queen as usize] | self.roles[Role::King as usize]) & ours;
+        let o = ((self.roles[Role::Rook as usize] & ours) | qk).0;
+        let d = ((self.roles[Role::Bishop as usize] & ours) | qk).0;
+        let n = (self.roles[Role::Knight as usize] & ours).0;
+        let reach = ((o & NOT_A) >> 1)
+            | ((o & NOT_H) << 1)
+            | (o << 8)
+            | (o >> 8)
+            | ((d & NOT_A) << 7)
+            | ((d & NOT_H) << 9)
+            | ((d & NOT_A) >> 9)
+            | ((d & NOT_H) >> 7)
+            | ((n & NOT_A) << 15)
+            | ((n & NOT_H) << 17)
+            | ((n & NOT_AB) << 6)
+            | ((n & NOT_GH) << 10)
+            | ((n & NOT_AB) >> 10)
+            | ((n & NOT_GH) >> 6)
+            | ((n & NOT_A) >> 17)
+            | ((n & NOT_H) >> 15);
+        (reach & not_ours.0) != 0
+    }
+
+    /// Exact Antichess horizon pruning: returns `true` only when `attacker` is
+    /// mathematically guaranteed to retain at least one mobile piece (so cannot
+    /// win by losing all pieces or by self-stalemate) within `left` remaining
+    /// attacker moves.
+    #[inline]
+    pub fn cannot_win_within(&self, attacker: Color, left: u32) -> bool {
+        if !K::ANTI || left >= 16 {
+            return false;
+        }
+        let ours = self.colors[side(attacker)];
+        if ours.is_empty() {
+            return false;
+        }
+        let attacking = self.turn == attacker;
+        if left == 0 && attacking {
+            return false;
+        }
+        let pawns = self.roles[Role::Pawn as usize] & ours;
+        let non_pawns = ours ^ pawns;
+        let w = ours.count() as u32;
+        let p_cnt = pawns.count() as u32;
+        let mut def_cap_cache: Option<u32> = None;
+        let mut def_cap = || -> u32 {
+            if attacking {
+                return 0;
+            }
+            *def_cap_cache.get_or_insert_with(|| u32::from(self.has_pseudo_capture()))
+        };
+        // Combinatorial stalemate bound on an 8x8 board (|ours| <= 16):
+        // 0 pawns cannot stalemate any non-empty subset of non-pawns; 1 pawn
+        // (ranks 2..7) can stalemate at most 1 non-pawn, and only a corner
+        // bishop behind a b2/g2/b7/g7 pawn. When the defender is to move with
+        // no capture available, this ply cannot capture an attacker piece, so
+        // at most `left` captures remain.
+        if p_cnt <= 1 && w <= 16 {
+            let trap = if p_cnt == 0 {
+                0
+            } else {
+                u32::from((non_pawns & self.roles[Role::Bishop as usize]).any())
+            };
+            let non_p = w - p_cnt;
+            let bound = left + trap;
+            if non_p > bound + u32::from(!attacking)
+                || (!attacking && non_p == bound + 1 && def_cap() == 0)
+            {
+                return true;
+            }
+        }
+        if left > 7 {
+            return false;
+        }
+        if left == 0 {
+            let not_ours = !ours;
+            let m1 = self.count_imm_non_pawns(non_pawns, not_ours, 1, 2);
+            if m1 >= 2 {
+                return true;
+            }
+            let fwd = if attacker.is_white() { 8 } else { -8 };
+            let p1 = (pawns.shift(fwd) & !self.occupied).count() as u32;
+            if m1 == 0 && p1 < 2 {
+                return false;
+            }
+            if self.ep.is_none() && m1 + p1 >= 2 {
+                return true;
+            }
+            if m1 + p1 >= 3 {
+                return true;
+            }
+            return (m1 >= 1 || p1 >= 2) && def_cap() == 0;
+        }
+        if w <= 3 && left <= 2 {
+            let kq =
+                non_pawns & (self.roles[Role::King as usize] | self.roles[Role::Queen as usize]);
+            let untrap = if w <= 2 {
+                (kq | (non_pawns
+                    & (self.roles[Role::Rook as usize] | self.roles[Role::Knight as usize])))
+                    .count() as u32
+            } else {
+                kq.count() as u32
+            };
+            if untrap > left + u32::from(!attacking)
+                || (!attacking && untrap == left + 1 && def_cap() == 0)
+            {
+                return true;
+            }
+        }
+        let np_count = w - p_cnt;
+        // For any `1 <= left <= 7`: each of the attacker's `left` moves can
+        // move at most 1 piece and block at most 1 pushable pawn (`<= 2` items
+        // from `m_{left+1} + p1`); each defender move can capture at most 1
+        // piece or block at most 1 pushable pawn (`<= 1` item, plus `<= 1`
+        // extra on ply 1 if an initial en passant capture exists). Thus
+        // `m_{left+1} + p1 >= 3 * left + 1 + !attacking + (!attacking && ep)`
+        // guarantees at least one piece stays mobile at the horizon.
+        let quiet_need = 2 * left + 1;
+        let max_need = quiet_need + u32::from(!attacking);
+        let p_need =
+            3 * left + 1 + u32::from(!attacking) + u32::from(!attacking && self.ep.is_some());
+        let p1 = if left <= 5 && pawns.any() && w >= p_need {
+            let fwd = if attacker.is_white() { 8 } else { -8 };
+            (pawns.shift(fwd) & !self.occupied).count() as u32
+        } else {
+            0
+        };
+        if p1 >= p_need {
+            return true;
+        }
+        let need_for_p = p_need - p1;
+        let check_np = np_count >= quiet_need;
+        let check_mix = p1 > 0 && np_count >= need_for_p;
+        if !check_np && !check_mix {
+            return false;
+        }
+        let limit = match (check_np, check_mix) {
+            (true, true) => max_need.min(need_for_p),
+            (true, false) => max_need,
+            (false, true) => need_for_p,
+            (false, false) => unreachable!(),
+        };
+        let m = self.count_imm_non_pawns(non_pawns, !ours, left + 1, limit);
+        m >= max_need
+            || (p1 > 0 && m + p1 >= p_need)
+            || (!attacking && m == quiet_need && def_cap() == 0)
+    }
+
+    /// Counts attacker non-pawns with at least `need_targets` 1-step adjacent
+    /// target squares outside `ours`, stopping once `limit` are found.
+    #[inline(always)]
+    fn count_imm_non_pawns(
+        &self,
+        non_pawns: Bitboard,
+        not_ours: Bitboard,
+        need_targets: u32,
+        limit: u32,
+    ) -> u32 {
+        let mut count = 0u32;
+        for sq in non_pawns & self.roles[Role::Knight as usize] {
+            if (attacks::knight_attacks(sq) & not_ours).count() as u32 >= need_targets {
+                count += 1;
+                if count >= limit {
+                    return count;
+                }
+            }
+        }
+        for sq in non_pawns & (self.roles[Role::King as usize] | self.roles[Role::Queen as usize]) {
+            if (attacks::king_attacks(sq) & not_ours).count() as u32 >= need_targets {
+                count += 1;
+                if count >= limit {
+                    return count;
+                }
+            }
+        }
+        if need_targets <= 4 {
+            for sq in non_pawns & self.roles[Role::Bishop as usize] {
+                if (diag_step(sq) & not_ours).count() as u32 >= need_targets {
+                    count += 1;
+                    if count >= limit {
+                        return count;
+                    }
+                }
+            }
+            for sq in non_pawns & self.roles[Role::Rook as usize] {
+                if (ortho_step(sq) & not_ours).count() as u32 >= need_targets {
+                    count += 1;
+                    if count >= limit {
+                        return count;
+                    }
+                }
+            }
+        }
+        count
     }
 
     /// Whether nothing can ever be taken, which draws Antichess by Lichess's
@@ -2329,7 +3369,7 @@ impl<K: Kind> crate::dfpn::Board for Position<K> {
     }
 
     fn uci(&self, m: Move) -> String {
-        super::uci(self.to_shakmaty(m))
+        super::move_to_uci(self.to_shakmaty(m), K::CHESS960)
     }
 
     #[inline(always)]
@@ -2342,10 +3382,26 @@ impl<K: Kind> crate::dfpn::Board for Position<K> {
     }
 }
 
+#[inline(always)]
+fn ortho_step(sq: Square) -> Bitboard {
+    const NOT_A: u64 = !0x0101_0101_0101_0101;
+    const NOT_H: u64 = !0x8080_8080_8080_8080;
+    let b = 1u64 << (sq as u32);
+    Bitboard(((b & NOT_A) >> 1) | ((b & NOT_H) << 1) | (b << 8) | (b >> 8))
+}
+
+#[inline(always)]
+fn diag_step(sq: Square) -> Bitboard {
+    const NOT_A: u64 = !0x0101_0101_0101_0101;
+    const NOT_H: u64 = !0x8080_8080_8080_8080;
+    let b = 1u64 << (sq as u32);
+    Bitboard(((b & NOT_A) << 7) | ((b & NOT_H) << 9) | ((b & NOT_A) >> 9) | ((b & NOT_H) >> 7))
+}
+
 #[cfg(test)]
 mod tests {
     use shakmaty::variant::{Antichess, Crazyhouse, ThreeCheck};
-    use shakmaty::{Chess, Color, FromSetup, Position as _, Role};
+    use shakmaty::{Chess, Color, Position as _, Role};
 
     use super::{Anti, Chess960, Crazy, Kind, Movers, Pins as _, Position, Standard, ThreeChecks};
     use crate::chess::{Ending, Game, ending, fen, key, packed, parse_fen, parse_fen_as};
@@ -2398,10 +3454,7 @@ mod tests {
     /// endings and material. Returns how often it met castling, en passant,
     /// promotions, a pawn to take in passing, checks, finished games,
     /// material that cannot win, castling rights lost, and drops.
-    fn plays_as<K: Kind>(starts: &[&str]) -> [u32; 9]
-    where
-        K::Shakmaty: Game + FromSetup,
-    {
+    fn plays_as<K: Kind>(starts: &[&str]) -> [u32; 9] {
         let mut seen = [0u32; 9];
         for (index, start) in starts.iter().enumerate() {
             for seed in 1..=60 {
@@ -2423,6 +3476,7 @@ mod tests {
                         let packed: Vec<_> = legal.iter().map(|&m| packed(m)).collect();
                         assert_eq!(listed.as_slice(), &packed[..], "{at}");
                         assert_eq!(own.count(), legal.len(), "{at}");
+                        assert_eq!(own.has_legal_move(), !legal.is_empty(), "{at}");
                         assert_eq!(own.ending(legal.len()), ending(pos, legal.len()), "{at}");
                         for color in Color::ALL {
                             let cannot = Game::cannot_win(pos, color);
@@ -2522,6 +3576,20 @@ mod tests {
         assert!(seen[..8].iter().all(|&times| times > 20), "{seen:?}");
         let seen = plays_as::<super::Chess960>(&STARTS);
         assert!(seen[..8].iter().all(|&times| times > 20), "{seen:?}");
+    }
+
+    #[test]
+    fn orthodox_castles_follow_the_selected_game() {
+        use crate::dfpn::Board as _;
+
+        let pos: Chess = parse_fen("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1").unwrap();
+        let chess = Position::<Standard>::of(&pos);
+        let chess960 = Position::<Chess960>::of(&pos);
+        for (king, rook) in [("e1g1", "e1h1"), ("e1c1", "e1a1")] {
+            let m = packed(crate::chess::parse_uci(&pos, king).unwrap());
+            assert_eq!(chess.uci(m), king);
+            assert_eq!(chess960.uci(m), rook);
+        }
     }
 
     /// Every game but Chess960 castles from the corners alone: it reads a
@@ -2742,10 +3810,7 @@ mod tests {
     /// promotion) as plain.
     #[test]
     fn check_mover_plain_agrees_with_shakmaty_checks() {
-        fn check_kind<K: Kind>(starts: &[&str])
-        where
-            K::Shakmaty: Game,
-        {
+        fn check_kind<K: Kind>(starts: &[&str]) {
             let (mut checked, mut checks, mut drops) = (0usize, 0usize, 0usize);
             for &start in starts {
                 for seed in 1..=20 {
@@ -2950,6 +4015,61 @@ mod tests {
                 }
             }
         }
+        // Exhaustively verify Antichess bitboard `is_legal` (mandatory captures,
+        // en passant, king promotions, quiet positions).
+        let anti_fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1",
+            "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w - d6 0 2",
+            "2n5/1P6/8/8/8/8/6k1/3RK3 w - - 0 1",
+            "8/1P6/8/8/4p3/3P4/8/4K3 w - - 0 1",
+            "8/1P6/8/8/8/8/2p5/4K3 w - - 0 1",
+            "4k3/8/8/3p4/4P3/8/8/4K3 b - - 0 1",
+        ];
+        let mut anti_corpus: Vec<Move> = Vec::new();
+        for fen in anti_fens {
+            let pos = parse_fen::<Antichess>(fen).unwrap();
+            let fast = Position::<Anti>::of(&pos);
+            anti_corpus.extend_from_slice(fast.moves().as_slice());
+        }
+        for fen in anti_fens {
+            let pos = parse_fen::<Antichess>(fen).unwrap();
+            let fast = Position::<Anti>::of(&pos);
+            let legal = fast.moves();
+            let legal = legal.as_slice();
+            for &m in legal {
+                assert!(fast.is_legal(m), "anti missed legal move {m:?} in {fen}");
+            }
+            for &m in &anti_corpus {
+                assert_eq!(fast.is_legal(m), legal.contains(&m), "anti {m:?} in {fen}");
+            }
+            for from in shakmaty::Square::ALL {
+                for to in shakmaty::Square::ALL {
+                    if from == to {
+                        continue;
+                    }
+                    let normal = Move::normal(from, to);
+                    assert_eq!(
+                        fast.is_legal(normal),
+                        legal.contains(&normal),
+                        "anti normal {normal:?} in {fen}"
+                    );
+                    for role in [
+                        Role::Knight,
+                        Role::Bishop,
+                        Role::Rook,
+                        Role::Queen,
+                        Role::King,
+                    ] {
+                        let promo = Move::promote(from, to, role);
+                        assert_eq!(
+                            fast.is_legal(promo),
+                            legal.contains(&promo),
+                            "anti {promo:?} in {fen}"
+                        );
+                    }
+                }
+            }
+        }
         // Chess960 castling + normal moves.
         let pos960 = parse_fen_as::<Chess>(
             "rk2r1nb/pppppppp/8/8/8/8/PPPPPPPP/RK2R1NB w AEae - 0 1",
@@ -2965,5 +4085,339 @@ mod tests {
         for &m in &corpus {
             assert_eq!(fast960.is_legal(m), legal960.contains(&m));
         }
+    }
+
+    #[test]
+    fn king_flights_matches_count_with_king() {
+        for fen in [
+            START,
+            "r3k2r/pPppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "4k3/8/8/1b6/2N5/3B4/4r3/4K2R w K - 0 1",
+            "4k3/8/8/8/4b3/5n2/8/4K2R w K - 0 1",
+            "2K5/5k2/8/8/5B2/7N/8/8 b - - 0 1",
+            "b7/rp4K1/1p6/1p2BB2/rp6/qp5p/pp5P/k7 b - - 0 1",
+            "8/8/8/3k4/8/8/8/4K2R b - - 0 1",
+            "3qk3/3rQ3/8/8/8/8/8/4K3 b - - 0 1",
+        ] {
+            let pos = parse_fen::<Chess>(fen).unwrap();
+            let fast = Position::<Standard>::of(&pos);
+            let (total, king_moves) = fast.count_with_king();
+            assert_eq!(total, fast.count(), "{fen}");
+            assert_eq!(king_moves, fast.king_flights(fast.turn()), "{fen}");
+            for color in Color::ALL {
+                let king = fast.by(color, Role::King).first().unwrap();
+                let cand = super::attacks::king_attacks(king) & !fast.colors[super::side(color)];
+                let occ = fast.occupied.without(king);
+                let mut naive = super::Bitboard::EMPTY;
+                for sq in cand {
+                    if !fast.is_attacked(sq, !color, occ) {
+                        naive.add(sq);
+                    }
+                }
+                assert_eq!(
+                    fast.safe_king_squares(king, color, cand, occ),
+                    naive,
+                    "{fen}"
+                );
+                assert_eq!(fast.king_flights(color), naive.count() as u32, "{fen}");
+            }
+        }
+    }
+
+    #[test]
+    fn play_for_start_matches_play() {
+        fn check_kind<K: Kind>(fast: &Position<K>, label: &str) {
+            for &m in fast.moves().as_slice() {
+                let full = fast.play(m);
+                let lite = fast.play_for_start(m, full.key());
+                assert_eq!(lite.turn(), full.turn(), "{label} {m:?}");
+                assert_eq!(lite.key(), full.key(), "{label} {m:?}");
+                assert_eq!(lite.is_check(), full.is_check(), "{label} {m:?}");
+                assert_eq!(
+                    lite.has_legal_move(),
+                    full.has_legal_move(),
+                    "{label} {m:?}"
+                );
+                assert_eq!(lite.count(), full.count(), "{label} {m:?}");
+                assert_eq!(
+                    lite.count_with_king(),
+                    full.count_with_king(),
+                    "{label} {m:?}"
+                );
+                let n = full.count();
+                assert_eq!(lite.ending(n), full.ending(n), "{label} {m:?}");
+                assert_eq!(lite.board(), full.board(), "{label} {m:?}");
+                for color in Color::ALL {
+                    assert_eq!(
+                        lite.cannot_win(color),
+                        full.cannot_win(color),
+                        "{label} {m:?}"
+                    );
+                    assert_eq!(
+                        lite.king_flights(color),
+                        full.king_flights(color),
+                        "{label} {m:?}"
+                    );
+                }
+            }
+        }
+
+        for fen in [
+            START,
+            "r3k2r/pPppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/8/8/3pP3/8/8/8/R3K2R w KQkq d6 0 1",
+            "4k3/2P5/8/8/8/8/p7/4K3 w - - 0 1",
+            "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
+        ] {
+            let pos = parse_fen::<Chess>(fen).unwrap();
+            check_kind(&Position::<Standard>::of(&pos), fen);
+            let tc = parse_fen::<ThreeCheck>(fen).unwrap();
+            check_kind(&Position::<ThreeChecks>::of(&tc), fen);
+        }
+        let pos960 = parse_fen_as::<Chess>(
+            "rk2r1nb/pppppppp/8/8/8/8/PPPPPPPP/RK2R1NB w AEae - 0 1",
+            true,
+        )
+        .unwrap();
+        check_kind(&Position::<Chess960>::of(&pos960), "chess960");
+        let zh = parse_fen::<Crazyhouse>(
+            "r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R[PN] w KQkq - 4 4",
+        )
+        .unwrap();
+        check_kind(&Position::<Crazy>::of(&zh), "crazyhouse");
+    }
+
+    #[test]
+    fn play_for_start_anti_matches_play() {
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1",
+            "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w - d6 0 2",
+            "7k/2P5/8/8/3p4/8/2P5/4K3 w - - 0 1",
+            "8/1P5k/8/8/8/8/p7/7K w - - 0 1",
+            "3R4/4R1P1/5K2/8/5N2/8/7P/k7 w - - 1 40",
+            "r1k5/7N/8/8/p4KP1/8/8/7R w - - 0 32",
+        ] {
+            let pos = parse_fen::<Antichess>(fen).unwrap();
+            let fast = Position::<Anti>::of(&pos);
+            for &m in fast.moves().as_slice() {
+                let full = fast.play(m);
+                let lite = fast.play_for_start_anti(m, full.key());
+                assert_eq!(lite.turn(), full.turn(), "{fen} {m:?}");
+                assert_eq!(lite.key(), full.key(), "{fen} {m:?}");
+                assert_eq!(lite.ep(), full.ep(), "{fen} {m:?}");
+                assert_eq!(lite.has_capture(), full.has_capture(), "{fen} {m:?}");
+                assert_eq!(lite.has_legal_move(), full.has_legal_move(), "{fen} {m:?}");
+                assert_eq!(lite.count(), full.count(), "{fen} {m:?}");
+                assert_eq!(
+                    lite.count_with_king(),
+                    full.count_with_king(),
+                    "{fen} {m:?}"
+                );
+                let n = full.count();
+                assert_eq!(lite.ending(n), full.ending(n), "{fen} {m:?}");
+                assert_eq!(lite.board(), full.board(), "{fen} {m:?}");
+                assert_eq!(lite.with_squares().squares, full.squares, "{fen} {m:?}");
+                for color in Color::ALL {
+                    for left in [0, 1, 2, 5, 10] {
+                        assert_eq!(
+                            lite.cannot_win_within(color, left),
+                            full.cannot_win_within(color, left),
+                            "{fen} {m:?} {color:?} {left}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn antichess_cannot_win_within_is_sound() {
+        use super::{diag_step, ortho_step};
+        use shakmaty::{Bitboard, CastlingMode, Rank, Square, attacks};
+
+        for sq in Square::ALL {
+            assert_eq!(ortho_step(sq), attacks::rook_attacks(sq, Bitboard::FULL));
+            assert_eq!(diag_step(sq), attacks::bishop_attacks(sq, Bitboard::FULL));
+        }
+
+        fn exact_wins(pos: &Position<Anti>, attacker: Color, left: u32) -> bool {
+            let moves = pos.moves();
+            match pos.ending(moves.len) {
+                Ending::Won(w) => return w == attacker,
+                Ending::Drawn => return false,
+                Ending::Open => {}
+            }
+            let attacking = pos.turn() == attacker;
+            if left == 0 && attacking {
+                return false;
+            }
+            let next_left = left - u32::from(attacking);
+            if attacking {
+                moves
+                    .as_slice()
+                    .iter()
+                    .any(|&m| exact_wins(&pos.play(m), attacker, next_left))
+            } else {
+                moves
+                    .as_slice()
+                    .iter()
+                    .all(|&m| exact_wins(&pos.play(m), attacker, next_left))
+            }
+        }
+
+        let mut rng = 0x517cc1b727220a95u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let roles = [
+            Role::Pawn,
+            Role::Knight,
+            Role::Bishop,
+            Role::Rook,
+            Role::Queen,
+            Role::King,
+        ];
+        let mut pruned = [0u32; 3];
+        for trial in 0..1500 {
+            let mut setup = shakmaty::Setup::empty();
+            setup.turn = if trial % 2 == 0 {
+                Color::White
+            } else {
+                Color::Black
+            };
+            let n_white = if trial % 5 == 0 {
+                2 + (next() % 2) as usize
+            } else {
+                1 + (next() % 6) as usize
+            };
+            let n_black = 1 + (next() % 4) as usize;
+            let mut used = Bitboard::EMPTY;
+            for (color, count) in [(Color::White, n_white), (Color::Black, n_black)] {
+                for _ in 0..count {
+                    let role = if trial % 4 == 0 && next() % 2 == 0 {
+                        Role::Pawn
+                    } else {
+                        roles[(next() % 6) as usize]
+                    };
+                    for _ in 0..16 {
+                        let sq = if trial % 3 == 0 {
+                            let f = (next() % 3) as u32;
+                            let r = (next() % 3) as u32;
+                            Square::from_coords(shakmaty::File::new(f), shakmaty::Rank::new(r))
+                        } else {
+                            Square::new((next() % 64) as u32)
+                        };
+                        if used.contains(sq)
+                            || (role == Role::Pawn
+                                && matches!(sq.rank(), Rank::First | Rank::Eighth))
+                        {
+                            continue;
+                        }
+                        used.add(sq);
+                        setup.board.set_piece_at(sq, role.of(color));
+                        break;
+                    }
+                }
+            }
+            let Ok(anti) = setup.position::<Antichess>(CastlingMode::Standard) else {
+                continue;
+            };
+            let pos = Position::<Anti>::of(&anti);
+            assert_eq!(
+                pos.has_legal_move(),
+                pos.count() > 0,
+                "has_legal_move mismatch: {}",
+                fen(&anti)
+            );
+            assert_eq!(
+                pos.count_with_king(),
+                (pos.count(), u32::from(pos.has_capture())),
+                "count_with_king mismatch: {}",
+                fen(&anti)
+            );
+            let mover = <Anti as Kind>::Mover::of_for(&pos, true, true);
+            for &m in pos.moves().as_slice() {
+                let child = pos.play(m);
+                if Anti::plain(&mover, m) {
+                    assert!(
+                        !child.has_capture(),
+                        "AntiMover marked capture-offering move as plain: {m:?} at {}",
+                        fen(&anti)
+                    );
+                }
+            }
+            for attacker in Color::ALL {
+                for left in 0..=2u32 {
+                    if pos.cannot_win_within(attacker, left) {
+                        pruned[left as usize] += 1;
+                        assert!(
+                            !exact_wins(&pos, attacker, left),
+                            "FALSE PRUNE at left={left} attacker={attacker:?} fen={}",
+                            fen(&anti)
+                        );
+                    }
+                }
+            }
+            for &m in pos.moves().as_slice() {
+                let child = pos.play(m);
+                assert_eq!(child.has_legal_move(), child.count() > 0);
+                assert_eq!(
+                    child.count_with_king(),
+                    (child.count(), u32::from(child.has_capture()))
+                );
+                if child.ep.is_some() {
+                    for attacker in Color::ALL {
+                        for left in 0..=1u32 {
+                            if child.cannot_win_within(attacker, left) {
+                                pruned[left as usize] += 1;
+                                assert!(
+                                    !exact_wins(&child, attacker, left),
+                                    "FALSE EP PRUNE at left={left} attacker={attacker:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Explicit 1-pawn corner-bishop stalemate edge case: White is ALREADY stalemated!
+        let trapped: Antichess = parse_fen("8/8/8/8/8/1k6/1P6/B7 w - - 0 1").unwrap();
+        let trapped_pos = Position::<Anti>::of(&trapped);
+        assert!(!trapped_pos.has_legal_move());
+        assert!(!trapped_pos.cannot_win_within(Color::White, 0));
+        assert!(!trapped_pos.cannot_win_within(Color::White, 1));
+        // Explicit 2-pawn counterexample: 3 non-pawns (Ra1, Bb1, Ba2) stalemated by 2 pawns!
+        let trapped2: Antichess = parse_fen("8/8/8/8/1p6/1Pp5/B1P5/RB6 w - - 0 1").unwrap();
+        let trapped2_pos = Position::<Anti>::of(&trapped2);
+        assert!(!trapped2_pos.has_legal_move());
+        for left in 0..=3 {
+            assert!(!trapped2_pos.cannot_win_within(Color::White, left));
+        }
+        // Quiet-defender tightening: defender has no capture so max_caps = left, not left + 1.
+        let q0: Antichess = parse_fen("8/8/8/4k3/8/8/8/R7 b - - 0 1").unwrap();
+        let c0: Antichess = parse_fen("8/8/8/8/8/8/1k6/R7 b - - 0 1").unwrap();
+        assert!(Position::<Anti>::of(&q0).cannot_win_within(Color::White, 0));
+        assert!(!Position::<Anti>::of(&c0).cannot_win_within(Color::White, 0));
+        let q2: Antichess = parse_fen("7k/8/8/8/8/8/8/R1N1B3 b - - 0 1").unwrap();
+        let c2: Antichess = parse_fen("8/8/8/8/8/8/1k6/R1N1B3 b - - 0 1").unwrap();
+        assert!(Position::<Anti>::of(&q2).cannot_win_within(Color::White, 2));
+        assert!(!Position::<Anti>::of(&c2).cannot_win_within(Color::White, 2));
+        // Quiet-defender `m == 2 * left + 1` with >= 2 blocked pawns (`p_cnt > 1`, `p1 == 0`).
+        let qm: Antichess = parse_fen("7k/8/8/8/8/p1p5/P1P5/1N3N1R b - - 0 1").unwrap();
+        let cm: Antichess = parse_fen("7k/7r/8/8/8/p1p5/P1P5/1N3N1R b - - 0 1").unwrap();
+        assert!(Position::<Anti>::of(&qm).cannot_win_within(Color::White, 1));
+        assert!(!Position::<Anti>::of(&cm).cannot_win_within(Color::White, 1));
+        // Unified multi-pawn `m_{left+1} + p1 >= 3 * left + 1` at `left = 2` (attacking).
+        let mix_ok: Antichess = parse_fen("7k/8/8/8/8/8/P1P1P1P1/1N1N1N2 w - - 0 1").unwrap();
+        let mix_no: Antichess = parse_fen("7k/8/8/8/8/8/P1P1P1P1/1N1N4 w - - 0 1").unwrap();
+        assert!(Position::<Anti>::of(&mix_ok).cannot_win_within(Color::White, 2));
+        assert!(!Position::<Anti>::of(&mix_no).cannot_win_within(Color::White, 2));
+        assert!(
+            pruned[0] > 300 && pruned[1] > 100 && pruned[2] > 5,
+            "pruned counts: {pruned:?}"
+        );
     }
 }

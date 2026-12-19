@@ -46,6 +46,8 @@
 //! table.
 
 use std::collections::TryReserveError;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{self, Read, Write};
 use std::sync::atomic::{
     AtomicU16, AtomicU32, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
@@ -103,6 +105,10 @@ const ANY: u32 = 127;
 /// The hash's bits a key keeps beside its place.
 const KEPT_BITS: u32 = 40;
 const KEPT: u64 = (1 << KEPT_BITS) - 1;
+
+/// Fewest places at which `(place, kept)` uniquely identifies all 64 hash bits
+/// (2^24 places ≈ 160 MB), allowing lossless upsizing on checkpoint resume.
+pub const CAN_RESIZE_MIN: usize = 1 << (64 - KEPT_BITS);
 
 /// The most slots an entry may sit past its place: what a tag's top 8 bits
 /// tell.
@@ -249,7 +255,10 @@ impl Proofs {
         Proofs::with_places(places, shared)
     }
 
-    fn with_places(places: usize, shared: bool) -> Result<Proofs, TryReserveError> {
+    /// A table of `places` places (at least 4), for threads to share or not,
+    /// unless its memory cannot be had.
+    pub fn with_places(places: usize, shared: bool) -> Result<Proofs, TryReserveError> {
+        let places = places.max(4);
         let most = places - (places / 10).max(1);
         let slots = places + beyond(most);
         Ok(Proofs {
@@ -263,6 +272,22 @@ impl Proofs {
                 Vec::new()
             },
         })
+    }
+
+    /// How many key places the table has.
+    pub fn places(&self) -> usize {
+        self.places
+    }
+
+    /// Nominal bytes of a table with `places` places (`places * size_of::<Slot>()`,
+    /// matching `Proofs::new`'s MB sizing without the tiny overflow tail).
+    pub fn bytes_for_places(places: usize) -> usize {
+        places.max(4).saturating_mul(size_of::<Slot>())
+    }
+
+    /// Key places that fit in `bytes` bytes (at least 4).
+    pub fn places_for_bytes(bytes: usize) -> usize {
+        (bytes / size_of::<Slot>()).max(4)
     }
 
     /// A table of `places` places, for tests.
@@ -610,6 +635,175 @@ impl Proofs {
     fn key_at(&self, index: usize) -> Option<Key> {
         key_in(index, self.slots[index].tag())
     }
+
+    /// Streams occupied 10-byte slots in little-endian dense runs, terminated
+    /// by a `(0, 0)` sentinel. Shared, only while no other thread writes to
+    /// the table.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn write_entries(&self, out: &mut impl Write) -> io::Result<()> {
+        let total = self.slots.len();
+        let mut i = 0;
+        while i < total {
+            let start = i;
+            while i < total && self.slots[i].tag() == FREE {
+                i += 1;
+            }
+            let skip = (i - start) as u64;
+            if i == total {
+                break;
+            }
+            let run_start = i;
+            while i < total && self.slots[i].tag() != FREE {
+                i += 1;
+            }
+            let run = (i - run_start) as u64;
+            out.write_all(&skip.to_le_bytes())?;
+            out.write_all(&run.to_le_bytes())?;
+            for slot in &self.slots[run_start..i] {
+                let mut buf = [0u8; 10];
+                buf[0..2].copy_from_slice(&slot.tag[0].load(Relaxed).to_le_bytes());
+                buf[2..4].copy_from_slice(&slot.tag[1].load(Relaxed).to_le_bytes());
+                buf[4..6].copy_from_slice(&slot.tag[2].load(Relaxed).to_le_bytes());
+                buf[6..8].copy_from_slice(&slot.rest[0].load(Relaxed).to_le_bytes());
+                buf[8..10].copy_from_slice(&slot.rest[1].load(Relaxed).to_le_bytes());
+                out.write_all(&buf)?;
+            }
+        }
+        out.write_all(&0u64.to_le_bytes())?;
+        out.write_all(&0u64.to_le_bytes())
+    }
+
+    /// Reads occupied slots written by `write_entries` into a freshly
+    /// allocated table. Exact-size loads copy slots directly while verifying
+    /// table ordering; larger tables rehash every entry when
+    /// `saved_places >= CAN_RESIZE_MIN`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_entries(
+        &mut self,
+        input: &mut impl Read,
+        saved_places: usize,
+        expected_used: usize,
+    ) -> Result<(), String> {
+        if saved_places < 4 {
+            return Err("damaged checkpoint proofs: invalid places".into());
+        }
+        let exact = self.places == saved_places;
+        if !exact && (self.places < saved_places || saved_places < CAN_RESIZE_MIN) {
+            return Err(format!(
+                "cannot resize checkpoint proofs from {saved_places} to {} places",
+                self.places
+            ));
+        }
+        let saved_most = saved_places - (saved_places / 10).max(1);
+        let saved_slots = saved_places + beyond(saved_most);
+        let damaged = |error: io::Error| format!("damaged checkpoint proofs: {error}");
+        let mut index = 0usize;
+        let mut count = 0usize;
+        let mut last = (0usize, 0u64);
+        let mut pair = [0u8; 16];
+        let mut raw = [0u8; 10];
+        loop {
+            input.read_exact(&mut pair).map_err(damaged)?;
+            let skip = u64::from_le_bytes(pair[0..8].try_into().unwrap());
+            let run = u64::from_le_bytes(pair[8..16].try_into().unwrap());
+            if run == 0 {
+                if skip != 0 {
+                    return Err("damaged checkpoint proofs: invalid sentinel".into());
+                }
+                break;
+            }
+            let skip =
+                usize::try_from(skip).map_err(|_| "damaged checkpoint proofs: skip overflow")?;
+            let run =
+                usize::try_from(run).map_err(|_| "damaged checkpoint proofs: run overflow")?;
+            index = index
+                .checked_add(skip)
+                .ok_or("damaged checkpoint proofs: index overflow")?;
+            let run_start = index;
+            let end = index
+                .checked_add(run)
+                .ok_or("damaged checkpoint proofs: run exceeds table")?;
+            // The final slot always stays FREE to terminate probe runs.
+            if end >= saved_slots {
+                return Err("damaged checkpoint proofs: slot index out of range".into());
+            }
+            for slot_idx in run_start..end {
+                input.read_exact(&mut raw).map_err(damaged)?;
+                let t0 = u16::from_le_bytes(raw[0..2].try_into().unwrap());
+                let t1 = u16::from_le_bytes(raw[2..4].try_into().unwrap());
+                let t2 = u16::from_le_bytes(raw[4..6].try_into().unwrap());
+                let r0 = u16::from_le_bytes(raw[6..8].try_into().unwrap());
+                let r1 = u16::from_le_bytes(raw[8..10].try_into().unwrap());
+                let tag = u64::from(t0) | u64::from(t1) << 16 | u64::from(t2) << 32;
+                let kept = tag & KEPT;
+                let past = (tag >> KEPT_BITS) as usize;
+                if tag == FREE || kept == 0 || past > slot_idx {
+                    return Err("damaged checkpoint proofs: invalid slot tag".into());
+                }
+                let place = slot_idx - past;
+                if place >= saved_places || place < run_start {
+                    return Err("damaged checkpoint proofs: slot out of run order".into());
+                }
+                let key = (place, kept);
+                if key < last {
+                    return Err("damaged checkpoint proofs: keys out of order".into());
+                }
+                last = key;
+                let rest = u32::from(r0) | u32::from(r1) << 16;
+                if exact {
+                    let slot = &self.slots[slot_idx];
+                    slot.tag[0].store(t0, Relaxed);
+                    slot.tag[1].store(t1, Relaxed);
+                    slot.tag[2].store(t2, Relaxed);
+                    slot.rest[0].store(r0, Relaxed);
+                    slot.rest[1].store(r1, Relaxed);
+                } else {
+                    let hash = recover_hash(place, kept, saved_places);
+                    let entry = Entry {
+                        key: self.key(hash),
+                        rest,
+                    };
+                    if !self.insert(entry) {
+                        return Err("resized proofs table could not hold checkpoint entries".into());
+                    }
+                }
+                count += 1;
+            }
+            index = end;
+        }
+        if count != expected_used {
+            return Err(format!(
+                "damaged checkpoint proofs: expected {expected_used} entries, read {count}"
+            ));
+        }
+        if exact {
+            if count > self.most {
+                return Err("damaged checkpoint proofs: entry count exceeds table capacity".into());
+            }
+            *self.used.0.get_mut() = count;
+        }
+        Ok(())
+    }
+}
+
+/// Recovers the 64-bit hash of a proof stored at `(place, kept)` in a table of
+/// at least `CAN_RESIZE_MIN` places (exact for every hash with `kept > 1`, and
+/// boundary-safe for `kept == 1`).
+#[cfg(not(target_arch = "wasm32"))]
+fn recover_hash(place: usize, kept: u64, places: usize) -> u64 {
+    debug_assert!(places >= CAN_RESIZE_MIN);
+    debug_assert!(place < places);
+    debug_assert!(kept != 0 && kept <= KEPT);
+    let p = places as u128;
+    let lo = ((place as u128) << 64).div_ceil(p);
+    let hi = ((((place + 1) as u128) << 64) - 1) / p;
+    let delta = u128::from(kept).wrapping_sub(lo) & u128::from(KEPT);
+    let mut swapped = lo + delta;
+    if swapped > hi {
+        let zero_delta = 0u128.wrapping_sub(lo) & u128::from(KEPT);
+        swapped = lo + zero_delta;
+    }
+    (swapped as u64).rotate_right(32)
 }
 
 /// The stretches a change to the table has locked, from the one of its first
@@ -1347,5 +1541,147 @@ mod tests {
         for &key in &lasting {
             assert_eq!(proofs.get(key, 0), Some(key_proof(key, 0)));
         }
+    }
+
+    /// Exact-size round-trips preserve every proof, mate mark and slot order
+    /// across both single-threaded and shared tables.
+    #[test]
+    fn round_trips_entries_across_shared_modes() {
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut items = Vec::new();
+        for i in 0..400u32 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let mate = i % 5 == 0;
+            let p = if mate {
+                Proof {
+                    m: Some(Move::from_bits(((i as u16) % 3000) + 1)),
+                    length: 1,
+                    limit: 99,
+                }
+            } else {
+                Proof {
+                    m: (i % 3 != 0).then(|| Move::from_bits(((i as u16) % 3000) + 1)),
+                    length: (i % 50) + 1,
+                    limit: if i % 7 == 0 { u32::MAX } else { (i * 13) % 100 },
+                }
+            };
+            items.push((x, p, mate));
+        }
+        for saved_shared in [false, true] {
+            let src = Proofs::sized(1024, saved_shared);
+            for &(h, p, mate) in &items {
+                if mate {
+                    assert!(src.add_mate(h, p));
+                } else {
+                    assert!(src.add(h, p));
+                }
+            }
+            let mut bytes = Vec::new();
+            src.write_entries(&mut bytes).unwrap();
+            let expected_mates = items.iter().filter(|&&(_, _, mate)| mate).count();
+            for loaded_shared in [false, true] {
+                let mut dst = Proofs::with_places(src.places(), loaded_shared).unwrap();
+                dst.read_entries(&mut &bytes[..], src.places(), src.taken())
+                    .unwrap();
+                assert_ordered(&dst);
+                assert_eq!(dst.taken(), src.taken());
+                for &(h, p, _) in &items {
+                    assert_eq!(dst.get(h, 0), src.get(h, 0));
+                    if p.limit != u32::MAX {
+                        assert_eq!(dst.get(h, p.limit), src.get(h, p.limit));
+                    }
+                }
+                // Mate marks survived so `drop_mates` drops the exact same count.
+                assert_eq!(dst.drop_mates(), expected_mates);
+                assert_ordered(&dst);
+            }
+            assert_eq!(src.drop_mates(), expected_mates);
+        }
+    }
+
+    /// At `CAN_RESIZE_MIN` places and above (including non-power-of-two sizes
+    /// and extreme hash boundaries), `recover_hash` recovers the exact 64-bit
+    /// hash from `(place, kept)`.
+    #[test]
+    fn recovers_full_hash_at_and_above_resize_minimum() {
+        let mut x = 0xd1b5_4a32_d192_ed03_u64;
+        let mut hashes = vec![
+            0u64,
+            1,
+            u64::MAX,
+            u64::MAX - 1,
+            1u64 << 32,
+            (1u64 << 32) - 1,
+            1u64 << 40,
+            (1u64 << 40) - 1,
+            0x0000_00ff_0000_0000,
+        ];
+        for _ in 0..50_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            hashes.push(x);
+        }
+        for places in [
+            super::CAN_RESIZE_MIN,
+            super::CAN_RESIZE_MIN + 1,
+            super::CAN_RESIZE_MIN + 7_654_321,
+            100_000_000,
+        ] {
+            for &h in &hashes {
+                let swapped = h.rotate_left(32);
+                if swapped & super::KEPT == 0 {
+                    // Clamped `kept == 1` only occurs for 1 in 2^40 hashes.
+                    continue;
+                }
+                let place = ((u128::from(swapped) * places as u128) >> 64) as usize;
+                let kept = swapped & super::KEPT;
+                assert_eq!(
+                    super::recover_hash(place, kept, places),
+                    h,
+                    "places={places} h={h:#x}"
+                );
+            }
+        }
+    }
+
+    /// Upsizing a `CAN_RESIZE_MIN` proofs table preserves every stored proof
+    /// and mate mark in the larger table.
+    #[test]
+    fn upsizes_proofs_table_losslessly() {
+        let small_places = super::CAN_RESIZE_MIN;
+        let large_places = small_places + 2_000_000;
+        let src = Proofs::with_places(small_places, false).unwrap();
+        let mut x = 0x5851_f42d_4c95_7f2d_u64;
+        let mut entries = Vec::new();
+        for i in 0..2_000u32 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let mate = i % 4 == 0;
+            let p = Proof {
+                m: Some(Move::from_bits(((i as u16) % 4000) + 1)),
+                length: if mate { 1 } else { (i % 30) + 2 },
+                limit: if mate { 99 } else { (i * 11) % 100 },
+            };
+            if mate {
+                assert!(src.add_mate(x, p));
+            } else {
+                assert!(src.add(x, p));
+            }
+            entries.push((x, p, mate));
+        }
+        let mut bytes = Vec::new();
+        src.write_entries(&mut bytes).unwrap();
+        let mut dst = Proofs::with_places(large_places, true).unwrap();
+        dst.read_entries(&mut &bytes[..], small_places, src.taken())
+            .unwrap();
+        assert_eq!(dst.taken(), src.taken());
+        for &(h, p, _) in &entries {
+            assert_eq!(dst.get(h, p.limit), Some(p));
+        }
+        assert_eq!(dst.drop_mates(), src.drop_mates());
     }
 }
