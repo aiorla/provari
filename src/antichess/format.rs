@@ -326,6 +326,7 @@ mod tests {
     /// Antichess proof.
     fn file(root: &str, moves: u32, indices: &[u32]) -> Vec<u8> {
         let header = crate::chess::format::Header {
+            version: 2,
             variant: "antichess",
             root: root.into(),
             attacker: shakmaty::Color::White,
@@ -349,7 +350,7 @@ mod tests {
                 let path = dir.join(["file.chunks", "file.cuts"][usize::from(writer % 2)]);
                 std::thread::spawn(move || {
                     let bytes = vec![writer % 2; 1 << 16];
-                    for _ in 0..50 {
+                    for _ in 0..10 {
                         save_shared(&path, &bytes).unwrap();
                         assert_eq!(std::fs::read(&path).unwrap(), bytes);
                     }

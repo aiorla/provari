@@ -61,6 +61,116 @@ Newer builds and other hardware can give different results.
 
 ## Antichess
 
+The [antichess-e3-v2 positions](../data/antichess-e3-v2.jsonl)
+come from the `1.e3` solution based on Tolius's work. Each of
+`1...b5`, `1...b6`, `1...c5` and `1...e6` contributes 35 varied
+positions and seven challenge positions. White moves first in every
+position. The reference N (`most`) is a verified upper bound in White
+moves. It comes from the checked solution for `b5` and `c5` and from
+independently checked proofs for `b6` and `e6`. A shorter proof can exist.
+
+Each position got two searches from scratch. The blind search used
+`--shorten` and received no bound. **Blind win** counts any checked win
+and **Blind ≤ N** counts those within N. The last four columns compare
+the final blind proof with N over the whole set. **Given N** counts
+checked wins in the second search, with N supplied and shortening off.
+Any winning move qualifies. The final win or improvement must occur by
+the deadline. Writing and verifying the proof can finish later.
+
+| Program | Set | Blind win | Blind ≤ N | Given N | Shorter | Equal | Longer | Missed |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| provari 0.10.0, varibases | Varied (60 s) | 135 / 140 | 125 / 140 | 129 / 140 | 76 | 49 | 10 | 5 |
+| provari 0.10.0, varibases | Challenge (300 s) | 26 / 28 | 23 / 28 | 25 / 28 | 21 | 2 | 3 | 2 |
+| provari 0.10.0, Syzygy | Varied (60 s) | 130 / 140 | 109 / 140 | 114 / 140 | 61 | 48 | 21 | 10 |
+| provari 0.10.0, Syzygy | Challenge (300 s) | 22 / 28 | 13 / 28 | 22 / 28 | 10 | 3 | 9 | 6 |
+| provari 0.10.0, Syzygy with pawns | Varied (60 s) | 123 / 140 | 101 / 140 | 111 / 140 | 56 | 45 | 22 | 17 |
+| provari 0.10.0, Syzygy with pawns | Challenge (300 s) | 19 / 28 | 13 / 28 | 19 / 28 | 11 | 2 | 6 | 9 |
+| provari 0.9.0, Syzygy with pawns | Varied (60 s) | 119 / 140 | 73 / 140 | 95 / 140 | 33 | 40 | 46 | 21 |
+| provari 0.9.0, Syzygy with pawns | Challenge (300 s) | 14 / 28 | 4 / 28 | 7 / 28 | 4 | 0 | 10 | 14 |
+
+Both kinds of tables go up to five pieces. Those of
+[varibases](USAGE.md#distance-tables) tell the moves to a win and take
+28.6 GB. Syzygy's tell the outcome and the distance to the next capture or
+pawn move and take 10.5 GB. **Syzygy with pawns** is their endings with pawns
+alone (9.6 GB), the tables that 0.9.0 had.
+
+We used provari 0.9.0 with those to select positions at 5, 60 and 300
+seconds, then measured it again on the fixed sets. Challenge
+favours its late wins and misses at the full limit, so a later version
+gains more there than on positions chosen without it. Requiring
+standalone proofs for `b6` and `e6` favours positions it can prove. With
+varibases, blind search in 0.10.0 won 35/35 on `e6`, 34/35 on `b5` and
+33/35 each on `b6` and `c5` of varied. On challenge it won 7/7 each on
+`c5` and `e6` and 6/7 each on `b5` and `b6`. These scores describe the
+selected positions.
+
+None of the 168 boards matched the 2,908 historical boards checked
+before calibration. In the source tree, 16 varied and 15 challenge
+positions share a family with earlier development data. Families group
+positions by Black's non-forced choices. Use these results for comparisons
+on this fixed workload. Independent validation needs fresh branches.
+
+Grouping by the first six non-forced Black choices, including the
+reply, gives 59 branches on varied and 12 on challenge. The seven
+`b5` challenge positions share one early branch, as do the seven
+`e6` positions. At eleven choices, `b5` has seven different paths
+and `e6` splits six and one. Compare builds on the same set and time
+limit. See the [earlier comparison](#antichess-v1) for rival results
+on different positions.
+
+The December 2026 runs used a Ryzen 7 7700 with SMT off, seven workers,
+one thread and 4 GiB per search, with `antichess-f0223e0d8dbd.nnue`. The
+tables were varibases' 2,646 `dtw` files, or
+[Lichess's](https://tablebase.lichess.ovh/tables/antichess/) for two to five
+pieces: `2-3-4-5-giveaway`, the endings with pawns (1,386 WDL and 1,386 DTZ
+files), and `2-3-4-5-pawnless` (1,260 of each). Every proof played to the end
+and checked without tables.
+
+- Input SHA-256 `ce06fa5ae20585026f8e7eae62f2df34eda9388162bfec9dee85d42309169317`
+- x86-64-v3 executable of 0.10.0, built before the change of its proof format, SHA-256 `2ecc60b04b4e3cc664d3c22b364e9993d175bacef58e0ea9d3574be7df371aa5`
+- x86-64-v3 executable of 0.9.0, SHA-256 `0ed1a2ce9dfba1b2acf26a06ad59d361b7f7ff3dfc8c484a5e9d2e76a323dc06`
+
+Run from the repository root with a fresh directory for the results.
+Set `TABLES` to the folder of varibases' tables, or to Syzygy's two folders
+with a colon between them, and put the network in the working directory. Use
+Python 3 to split the inputs.
+
+```sh
+# varibases' tables: sh varibases/download.sh antichess tables dtw 5
+mkdir antichess-v2
+python3 - <<'POSITIONS'
+import json
+from pathlib import Path
+
+rows = [json.loads(line) for line in Path("data/antichess-e3-v2.jsonl").read_text().splitlines()]
+for name in ("varied", "challenge"):
+    for mode in ("blind", "bounded"):
+        with open(f"antichess-v2/{name}-{mode}.jsonl", "x") as out:
+            for row in rows:
+                if row["set"] == name:
+                    task = {"id": row["id"], "fen": row["fen"]}
+                    if mode == "bounded":
+                        task["most"] = row["most"]
+                    print(json.dumps(task), file=out)
+POSITIONS
+for name in challenge varied; do
+    seconds=60
+    if [ "$name" = challenge ]; then seconds=300; fi
+    for mode in blind bounded; do
+        prefix=antichess-v2/$name-$mode
+        extra=
+        if [ "$mode" = blind ]; then extra=--shorten; fi
+        provari bench "$prefix.jsonl" --variant antichess --seconds "$seconds" \
+            --memory 4096 --threads 1 --workers 7 --network antichess-f0223e0d8dbd.nnue \
+            --tablebases "$TABLES" $extra --proofs "$prefix-proofs" --out "$prefix-results.jsonl"
+        provari check --variant antichess --workers 1 --memory 49152 \
+            "$prefix-proofs"/*.pvr > "$prefix-checks.jsonl"
+    done
+done
+```
+
+## Antichess v1
+
 On 9–10 December 2026, the 100 forced White wins in
 [antichess-e3-v1](https://github.com/aiorla/provari/blob/v0.8.0/data/antichess-e3-v1.jsonl)
 ([selection and hashes](https://github.com/aiorla/provari/blob/v0.8.0/data/antichess-e3-v1.manifest.json)) ran twice,

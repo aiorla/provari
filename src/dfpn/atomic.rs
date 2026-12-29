@@ -31,8 +31,10 @@
 //! start cheaper to prove and harder to refute.
 //!
 //! Proofs that come out the same whenever worked out again are not kept: the
-//! attacker exploding the king at once, the defender mated, and a defence
-//! after which every move lets the king be exploded (`recomputed`).
+//! attacker exploding the king at once, the defender mated, a defence after
+//! which every move lets the king be exploded (`recomputed`), and a win that
+//! the tables of distances tell (`told`). The proof's writer plays such a win
+//! out by the tables (`chess::format`).
 
 use std::collections::{HashMap, HashSet, TryReserveError};
 use std::sync::atomic::Ordering::Relaxed;
@@ -50,6 +52,7 @@ use super::{Child, Dfpn, LAST, Numbers, Store, Value, before, lock, mated, proof
 use crate::board::{Atom, Effect, Move, Position};
 use crate::chess::position::Listed;
 use crate::chess::{Aid, Entry, ProbeOutcome, Rules, Take};
+use crate::distances::{self, Settled, Tablebases, settle};
 use crate::model::{FEATURES, Model};
 use crate::moves::{self, Mover};
 use crate::nnue::{Accumulator, KEPT, Network, Transformed};
@@ -129,6 +132,7 @@ impl<'a> Guide<'a> {
 #[derive(Clone, Default)]
 pub struct Shared<'a> {
     tablebase: Option<&'a Tablebase>,
+    distances: Option<Tablebases<Atom>>,
     guide: Guide<'a>,
     evaluations: Option<Arc<EvalCache>>,
     probes: Option<Arc<ProbeCache>>,
@@ -138,6 +142,9 @@ pub struct Shared<'a> {
 /// reads, the network's layers along its line and its scratch.
 pub struct State<'a> {
     pub(super) tablebase: Option<&'a Tablebase>,
+    /// The tables of distances to a win, and how many positions they settled.
+    distances: Option<Tablebases<Atom>>,
+    pub hits: u64,
     pub(super) guide: Guide<'a>,
     /// The network's first layers along the line, and the expanded
     /// position's as the dense layers and the model read it.
@@ -158,6 +165,17 @@ impl<'a> State<'a> {
     pub(crate) fn set_tablebase(&mut self, tablebase: &'a Tablebase) {
         self.tablebase = Some(tablebase);
     }
+
+    /// Settles later searches' positions from tables of distances to a win where
+    /// they can (`distances::settle`).
+    pub fn set_distances(&mut self, distances: Tablebases<Atom>) {
+        self.distances = Some(distances);
+    }
+
+    /// Whether the search reads tables of distances to a win.
+    pub fn has_distances(&self) -> bool {
+        self.distances.is_some()
+    }
 }
 
 /// Atomic's guide and tablebases, what its search is given beyond its rules,
@@ -167,11 +185,12 @@ pub enum Aids {}
 impl Aid<variant::Atomic> for Aids {
     type Shared<'a> = Shared<'a>;
     type State<'a> = State<'a>;
-    type Memo = ();
 
     fn state(shared: Self::Shared<'_>) -> State<'_> {
         State {
             tablebase: shared.tablebase,
+            distances: shared.distances,
+            hits: 0,
             guide: shared.guide,
             frames: Frames::with_cache(shared.evaluations),
             scratch_frame: Box::default(),
@@ -185,10 +204,15 @@ impl Aid<variant::Atomic> for Aids {
     fn shared<'a>(state: &Self::State<'a>) -> Self::Shared<'a> {
         Shared {
             tablebase: state.tablebase,
+            distances: state.distances,
             guide: state.guide,
             evaluations: state.frames.shared_cache(),
             probes: state.probes.clone(),
         }
+    }
+
+    fn gather<'a>(state: &mut State<'a>, helper: State<'a>) {
+        state.hits += helper.hits;
     }
 
     fn clear(state: &mut Self::State<'_>) {
@@ -227,6 +251,10 @@ impl Aid<variant::Atomic> for Aids {
         }
     }
 
+    fn distance(state: &Self::State<'_>, pos: &Position) -> Option<distances::Entry> {
+        state.distances?.probe_position(pos)
+    }
+
     const STEPS: bool = true;
     const SETTLES: bool = true;
 
@@ -239,11 +267,18 @@ impl Aid<variant::Atomic> for Aids {
         remaining: u32,
         level: usize,
     ) -> Option<Value> {
-        let tb = search.var.aid.tablebase?;
-        if !tb.has_piece_count(pos.occupied().count() as u32) || pos.has_castling() {
+        let State {
+            tablebase,
+            distances,
+            ..
+        } = search.var.aid;
+        let pieces = pos.pieces();
+        let syzygy = tablebase.is_some_and(|tables| tables.has_piece_count(pieces));
+        let told = distances.is_some_and(|tables| pieces <= tables.most());
+        if !(syzygy || told) || pos.has_castling() {
             return None;
         }
-        settle_syzygy(search, pos, hash, attacking, remaining, level)
+        settle_by_tables(search, pos, hash, attacking, remaining, level)
     }
 
     #[inline(always)]
@@ -273,11 +308,13 @@ impl Aid<variant::Atomic> for Aids {
     /// The attacker's plain moves wait together, except where a pawn move
     /// could reach the tablebases.
     fn groups(search: &Dfpn<'_, variant::Atomic>, pos: &Position) -> bool {
-        search
-            .var
-            .aid
-            .tablebase
-            .is_none_or(|tables| pos.occupied().count() > tables.max_pieces() + 1)
+        let State {
+            tablebase,
+            distances,
+            ..
+        } = &search.var.aid;
+        tablebase.is_none_or(|tables| pos.occupied().count() > tables.max_pieces() + 1)
+            && distances.is_none_or(|tables| pos.pieces() > tables.most())
     }
 
     /// A plain move takes no pieces, but a forced reply can take up to ten.
@@ -307,7 +344,52 @@ impl Aid<variant::Atomic> for Aids {
     }
 }
 
+/// `Aids::settle` for a position that either kind of tables could hold: by the
+/// distances first, but where a win may end at one of Syzygy's, which then counts
+/// no moves from there.
 #[inline(never)]
+fn settle_by_tables(
+    search: &mut Dfpn<'_, variant::Atomic>,
+    pos: &Position,
+    hash: u64,
+    attacking: bool,
+    remaining: u32,
+    level: usize,
+) -> Option<Value> {
+    if !search.exact {
+        return settle_syzygy(search, pos, hash, attacking, remaining, level)
+            .or_else(|| settle_distance(search, pos, attacking, remaining));
+    }
+    settle_distance(search, pos, attacking, remaining)
+        .or_else(|| settle_syzygy(search, pos, hash, attacking, remaining, level))
+}
+
+/// Settles a position by the tables of distances: won within the moves left and
+/// before the 50-move rule could draw, or not won, or in need of more moves than
+/// are left.
+fn settle_distance(
+    search: &mut Dfpn<'_, variant::Atomic>,
+    pos: &Position,
+    attacking: bool,
+    remaining: u32,
+) -> Option<Value> {
+    let tables = search.var.aid.distances?;
+    let entry = tables.probe_position(pos)?;
+    // To one of Syzygy's wins it can take fewer moves.
+    let budget = if search.ends_at_syzygy() {
+        u32::MAX
+    } else {
+        remaining
+    };
+    let value = match settle(entry, attacking, pos.halfmoves(), budget)? {
+        Settled::Won { need, .. } if need <= remaining => Value::WON,
+        Settled::Won { .. } => return None,
+        Settled::Refuted => Value::DRAWN,
+    };
+    search.var.aid.hits += 1;
+    Some(value)
+}
+
 fn settle_syzygy(
     search: &mut Dfpn<'_, variant::Atomic>,
     pos: &Position,
@@ -317,8 +399,10 @@ fn settle_syzygy(
     level: usize,
 ) -> Option<Value> {
     let tb = search.var.aid.tablebase?;
-    let pieces = pos.occupied().count() as u32;
-    if tb.has_piece_count(pieces.saturating_sub(1)) && !tb.has_material_key(pos.material_key()) {
+    let pieces = pos.pieces();
+    if !tb.has_piece_count(pieces)
+        || tb.has_piece_count(pieces.saturating_sub(1)) && !tb.has_material_key(pos.material_key())
+    {
         return None;
     }
     let wdl = tb.probe_wdl_cached(pos, hash, false)?;
@@ -557,6 +641,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
             attacker,
             Shared {
                 tablebase,
+                distances: None,
                 guide,
                 evaluations,
                 probes,
@@ -594,6 +679,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
             attacker,
             Shared {
                 tablebase,
+                distances: None,
                 guide,
                 evaluations,
                 probes,
@@ -611,20 +697,14 @@ impl<'a> Dfpn<'a, variant::Atomic> {
     /// kept is read. A position may keep a longer proof than the short one
     /// its parents counted on, and a walk that followed the longer one could
     /// come back to a position on its line. Of the proofs kept, the shortest
-    /// that holds at the counter.
-    pub fn winning_move(&self, pos: &Atomic, key: &Key) -> Option<shakmaty::Move> {
-        let pos = Position::of(pos);
-        let m = match self.short_proof(&pos).and_then(|proof| proof.m) {
-            Some(m) => m,
-            None => match self.proof_at(key.0, key.1) {
-                Some(proof) => proof.m?,
-                None => self.dropped_mate(&pos)?,
-            },
-        };
-        Some(pos.to_shakmaty(m))
+    /// that holds at the counter. For the same reason a win that the tables of
+    /// distances tell comes first of all, unless one of the others is shorter, as
+    /// one that ends at Syzygy's wins can be.
+    pub fn proof_move(&self, pos: &Position) -> Option<Move> {
+        self.walk_moves().walk_move(pos)
     }
 
-    /// Calls `write` with `winning_move` for a proof's walk, worked out ahead
+    /// Calls `write` with `proof_move` for a proof's walk, worked out ahead
     /// by `threads - 1` other threads once the proofs have dropped their
     /// short ones, which a walk works out again at every attacker position:
     /// from each defender position the walk reaches, they take the attacker
@@ -633,22 +713,16 @@ impl<'a> Dfpn<'a, variant::Atomic> {
     /// first. The walk takes a move they found, waits for one they are
     /// working out, or works one out itself, so the moves and the proof are
     /// the same whatever the threads do. Without drops, or on one thread,
-    /// `write` is called with `winning_move` alone.
+    /// `write` is called with `proof_move` alone.
     pub fn with_moves_ahead<R>(
         &self,
         threads: usize,
-        write: impl FnOnce(&mut dyn FnMut(&Atomic, &Key) -> Option<shakmaty::Move>) -> R,
+        write: impl FnOnce(&mut dyn FnMut(&Position) -> Option<Move>) -> R,
     ) -> R {
         if threads <= 1 || self.short_drops() == 0 {
-            return write(&mut |pos, key| self.winning_move(pos, key));
+            return write(&mut |pos| self.proof_move(pos));
         }
-        let ahead = Ahead::default();
-        let moves = WalkMoves {
-            attacker: self.attacker,
-            tables: self.var.aid.tablebase.filter(|_| !self.exact),
-            store: &self.store,
-            filtering: self.filtering,
-        };
+        let (ahead, moves) = (Ahead::default(), self.walk_moves());
         std::thread::scope(|scope| {
             // The threads ahead end with the walk, also when it fails.
             let _stop = StopAhead(&ahead);
@@ -656,33 +730,34 @@ impl<'a> Dfpn<'a, variant::Atomic> {
                 // A thread that cannot start leaves its share to the walk.
                 let _ = std::thread::Builder::new().spawn_scoped(scope, || ahead.work(&moves));
             }
-            write(&mut |pos, key| {
-                let pos = Position::of(pos);
-                let m = match ahead.take(key) {
-                    Some(m) => m,
-                    None => {
-                        let m = moves.walk_move(&pos);
+            write(&mut |pos| {
+                ahead
+                    .take(&(pos.hash(), pos.halfmoves()))
+                    .unwrap_or_else(|| {
+                        let m = moves.walk_move(pos);
                         if let Some(m) = m {
                             ahead.give(pos.play(m));
                         }
                         m
-                    }
-                };
-                Some(pos.to_shakmaty(m?))
+                    })
             })
         })
     }
 
-    /// `winning_move` on the board a proof's walk plays (`format::write`),
-    /// with no position or move to convert.
-    pub fn proof_move(&self, pos: &Position) -> Option<Move> {
-        if let Some(m) = self.short_proof(pos).and_then(|proof| proof.m) {
-            return Some(m);
+    fn walk_moves(&self) -> WalkMoves<'_> {
+        WalkMoves {
+            attacker: self.attacker,
+            tables: self.var.aid.tablebase.filter(|_| !self.exact),
+            distances: self.var.aid.distances,
+            store: &self.store,
+            filtering: self.filtering,
         }
-        match self.proof_at(pos.hash(), pos.halfmoves()) {
-            Some(proof) => proof.m,
-            None => self.dropped_mate(pos),
-        }
+    }
+
+    /// Whether a line of a proof may end at one of Syzygy's wins, which then
+    /// counts no moves from there.
+    pub fn ends_at_syzygy(&self) -> bool {
+        !self.exact && self.var.aid.tablebase.is_some()
     }
 
     /// The expanded position's evaluation for the attacker, squashed to a
@@ -974,8 +1049,8 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         // The tables decide a child reached by a capture or pawn move, with
         // any moves left.
         if counter == 0
-            && self.var.aid.tablebase.is_some()
-            && let Some(value) = self.tablebase_value(pos, m, effect, key, seen)
+            && (self.var.aid.tablebase.is_some() || self.var.aid.distances.is_some())
+            && let Some(value) = self.tablebase_value(pos, m, effect, key, seen, remaining)
         {
             return child(value, false);
         }
@@ -1098,9 +1173,10 @@ impl<'a> Dfpn<'a, variant::Atomic> {
     }
 
     /// A child reached by a capture or pawn move as the tablebases score it,
-    /// where they hold it: won, its proof kept, with any moves left, unless
-    /// the search is exact; otherwise refuted, as the table then keeps it
-    /// for these moves left, so that the tables are read once.
+    /// where they hold it: won, by the tables of distances within the moves
+    /// left, or by Syzygy's, its proof kept, with any moves left, unless the
+    /// search is exact; otherwise refuted, as the table then keeps it for
+    /// these moves left, so that the tables are read once.
     fn tablebase_value(
         &mut self,
         pos: &Position,
@@ -1108,10 +1184,17 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         effect: &Effect,
         key: u64,
         seen: bool,
+        remaining: u32,
     ) -> Option<Value> {
-        let tables = self.var.aid.tablebase?;
+        let State {
+            tablebase,
+            distances,
+            ..
+        } = self.var.aid;
         let pieces = effect.occupied.count() as u32;
-        if !tables.has_piece_count(pieces) {
+        let tablebase = tablebase.filter(|tables| tables.has_piece_count(pieces));
+        let told = distances.is_some_and(|tables| pieces <= tables.most());
+        if tablebase.is_none() && !told {
             return None;
         }
         if seen
@@ -1124,14 +1207,39 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         if child_pos.has_castling() {
             return None;
         }
+        let distance = |search: &mut Self| {
+            let attacking = child_pos.turn() == search.attacker;
+            let value = settle_distance(search, &child_pos, attacking, remaining)?;
+            if value.numbers.disproof == 0 {
+                search.store(key, 0, value, 0);
+            }
+            Some(value)
+        };
+        let syzygy =
+            |search: &mut Self| search.syzygy_value(tablebase?, &child_pos, effect.hash, key);
+        if self.exact {
+            distance(self).or_else(|| syzygy(self))
+        } else {
+            syzygy(self).or_else(|| distance(self))
+        }
+    }
+
+    /// `tablebase_value` by Syzygy's tables.
+    fn syzygy_value(
+        &mut self,
+        tables: &Tablebase,
+        child_pos: &Position,
+        hash: u64,
+        key: u64,
+    ) -> Option<Value> {
+        let pieces = child_pos.pieces();
         if tables.has_piece_count(pieces.saturating_sub(1))
             && !tables.has_material_key(child_pos.material_key())
         {
             return None;
         }
-        let wdl = tables.probe_wdl_cached(&child_pos, effect.hash, false)?;
-        let child_attacking = pos.turn() != self.attacker;
-        if !wdl_wins(wdl, child_attacking) {
+        let wdl = tables.probe_wdl_cached(child_pos, hash, false)?;
+        if !wdl_wins(wdl, child_pos.turn() == self.attacker) {
             self.store(key, 0, Value::DRAWN, 0);
             return Some(Value::DRAWN);
         }
@@ -1139,8 +1247,8 @@ impl<'a> Dfpn<'a, variant::Atomic> {
             return None;
         }
         #[cfg(test)]
-        self.check_short(&child_pos, Proof::TABLEBASE);
-        self.add_proof(effect.hash, Proof::TABLEBASE);
+        self.check_short(child_pos, Proof::TABLEBASE);
+        self.add_proof(hash, Proof::TABLEBASE);
         Some(Value::WON)
     }
 
@@ -1172,7 +1280,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         line: &mut Vec<u64>,
     ) -> Option<(u32, u32)> {
         let counter = pos.halfmoves();
-        if let Some(proof) = self.proof_at(pos.hash(), counter) {
+        if let Some(proof) = self.held(pos, u32::MAX) {
             return Some((proof.length, proof.limit));
         }
         if pos.king(!self.attacker).is_none() {
@@ -1326,7 +1434,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         }
         pos.king(self.attacker)?;
         let counter = pos.halfmoves();
-        if let Some(proof) = self.proof_at(pos.hash(), counter) {
+        if let Some(proof) = self.held(pos, u32::MAX) {
             return Some((proof.length, proof.limit));
         }
         if counter > LAST || self.on_line(pos.hash(), line) || self.full || self.stopped {
@@ -1402,9 +1510,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         line: &mut Vec<u64>,
     ) -> Option<(u32, u32)> {
         let counter = pos.halfmoves();
-        if let Some(proof) = self.proof_at(pos.hash(), counter)
-            && proof.length <= remaining
-        {
+        if let Some(proof) = self.held(pos, remaining) {
             return Some((proof.length, proof.limit));
         }
         if !self.mates_kept()
@@ -1472,9 +1578,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
             return Some((0, u32::MAX));
         }
         let counter = pos.halfmoves();
-        if let Some(proof) = self.proof_at(pos.hash(), counter)
-            && proof.length <= remaining
-        {
+        if let Some(proof) = self.held(pos, remaining) {
             return Some((proof.length, proof.limit));
         }
         if counter > LAST || self.full || self.stopped || self.on_line(pos.hash(), line) {
@@ -1507,10 +1611,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
                 moves::exploding_capture(&next, self.attacker)
                     .filter(|_| remaining > 0)
                     .map(|_| (1, LAST))
-            } else if let Some(proof) = self
-                .proof_at(next.hash(), next.halfmoves())
-                .filter(|proof| proof.length <= remaining)
-            {
+            } else if let Some(proof) = self.held(&next, remaining) {
                 Some((proof.length, proof.limit))
             } else if guide.is_pseudo_legal(reply) && guide.legal(reply) {
                 self.simulate(&next, &guide.play(reply), remaining, budget, line)
@@ -1635,24 +1736,62 @@ impl<'a> Dfpn<'a, variant::Atomic> {
     /// The proof of a position whose proof is not kept because it comes out
     /// the same whenever it is worked out again: the attacker exploding the
     /// king at once, the defender mated, or a defence after which every move
-    /// lets the king be exploded; once the proofs have dropped them, a mate
-    /// in one; and once they have dropped their short proofs, a win of so
-    /// few moves (`short_proof`).
+    /// lets the king be exploded; else the shorter of a win that the tables of
+    /// distances tell (`told`) and one that the proofs have dropped, a mate in
+    /// one or a win of few moves (`short_proof`).
     fn recomputed(&self, pos: &Position) -> Option<Proof> {
-        if pos.turn() == self.attacker {
-            return match self.explosion(pos).or_else(|| self.dropped_mate(pos)) {
-                Some(m) => Some(Proof {
-                    m: Some(m),
-                    length: 1,
-                    limit: LAST,
-                }),
-                None => self.short_proof(pos),
-            };
+        let at_once = |m: Move| Proof {
+            m: Some(m),
+            length: 1,
+            limit: LAST,
+        };
+        let attacking = pos.turn() == self.attacker;
+        let plain = if attacking {
+            self.explosion(pos).map(at_once)
+        } else if pos.in_check() && !moves::has_legal_move(pos) {
+            Some(Proof::FINISHED)
+        } else {
+            self.exposed(pos)
+        };
+        if plain.is_some() {
+            return plain;
         }
-        if pos.in_check() && !moves::has_legal_move(pos) {
-            return Some(Proof::FINISHED);
+        let told = self.told(pos);
+        // None is shorter, unless it ends at one of Syzygy's.
+        if told.is_some() && !self.ends_at_syzygy() {
+            return told;
         }
-        self.exposed(pos).or_else(|| self.short_proof(pos))
+        let mate = attacking.then(|| self.dropped_mate(pos)).flatten();
+        let dropped = mate.map(at_once).or_else(|| self.short_proof(pos));
+        told.into_iter()
+            .chain(dropped)
+            .min_by_key(|proof| proof.length)
+    }
+
+    /// The proof of a win that the tables of distances tell from the position's
+    /// counter on, which is not kept: without its first move, which the proof's
+    /// writer asks for (`proof_move`).
+    #[inline]
+    fn told(&self, pos: &Position) -> Option<Proof> {
+        let entry = self.distance(pos)?;
+        let attacking = pos.turn() == self.attacker;
+        match settle(entry, attacking, pos.halfmoves(), u32::MAX)? {
+            Settled::Won { need: 0, .. } => Some(Proof::FINISHED),
+            Settled::Won { need, limit } => Some(Proof {
+                m: None,
+                length: need,
+                limit,
+            }),
+            Settled::Refuted => None,
+        }
+    }
+
+    /// The proof of a position at its counter that is kept, or that the tables of
+    /// distances tell, of at most `remaining` attacker moves.
+    #[inline]
+    fn held(&self, pos: &Position, remaining: u32) -> Option<Proof> {
+        self.proof_within(pos.hash(), pos.halfmoves(), remaining)
+            .or_else(|| self.told(pos).filter(|proof| proof.length <= remaining))
     }
 
     /// Once the proofs have dropped their short proofs (`drop_short`): a
@@ -1881,6 +2020,8 @@ impl<'a> Dfpn<'a, variant::Atomic> {
     /// Records a proven position: attacking, through the shortest winning
     /// move; defending, through every defence.
     fn record_proof(&mut self, pos: &Position, hash: u64, children: &[Child], attacking: bool) {
+        let left = self.remaining(self.path.len());
+        let left = left.saturating_sub(u32::from(attacking));
         // A child's proof: its length, the highest counter it holds at, and
         // whether it is the defender mated.
         let reach = |child: &Child| -> Option<(u32, u32, bool)> {
@@ -1892,8 +2033,10 @@ impl<'a> Dfpn<'a, variant::Atomic> {
                 if child.value.numbers.proof != 0 {
                     return None;
                 }
+                // One kept from a higher counter may take more moves than are
+                // left, where the tables of distances told a win at this one.
                 let proof = self
-                    .proof_at(child.hash, child.counter)
+                    .proof_within(child.hash, child.counter, left)
                     .or_else(|| self.recomputed(&pos.play(child.m)))?;
                 (proof.length, proof.limit)
             };
@@ -1942,33 +2085,57 @@ impl<'a> Dfpn<'a, variant::Atomic> {
     }
 }
 
-/// What `Dfpn::winning_move` reads once the proofs have dropped their short
-/// ones, apart from the search, for the threads of `with_moves_ahead`.
+/// What `Dfpn::proof_move` reads, apart from the search, for the threads of
+/// `with_moves_ahead` too.
 struct WalkMoves<'a> {
     attacker: Color,
+    /// Syzygy's, where a line may end at their wins.
     tables: Option<&'a Tablebase>,
+    distances: Option<Tablebases<Atom>>,
     store: &'a Store,
     filtering: bool,
 }
 
 impl WalkMoves<'_> {
-    /// `winning_move` on the board: the short win worked out again, else the
-    /// proof kept, else a mate in one if the proofs dropped theirs.
+    /// Whether the walk takes a position's move from the tables of distances itself,
+    /// as it does where no line may end at one of Syzygy's wins.
+    fn told(&self, pos: &Position) -> bool {
+        let distances = self.distances.filter(|_| self.tables.is_none());
+        let entry = distances.and_then(|tables| tables.probe_position(pos));
+        matches!(entry, Some(distances::Entry::Win(_)))
+    }
+
+    /// `proof_move`: of the win that the tables of distances tell and the search's
+    /// own, the shorter, so that the lengths fall along a line.
     fn walk_move(&self, pos: &Position) -> Option<Move> {
-        if let Some(m) = crate::format::short(pos, self.attacker, self.tables).and_then(|(_, m)| m)
+        let told = self.distances.and_then(|tables| tables.quickest(pos));
+        let Some((length, m)) = told else {
+            return self.own(pos).map(|(_, m)| m);
+        };
+        // None is shorter, unless it ends at one of Syzygy's.
+        let own = self.tables.and_then(|_| self.own(pos));
+        Some(own.map_or(m, |(own, shorter)| if own < length { shorter } else { m }))
+    }
+
+    /// The length and the first move of the search's own win: the short one worked
+    /// out again once the proofs have dropped those, else the one kept, else a mate
+    /// in one if the proofs dropped theirs.
+    fn own(&self, pos: &Position) -> Option<(u32, Move)> {
+        if self.store.short_drops.load(Relaxed) > 0
+            && let Some((length, Some(m))) = crate::format::short(pos, self.attacker, self.tables)
         {
-            return Some(m);
+            return Some((length, m));
         }
         let (hash, counter) = (pos.hash(), pos.halfmoves());
         if self.store.table.may_hold(hash, self.filtering)
             && let Some(proof) = self.store.proofs.get(hash, counter)
         {
-            return proof.m;
+            return Some((proof.length, proof.m?));
         }
         if self.store.mates_kept.load(Relaxed) {
             None
         } else {
-            mate_in_one(pos)
+            mate_in_one(pos).map(|m| (1, m))
         }
     }
 }
@@ -2067,7 +2234,8 @@ impl Ahead {
                 continue;
             }
             let key = (pos.hash(), pos.halfmoves());
-            if state.taken.remove(&key)
+            if moves.told(&pos)
+                || state.taken.remove(&key)
                 || state.found.contains_key(&key)
                 || !state.running.insert(key)
             {

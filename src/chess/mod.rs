@@ -30,6 +30,7 @@ use shakmaty::{
     PositionError, fen::Fen, uci::UciMove, zobrist::Zobrist64,
 };
 
+use crate::antichess::last_king;
 use crate::board::Move;
 use crate::dfpn::{Child, Dfpn, Numbers, Value};
 use crate::proofs::Proof;
@@ -72,7 +73,16 @@ pub trait Game: Position + FromSetup + Clone + Send + Sync + 'static {
 impl Game for shakmaty::Chess {}
 /// A king blown up ends the game, as shakmaty's rules say of the position
 /// (`variant_outcome`); the rest is chess's.
-impl Game for shakmaty::variant::Atomic {}
+impl Game for shakmaty::variant::Atomic {
+    /// shakmaty's rule, but where only bishops are left, the two sides' on
+    /// different colors. There shakmaty lets neither side win, yet a king in
+    /// a corner between two of its own can be mated, and Lichess draws the
+    /// game only with one bishop each.
+    fn cannot_win(&self, color: Color) -> bool {
+        let pieces = |color| self.board().by_color(color).count();
+        self.has_insufficient_material(color) && (pieces(color) <= 1 || pieces(!color) <= 2)
+    }
+}
 impl Game for shakmaty::variant::ThreeCheck {}
 
 /// Lichess's Crazyhouse has no 50-move rule.
@@ -170,6 +180,13 @@ pub trait Play<P>: crate::dfpn::Board + 'static {
     /// (`Rules::SHORTCUT`). No move is on a board that does not tell them
     /// apart.
     fn plain(_mover: &Self::Mover<'_>, _m: Move) -> bool {
+        false
+    }
+
+    /// Whether the attacker is known to lose with a move, which a search then
+    /// leaves out: never where all its moves do.
+    #[inline(always)]
+    fn loses(_mover: &Self::Mover<'_>, _m: Move) -> bool {
         false
     }
 
@@ -346,6 +363,13 @@ pub trait Aid<R: Rules>: 'static {
     /// passes (default no-op).
     fn set_shortening(_: &mut Self::State<'_>, _active: bool) {}
 
+    /// Tells the aid whether such a pass goes on without its guide for now,
+    /// and returns whether passes take turns at that: only where asking the
+    /// guide costs much (default: never).
+    fn set_quiet(_: &mut Self::State<'_>, _quiet: bool) -> bool {
+        false
+    }
+
     /// Writes any persistent aid state (such as Atomic's defender AB probe
     /// cache) to a checkpoint stream.
     #[cfg(not(target_arch = "wasm32"))]
@@ -363,20 +387,9 @@ pub trait Aid<R: Rules>: 'static {
         Ok(())
     }
 
-    /// What `plays` remembers through the writing of one proof.
-    type Memo: Default;
-
-    /// The attacker's move in a position whose win the proofs may not keep
-    /// (`proof`), for the proof's writer, which asks here before it asks
-    /// the proofs: with the attacker moves left there, this one counted,
-    /// and the legal moves in the format's order.
-    fn plays(
-        _: &Self::State<'_>,
-        _: &mut Self::Memo,
-        _pos: &R::Pos,
-        _budget: u32,
-        _ordered: &[shakmaty::Move],
-    ) -> Option<shakmaty::Move> {
+    /// What the search's tables of distances tell of a position, for its side to
+    /// move. The proof's writer plays the wins out that they tell.
+    fn distance(_: &Self::State<'_>, _pos: &R::Board) -> Option<crate::distances::Entry> {
         None
     }
 }
@@ -412,7 +425,6 @@ pub enum Started {
 impl<R: Rules> Aid<R> for () {
     type Shared<'a> = ();
     type State<'a> = ();
-    type Memo = ();
 
     fn state(_: Self::Shared<'_>) -> Self::State<'_> {}
 
@@ -474,6 +486,20 @@ pub trait Rules: Sized + 'static {
         true
     }
 
+    /// Whether the defender, to move, is known to win at once: a new position
+    /// where it is needs no search.
+    #[inline(always)]
+    fn escapes(_pos: &Self::Board) -> bool {
+        false
+    }
+
+    /// How many moves the attacker, to move, has that are not known to lose
+    /// (`Play::loses`), where the game tells. Without any it has lost.
+    #[inline(always)]
+    fn kept(_pos: &Self::Board) -> Option<u32> {
+        None
+    }
+
     /// Optionally probes a costly defender AND-node `pos` and assigns
     /// persistent multiplicative weights to weaker defences in `children`.
     #[inline(always)]
@@ -532,6 +558,14 @@ pub trait Rules: Sized + 'static {
     /// Whether a bounded search stops scoring a defender's moves as soon as
     /// one is already an unconditional refutation.
     const EARLY_REFUTATION: bool = false;
+    /// Whether a bounded search keeps a position's entries for neighbouring
+    /// numbers of moves left together (`table::bounded`), and starts one it
+    /// knows nothing of from what they say (`Dfpn::lent`).
+    const LENDS: bool = false;
+    /// Whether the search learns how far off its starting numbers are, by
+    /// each side's placement (`dfpn::learned`), which `placements` and
+    /// `placements_after` give.
+    const LEARNS: bool = false;
     /// Whether the game is Chess960, whose FENs castle by its rule
     /// (`parse_fen_as`) and whose proofs name it.
     const CHESS960: bool = false;
@@ -567,6 +601,22 @@ pub trait Rules: Sized + 'static {
     /// leaves open, a stalemate.
     fn no_moves(search: &mut Dfpn<'_, Self>, pos: &Self::Board) -> Value {
         search.without_moves(pos)
+    }
+
+    /// Each side's placement, for a game that learns (`LEARNS`).
+    #[inline(always)]
+    fn placements(_: &Self::Board) -> [position::Placement; 2] {
+        Default::default()
+    }
+
+    /// The same after a legal move, from the placements before it.
+    #[inline(always)]
+    fn placements_after(
+        _: &Self::Board,
+        before: &[position::Placement; 2],
+        _: Move,
+    ) -> [position::Placement; 2] {
+        *before
     }
 
     /// After the defence `children[best]`, which leads to `next`, is proven.
@@ -757,8 +807,7 @@ pub trait Networks:
 
 /// Antichess by Lichess's rules (`Game`'s notes on its position). Searched
 /// on provari's own board (`position`), guided by varifish's network for it
-/// and settled by tolius's tables where the search is given them
-/// (`antichess::aid`).
+/// and settled by tables where the search is given them (`antichess::aid`).
 impl Rules for variant::Antichess {
     type Pos = shakmaty::variant::Antichess;
     type Board = position::Position<position::Anti>;
@@ -767,10 +816,36 @@ impl Rules for variant::Antichess {
     const HISTORY: bool = true;
     const GROUP: Option<u32> = Some(QUIET);
     const EARLY_REFUTATION: bool = true;
+    const LENDS: bool = true;
+    const LEARNS: bool = true;
+
+    #[inline(always)]
+    fn placements(pos: &Self::Board) -> [position::Placement; 2] {
+        pos.placements()
+    }
+
+    #[inline(always)]
+    fn placements_after(
+        pos: &Self::Board,
+        before: &[position::Placement; 2],
+        m: Move,
+    ) -> [position::Placement; 2] {
+        pos.placements_after(before, m)
+    }
 
     #[inline(always)]
     fn cannot_win_within(pos: &Self::Board, attacker: Color, left: u32) -> bool {
         pos.cannot_win_within(attacker, left)
+    }
+
+    #[inline(always)]
+    fn escapes(pos: &Self::Board) -> bool {
+        last_king::escapes(pos)
+    }
+
+    #[inline(always)]
+    fn kept(pos: &Self::Board) -> Option<u32> {
+        last_king::kept(pos)
     }
 
     fn defence_proven(
@@ -936,6 +1011,11 @@ impl<K: position::Kind> Play<K::Shakmaty> for position::Position<K> {
         K::plain(mover, m)
     }
 
+    #[inline(always)]
+    fn loses(mover: &K::Mover<'_>, m: Move) -> bool {
+        K::loses(mover, m)
+    }
+
     fn packed(listed: position::Listed<K>) -> Move {
         listed.m
     }
@@ -1004,7 +1084,7 @@ mod tests {
 
     use super::{
         Ending, Game, child_key, counter, ending, fen, key, packed, parse_fen,
-        position::{Anti, Crazy, Position as FastPosition, Standard, ThreeChecks},
+        position::{Anti, Crazy, Position as FastPosition, ThreeChecks},
     };
     use crate::board::Move;
 
@@ -1048,31 +1128,6 @@ mod tests {
                 });
             }
         }
-    }
-
-    #[test]
-    fn packed_moves_play_as_shakmatys() {
-        let mut kinds = [false; 4];
-        for start in [START, BUSY] {
-            for seed in 1..=40 {
-                playout(start, seed, 120, |pos: &Chess| {
-                    let fast = FastPosition::<Standard>::of(pos);
-                    for &m in &pos.legal_moves() {
-                        let short = packed(m);
-                        assert_eq!(fast.to_shakmaty(short), m, "{}", fen(pos));
-                        let after = fast.play(short);
-                        let mut expected = pos.clone();
-                        expected.play_unchecked(m);
-                        assert_eq!(after.key(), key(&expected));
-                        kinds[0] |= short.is_castle();
-                        kinds[1] |= short.is_en_passant();
-                        kinds[2] |= short.promotion().is_some();
-                        kinds[3] |= m.is_capture();
-                    }
-                });
-            }
-        }
-        assert_eq!(kinds, [true; 4], "castling, en passant, promotion, capture");
     }
 
     #[test]

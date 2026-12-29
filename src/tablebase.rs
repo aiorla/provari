@@ -929,6 +929,19 @@ impl<S: Variant> Syzygy<S> {
         }
     }
 
+    /// The verdict that ends a proof's line (`chess::format::Verdicts`): whether the
+    /// side to move wins or loses, none for anything else.
+    pub fn decides<K: Kind>(&self, pos: &Position<K>) -> Option<bool> {
+        if pos.pieces() as usize > self.max_pieces() {
+            return None;
+        }
+        match self.probe_wdl_cached(pos, pos.key(), false)? {
+            Wdl::Win => Some(true),
+            Wdl::Loss => Some(false),
+            _ => None,
+        }
+    }
+
     /// Returns a DTZ-optimal winning move for `pos` when DTZ tables are loaded,
     /// filtering by WDL (and taking instant wins or winning zeroing moves
     /// immediately) before probing DTZ only on the remaining quiet candidates.

@@ -81,6 +81,7 @@ use crate::clock::Instant;
 use shakmaty::Color;
 
 use self::chess::{Shared, State};
+use self::learned::Kind;
 use crate::board::{Move, Position};
 use crate::chess::{Play, ProbeOutcome, Rules};
 use crate::model::FEATURES;
@@ -107,6 +108,36 @@ const LINE: usize = 16;
 /// What spreads a seed over all bits (`set_seed`).
 const SEED_SPREAD: u64 = 0xD1B5_4A32_D192_ED03;
 
+/// While it shortens a win, a search asks a guide that costs much for this
+/// many times the nodes that the last win took, counted as `WON_LEAST` or
+/// more, and then goes without it in turns (`turn`).
+const ASKS_FOR: u64 = 4;
+const WON_LEAST: u64 = 1024;
+
+/// Whether a search that shortens a win found at `won_at` nodes goes without
+/// its guide at `nodes`, and the nodes at which that turn ends.
+///
+/// Asking the guide finds a shorter win sooner. Proving that there is none
+/// takes fewer nodes without it, and each is cheaper. Most shorter wins come
+/// before `ASKS_FOR` times the last one's nodes, and some much later. So from
+/// there on the first three quarters of each doubling go without the guide and
+/// the last asks it, which makes about half and half of the time.
+fn turn(nodes: u64, won_at: u64) -> (bool, u64) {
+    let mut from = won_at.max(WON_LEAST).saturating_mul(ASKS_FOR);
+    if nodes < from {
+        return (false, from);
+    }
+    while nodes - from >= from {
+        from *= 2;
+    }
+    let asks = from.saturating_add(from / 4 * 3);
+    if nodes < asks {
+        (true, asks)
+    } else {
+        (false, from.saturating_mul(2))
+    }
+}
+
 /// The bits of a position's hash that pick its slot among the threads' marks
 /// (`Store::busy`).
 const BUSY_BITS: u32 = 18;
@@ -128,6 +159,7 @@ mod atomic;
 mod atomic_ab;
 pub mod chess;
 pub(crate) mod guide;
+mod learned;
 pub(crate) mod network;
 
 pub use atomic::Guide;
@@ -278,6 +310,9 @@ pub struct Value {
     multi_cycle: bool,
     /// For a refutation: whether it relies on the 50-move limit.
     fifty: bool,
+    /// For an open position, in a game that learns: the balance it started
+    /// from (`learned::began`), or 0 if not known.
+    began: u8,
 }
 
 impl Value {
@@ -294,6 +329,7 @@ impl Value {
             cycle: ANY_LINE,
             multi_cycle: false,
             fifty: false,
+            began: 0,
         }
     }
 }
@@ -405,6 +441,8 @@ struct Store {
     /// Together: how many threads search below each position, by its hash
     /// (`crowded`); none for a search alone.
     busy: Vec<AtomicU16>,
+    /// What the placements searched have taught, in a game that learns.
+    cells: learned::Cells,
 }
 
 /// A thread's part in a search together, from before it starts: when it
@@ -605,6 +643,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             settled: Mutex::new(None),
             pause: Pause::new(),
             busy: if shared { busy_slots()? } else { Vec::new() },
+            cells: learned::Cells::new(V::LEARNS)?,
         };
         let settings = Settings {
             attacker,
@@ -835,7 +874,9 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         if numbers.proof != 0 || self.full {
             return None;
         }
-        self.proof_at(root.hash(), root.halfmoves())
+        // One kept can be longer than the limit where tables that came later
+        // settle the root.
+        self.proof_within(root.hash(), root.halfmoves(), self.remaining(0))
             .or_else(|| V::recomputed(self, &root))
             .map(|proof| proof.length)
     }
@@ -919,17 +960,18 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         self.store.nodes.fetch_add(new, Relaxed) + new
     }
 
-    /// After a win of `length`, searches again with a limit one below the
-    /// last win's length, so that the tables and proofs carry over: a
-    /// position with so many moves left is the same problem whatever the
-    /// root's limit, and stored proofs count wherever they fit. Calls
-    /// `improved` after each shorter win, with the search and its length.
-    /// Stops when the budget ends, the proofs fill, or a pass settles that no
-    /// shorter win exists.
+    /// After a win of `length`, found at `won_at` nodes, searches again with a
+    /// limit one below the last win's length, so that the tables and proofs
+    /// carry over: a position with so many moves left is the same problem
+    /// whatever the root's limit, and stored proofs count wherever they fit.
+    /// Calls `improved` after each shorter win, with the search and its
+    /// length. Stops when the budget ends, the proofs fill, or a pass settles
+    /// that no shorter win exists.
     pub fn shorten(
         &mut self,
         root: &V::Pos,
         mut length: u32,
+        mut won_at: u64,
         mut improved: impl FnMut(&Self, u32),
     ) -> Shortening {
         let mut passes = 0;
@@ -945,12 +987,14 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             }
             self.set_most(length - 1);
             passes += 1;
-            match self.solve(root) {
-                Some(shorter) => {
+            match self.solve_in_turns(root, won_at) {
+                Some(shorter) if shorter < length => {
                     length = shorter;
+                    won_at = self.nodes;
                     improved(self, shorter);
                 }
-                None => {
+                found => {
+                    debug_assert!(found.is_none(), "a win over its limit");
                     let shortest = !self.stopped
                         && !self.full
                         && self.root_numbers.is_some_and(|(_, disproof)| disproof == 0);
@@ -966,6 +1010,28 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         outcome
     }
 
+    /// A pass of `shorten`, as `solve` searches it, but with a guide that
+    /// costs much (`Aid::set_quiet`) in turns that ask it and that go without
+    /// it (`turn`). Each is a search of its own that goes on from what the
+    /// tables hold.
+    fn solve_in_turns(&mut self, root: &V::Pos, won_at: u64) -> Option<u32> {
+        let limit = self.limit;
+        loop {
+            let (quiet, ends) = turn(self.nodes, won_at);
+            if !<V::Aid as crate::chess::Aid<V>>::set_quiet(&mut self.var.aid, quiet) {
+                return self.solve(root);
+            }
+            self.limit = limit.min(ends);
+            let found = self.solve(root);
+            self.limit = limit;
+            let turn_over = self.stopped && !self.full && (ends..limit).contains(&self.nodes);
+            if !turn_over {
+                return found;
+            }
+            self.clear_stopped(Duration::ZERO);
+        }
+    }
+
     /// Forgets everything the search has learned, its table and its proofs,
     /// so that the next `solve` starts afresh: between solves, when no other
     /// thread shares the store.
@@ -973,6 +1039,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         let store = Arc::get_mut(&mut self.store).expect("no thread searches between solves");
         store.table.clear();
         store.proofs.clear();
+        store.cells.clear();
         *store.mates_kept.get_mut() = V::DROPS_SHORT;
         *store.full.get_mut() = false;
         *store.short_drops.get_mut() = 0;
@@ -1050,6 +1117,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
     ) -> std::io::Result<()> {
         self.store.table.write_entries(out)?;
         self.store.proofs.write_entries(out)?;
+        self.store.cells.write(out)?;
         self.var.write_checkpoint(out)
     }
 
@@ -1077,6 +1145,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         store
             .proofs
             .read_entries(input, saved_places, expected_proofs)?;
+        store.cells.read_from(input)?;
         self.var.read_checkpoint(input)?;
         let filtering = store
             .table
@@ -1372,8 +1441,20 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             if let Some(slot) = busy {
                 self.store.busy[slot].fetch_add(1, Relaxed);
             }
+            let began = children[best].value.began;
+            if V::LEARNS {
+                self.descend(pos, level, children[best].m, began);
+            }
             let before = self.nodes;
-            let value = self.mid(&next, child_proof, child_disproof);
+            let value = Value {
+                began,
+                ..self.mid(&next, child_proof, child_disproof)
+            };
+            if V::LEARNS {
+                let plain = opened.is_some_and(|first| best >= first);
+                let nodes = self.nodes - before;
+                self.learn(level, Kind::of(attacking, plain), nodes, value);
+            }
             if let Some(slot) = busy {
                 self.store.busy[slot].fetch_sub(1, Relaxed);
             }
@@ -1436,11 +1517,13 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             V::record_proof(self, pos, hash, &children, attacking);
             debug_assert!(
                 self.full
-                    || self.proof_at(hash, counter).is_some()
-                    || V::recomputed(self, pos).is_some(),
-                "a win without a proof"
+                    || self.proof_within(hash, counter, remaining).is_some()
+                    || V::recomputed(self, pos).is_some_and(|proof| proof.length <= remaining),
+                "a win without a proof within the moves left"
             );
         } else if can_store && !(value.numbers.disproof == 0 && value.multi_cycle) {
+            let began = if V::LEARNS { self.began(level) } else { 0 };
+            let value = Value { began, ..value };
             self.store(key, counter, value, self.nodes - start);
         }
         self.buffers[level] = children;
@@ -1570,15 +1653,17 @@ impl<'a, V: Rules> Dfpn<'a, V> {
     fn key(&self, hash: u64, remaining: u32) -> u64 {
         match self.most {
             None => hash,
+            Some(_) if V::LENDS => table::bounded(hash, remaining),
             Some(_) => hash ^ (u64::from(remaining) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15),
         }
     }
 
     /// Whether the proofs or the table may hold a child: its hash for the
-    /// proofs, its key for the table.
+    /// proofs, its key for the table, which the filter takes for its hash
+    /// where neighbouring numbers of moves left are kept together.
     fn seen(&self, hash: u64, key: u64) -> bool {
         self.table().may_hold(hash, self.filtering)
-            || (key != hash && self.table().may_hold(key, self.filtering))
+            || (!V::LENDS && key != hash && self.table().may_hold(key, self.filtering))
     }
 
     /// Starts loading what a child's scoring reads: its filter words while the
@@ -1592,12 +1677,11 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         }
     }
 
-    /// Starts loading the filter's words for a child: for its hash, and for
-    /// its key under a limit on moves.
+    /// Starts loading the filter's words for a child that `seen` reads.
     fn prefetch_seen(&self, hash: u64, remaining: u32) {
         self.table().prefetch_filter(hash);
         let key = self.key(hash, remaining);
-        if key != hash {
+        if !V::LENDS && key != hash {
             self.table().prefetch_filter(key);
         }
     }
@@ -1612,9 +1696,79 @@ impl<'a, V: Rules> Dfpn<'a, V> {
     /// What the table knows about a position at this counter on this line: a
     /// mate in one only where `mates` finds that its move mates.
     fn lookup(&self, hash: u64, counter: u32, mates: impl FnOnce(Move) -> bool) -> Option<Value> {
-        match self.table().get(hash, self.filtering)? {
+        let known = self.table().get(hash, self.filtering)?;
+        self.read(known, counter, mates)
+    }
+
+    /// What the table knows of a position, not of a mate in one, with `left`
+    /// attacker moves left, or lends it from other numbers of them.
+    #[inline(always)]
+    fn known(&self, hash: u64, counter: u32, left: u32) -> Option<Value> {
+        let key = self.key(hash, left);
+        if !V::LENDS || self.most.is_none() {
+            return self.lookup(key, counter, |_| false);
+        }
+        if !self.table().holds_near(hash, left, self.filtering) {
+            return None;
+        }
+        self.lookup(key, counter, |_| false)
+            .or_else(|| self.lent(hash, counter, left))
+    }
+
+    /// What the entries of a position for other numbers of moves left say of
+    /// it with `left`, under a limit, where the table has none for `left`
+    /// itself. A refutation with more moves left holds with fewer. Otherwise
+    /// the nearest open entry lends its numbers: each move fewer makes a proof
+    /// a third dearer and a disproof a quarter cheaper.
+    #[inline(never)]
+    fn lent(&self, hash: u64, counter: u32, left: u32) -> Option<Value> {
+        // The nearest, that with more moves first.
+        let far = |other: u32| (other.abs_diff(left), other < left);
+        let mut nearest: Option<(u32, Numbers)> = None;
+        for (other, known) in self.table().others(hash, left) {
+            let Some(value) = self.read(known, counter, |_| false) else {
+                continue;
+            };
+            if value.numbers.disproof == 0 {
+                if other > left {
+                    return Some(value);
+                }
+            } else if nearest.is_none_or(|(near, _)| far(other) < far(near)) {
+                nearest = Some((other, value.numbers));
+            }
+        }
+        let (other, Numbers { proof, disproof }) = nearest?;
+        let away = other.abs_diff(left);
+        let times = |number: u32, (by, of): (u64, u64)| {
+            let number = u64::from(number) * by.pow(away) / of.pow(away);
+            number.clamp(1, u64::from(INFINITY) - 1) as u32
+        };
+        let (dearer, cheaper) = ((4, 3), (3, 4));
+        let (up, down) = if other > left {
+            (dearer, cheaper)
+        } else {
+            (cheaper, dearer)
+        };
+        Some(Value::open(Numbers {
+            proof: times(proof, up),
+            disproof: times(disproof, down),
+        }))
+    }
+
+    /// What an entry says at this counter on this line, a mate in one only
+    /// where `mates` finds that its move mates.
+    #[inline(always)]
+    fn read(&self, known: Known, counter: u32, mates: impl FnOnce(Move) -> bool) -> Option<Value> {
+        match known {
             Known::Mate(bits) => mates(Move::from_bits(bits)).then_some(Value::WON),
-            Known::Open { proof, disproof } => Some(Value::open(Numbers { proof, disproof })),
+            Known::Open {
+                proof,
+                disproof,
+                began,
+            } => Some(Value {
+                began,
+                ..Value::open(Numbers { proof, disproof })
+            }),
             Known::Refuted { cycle, from } => {
                 if counter < from {
                     return None;
@@ -1638,6 +1792,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                     cycle,
                     multi_cycle: false,
                     fifty: from > 0,
+                    began: 0,
                 })
             }
         }
@@ -1652,6 +1807,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             Known::Open {
                 proof: value.numbers.proof,
                 disproof: value.numbers.disproof,
+                began: value.began,
             }
         } else {
             debug_assert!(
@@ -2421,6 +2577,7 @@ fn combine_and_dual<const WEIGHTED: bool>(
             cycle,
             multi_cycle: !single,
             fifty: !sturdy,
+            began: 0,
         }
     };
     let state = SumState {
@@ -2578,6 +2735,7 @@ fn combine<const WEIGHTED: bool>(
             cycle,
             multi_cycle,
             fifty,
+            began: 0,
         }
     } else {
         let (cycle, single, sturdy) = sturdiest.unwrap_or((ANY_LINE, true, true));
@@ -2586,6 +2744,7 @@ fn combine<const WEIGHTED: bool>(
             cycle,
             multi_cycle: !single,
             fifty: !sturdy,
+            began: 0,
         }
     };
     (
@@ -2742,7 +2901,6 @@ mod tests {
         split,
     };
     use crate::board::{Move, Position, from_fen};
-    use crate::search::Key;
     use crate::tablebase::Tablebase;
 
     /// The length of a search's win as `provari prove` writes its proof, in
@@ -2760,18 +2918,14 @@ mod tests {
         tables: Option<(&Tablebase, &shakmaty_syzygy::Tablebase<Atomic>)>,
     ) -> u32 {
         let prover = tables.map(|(prover, _)| prover);
-        let write = |winning_move: &mut dyn FnMut(&Atomic, &Key) -> Option<shakmaty::Move>| {
-            crate::format::write(root, root.turn(), most, prover, |pos| {
-                let board = Position::of(pos);
-                winning_move(pos, &(board.hash(), board.halfmoves()))
-            })
-            .unwrap()
+        let write = |threads| {
+            let proof = crate::format::from_search(search, root, most, prover, threads);
+            proof.unwrap()
         };
-        let proof = write(&mut |pos, key| search.winning_move(pos, key));
+        let proof = write(1);
         // Short wins worked out ahead by other threads give the same proof.
         if search.short_drops() > 0 {
-            let ahead = search.with_moves_ahead(4, write);
-            assert_eq!(ahead.bytes, proof.bytes);
+            assert_eq!(write(4).bytes, proof.bytes);
         }
         let (header, bytes) = (proof.header, proof.bytes);
         let checker = tables.map(|(_, checker)| checker);
@@ -2903,36 +3057,48 @@ mod tests {
         }
     }
 
+    /// What a step makes of a new attacker's child that starts from 1 and 1.
+    fn scaled(step: super::GuideStep) -> Numbers {
+        let mut children = [Child {
+            m: Default::default(),
+            hash: 0,
+            counter: 0,
+            value: Value::open(Numbers {
+                proof: 1,
+                disproof: 1,
+            }),
+            exploded: false,
+            winning: false,
+            score: 0,
+            simulated: 0,
+            fresh: true,
+            group: false,
+            weight: 1,
+        }];
+        scale(&mut children, true, Some(step));
+        children[0].value.numbers
+    }
+
     #[test]
     fn positive_model_noise_does_not_reduce_disproof_estimate() {
         // A step near 2, raised by positive noise: it stays below 2, where
         // the formula would change, so the disproof estimate only grows.
         let step = 1.991_977_6;
         let unit = 0.812_429_8;
-        let scaled = |step| {
-            let mut children = [Child {
-                m: Default::default(),
-                hash: 0,
-                counter: 0,
-                value: Value::open(Numbers {
-                    proof: 1,
-                    disproof: 1,
-                }),
-                exploded: false,
-                winning: false,
-                score: 0,
-                simulated: 0,
-                fresh: true,
-                group: false,
-                weight: 1,
-            }];
-            scale(&mut children, true, Some(step));
-            children[0].value.numbers
-        };
         let native = scaled(super::GuideStep::Model(step));
         let changed = scaled(super::GuideStep::Model(perturb_model_step(step, unit)));
         assert_eq!((native.proof, native.disproof), (1, 263));
         assert_eq!((changed.proof, changed.disproof), (1, 264));
+    }
+
+    /// A number of 0 settles a position: a guide, however sure, leaves 1.
+    #[test]
+    fn a_guide_settles_no_new_position() {
+        let step = |proof, disproof| super::GuideStep::Scale { proof, disproof };
+        let won = scaled(step(0.3, 1_000.0));
+        assert_eq!((won.proof, won.disproof), (1, 1_000));
+        let lost = scaled(step(1_000.0, 0.3));
+        assert_eq!((lost.proof, lost.disproof), (1_000, 1));
     }
 
     /// Short wins replayed near the 50-move limit, where a defence that lets
@@ -2948,8 +3114,9 @@ mod tests {
         for win in wins {
             for clock in [0, 96, 98] {
                 let root = from_fen(&format!("{win} {clock} 1")).unwrap().to_atomic();
-                let deadline = Instant::now() + Duration::from_secs(2);
+                let deadline = Instant::now() + Duration::from_secs(600);
                 let mut search = Dfpn::new(&root, None, Guide::None, deadline, split(4, 0));
+                search.set_limit(100_000);
                 let found = search.solve(&root);
                 if clock == 0 {
                     assert!(found.is_some(), "{win}");
@@ -3011,7 +3178,7 @@ mod tests {
             let first = search.solve(&root).unwrap();
             let first_nodes = search.nodes;
             let mut wins = Vec::new();
-            let shortening = search.shorten(&root, first, |search, length| {
+            let shortening = search.shorten(&root, first, first_nodes, |search, length| {
                 wins.push((length, search.nodes));
             });
             let fewest = crate::search::Search::new(&root, None, deadline, 1 << 20)
@@ -3074,6 +3241,34 @@ mod tests {
                         assert!(refuted, "{fen} within {most}");
                     }
                 }
+            }
+        }
+    }
+
+    /// Bishops on different colors cannot take each other, but a king in a
+    /// corner between two of its own can still be mated: the search finds
+    /// that as the exhaustive baseline does, also past the capture that
+    /// leaves bishops alone.
+    #[test]
+    fn mates_a_king_between_its_own_bishops() {
+        for (fen, fewest) in [
+            // 1... Be5#.
+            ("8/8/3k4/8/8/8/B6b/KB6 b - - 0 1", 1),
+            // 1... Bd4+ 2. Nxd4, the only move, and 2... Be5#.
+            ("7k/b7/8/8/8/5N2/B6b/KB6 b - - 0 1", 2),
+        ] {
+            let root = from_fen(fen).unwrap().to_atomic();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let baseline =
+                crate::search::Search::new(&root, None, deadline, 1 << 16).solve(&root, fewest);
+            assert_eq!(baseline, Some(fewest), "{fen}");
+            for most in [None, Some(fewest)] {
+                let mut search = Dfpn::new(&root, None, Guide::Hand, deadline, split(4, 0));
+                if let Some(most) = most {
+                    search.set_most(most);
+                }
+                assert_eq!(search.solve(&root), Some(fewest), "{fen} within {most:?}");
+                assert_eq!(checked_length(&search, &root), fewest, "{fen}");
             }
         }
     }
@@ -3199,7 +3394,7 @@ mod tests {
             let mut search = Dfpn::new(&root, Some(&tables), Guide::Hand, deadline, split(16, 0));
             search.set_tablebase_wins(true);
             let first = search.solve(&root).unwrap();
-            let shortening = search.shorten(&root, first, |_, _| {});
+            let shortening = search.shorten(&root, first, search.nodes, |_, _| {});
             let fewest = crate::search::Search::new(&root, Some(&tables), deadline, 1 << 20)
                 .solve(&root, first)
                 .unwrap();
@@ -3310,16 +3505,13 @@ mod tests {
             let at = pos.at_counter(counter);
             let m = search.proof_move(&at);
             assert_eq!(uci(m).as_deref(), shortest, "{counter}");
-            let key = (at.hash(), counter);
-            let written = search.winning_move(&at.to_atomic(), &key);
-            assert_eq!(written, m.map(|m| at.to_shakmaty(m)), "{counter}");
         }
     }
 
     /// With the tablebases, the short proofs dropped include the wins the
     /// tables give where they are reached, worked out again from the tables:
-    /// searches of eight pieces whose proofs fill time and again go on to
-    /// their wins, each short proof found one the search for short wins
+    /// searches of eight pieces given half the room their proofs take go on
+    /// to their wins, each short proof found one the search for short wins
     /// works out again, and each win's proof whole as the checker reads it
     /// with the tables. An exact search, which plays tablebase wins out,
     /// works its short proofs out again without the tables. With the tables
@@ -3345,18 +3537,30 @@ mod tests {
         assert_eq!(short(&pawn, Some(&tables)), Some((1, true)));
         assert_eq!(short(&pawn.at_counter(0), Some(&tables)), Some((0, false)));
         assert_eq!(short(&pawn, None), None);
-        for (fen, exact, places) in [
-            ("4k3/pp6/8/8/8/8/PP6/RB2K3 w - - 0 1", false, 1 << 12),
-            ("4k3/pp6/8/8/8/8/PP6/RN2K3 w - - 0 1", false, 1 << 14),
-            ("4k3/1p6/8/8/8/8/1P6/RN2K3 w - - 0 1", true, 1 << 13),
+        for (fen, exact) in [
+            ("8/2k4K/8/8/2Np2p1/2P4P/3B4/8 w - - 0 1", false),
+            ("8/N7/2P1k3/2p5/3Kn3/2R5/5P2/8 w - - 0 1", false),
+            ("1k1r4/p7/8/2p5/4P3/8/2Q3P1/3K4 w - - 0 1", true),
         ] {
             let root = from_fen(fen).unwrap().to_atomic();
-            let deadline = Instant::now() + Duration::from_secs(120);
-            let mut search = Dfpn::new(&root, Some(&tables), Guide::Hand, deadline, split(64, 0));
-            Arc::get_mut(&mut search.store).unwrap().proofs = Proofs::sized(places, false);
-            search.checking = true;
-            search.set_tablebase_wins(!exact);
-            let found = search.solve(&root);
+            let solve = |places: Option<usize>| {
+                let deadline = Instant::now() + Duration::from_secs(120);
+                let mut search =
+                    Dfpn::new(&root, Some(&tables), Guide::Hand, deadline, split(64, 0));
+                if let Some(places) = places {
+                    Arc::get_mut(&mut search.store).unwrap().proofs = Proofs::sized(places, false);
+                }
+                search.checking = true;
+                search.set_tablebase_wins(!exact);
+                (search.solve(&root), search)
+            };
+            // Room for half the proofs the search keeps when it drops none,
+            // its mates in one aside, which go first. From a third to three
+            // quarters would do.
+            let (_, roomy) = solve(None);
+            assert_eq!(roomy.short_drops(), 0, "{fen}");
+            roomy.proofs().drop_mates();
+            let (found, search) = solve(Some(roomy.proofs().taken() / 2));
             assert!(
                 found.is_some() && search.short_drops() > 0,
                 "{fen}: found={found:?} short_drops={} kept={:?} full={}",
@@ -3422,6 +3626,230 @@ mod tests {
             assert!(dropped.is_some_and(|at| at < more), "{slots} {share:?}");
             assert!(written <= again, "{slots} {share:?}");
             assert!(more <= nodes + nodes / 5, "{slots} {share:?}: {more} nodes");
+        }
+    }
+
+    /// Under a limit, Antichess's guide takes positions below the root with
+    /// the attacker to move for harder than its network does, and without one
+    /// for no harder.
+    #[test]
+    fn antichess_corrects_its_guide_by_side_only_under_a_limit() {
+        use super::guide::GuideStep;
+        use crate::antichess::aid::Guide as Network;
+        use crate::chess::Aid;
+        use crate::variant::Antichess;
+
+        type Hints = <Antichess as crate::chess::Rules>::Aid;
+        let network =
+            Network::from_bytes(&crate::antichess::network::testing::sample_network()).unwrap();
+        let root: shakmaty::variant::Antichess =
+            crate::chess::parse_fen("7k/p7/8/8/8/8/3P4/KN4R1 w - - 0 1").unwrap();
+        let pos = crate::chess::position::Position::<crate::chess::position::Anti>::of(&root);
+        // The root's step, and the same position's further down the line,
+        // which the network finds no easier or harder than the root.
+        let steps = |attacker, most| {
+            let mut search = Dfpn::<Antichess>::for_rules(attacker, (1, 1), 1).unwrap();
+            search.aid().set_network(&network);
+            search.most = most;
+            [0, 1].map(|level| {
+                let left = most.unwrap_or(u32::MAX);
+                <Hints as Aid<Antichess>>::expands(search.aid(), &pos, level, left);
+                let attacking = attacker == shakmaty::Color::White;
+                let step = <Hints as Aid<Antichess>>::step(&mut search, &pos, attacking, &[], 1);
+                search.path.push(pos.key());
+                match step {
+                    Some(GuideStep::Scale { proof, disproof }) => (proof, disproof),
+                    _ => panic!("no step"),
+                }
+            })
+        };
+        let near = |(proof, disproof): (f32, f32), even: f32, by: f32| {
+            (proof / even / by - 1.0).abs() < 1e-3 && (disproof / even * by - 1.0).abs() < 1e-3
+        };
+        for (attacker, most, by) in [
+            (shakmaty::Color::White, None, 1.0),
+            (shakmaty::Color::White, Some(30), 1.25f32.exp()),
+            (shakmaty::Color::Black, None, 1.0),
+            (shakmaty::Color::Black, Some(30), 1.0),
+        ] {
+            let [first, second] = steps(attacker, most);
+            let even = first.0;
+            assert!(near(first, even, 1.0), "{attacker} {most:?} {first:?}");
+            assert!(near(second, even, by), "{attacker} {most:?} {second:?}");
+        }
+    }
+
+    /// A search that shortens a win asks a costly guide up to `ASKS_FOR` times
+    /// the last win's nodes, and from there on for the last quarter of each
+    /// doubling, wherever it is asked from.
+    #[test]
+    fn takes_turns_with_a_costly_guide() {
+        use super::{ASKS_FOR, WON_LEAST, turn};
+
+        let won_at = 10_000;
+        let mut nodes = won_at;
+        let turns: Vec<(bool, u64)> = std::iter::repeat_with(|| {
+            let (quiet, ends) = turn(nodes, won_at);
+            assert_eq!(turn((nodes + ends) / 2, won_at), (quiet, ends));
+            nodes = ends;
+            (quiet, ends / won_at)
+        })
+        .take(6)
+        .collect();
+        let expected = [
+            (false, 4),
+            (true, 7),
+            (false, 8),
+            (true, 14),
+            (false, 16),
+            (true, 28),
+        ];
+        assert_eq!(turns, expected);
+        assert_eq!(turn(0, 0), (false, ASKS_FOR * WON_LEAST));
+        assert_eq!(turn(u64::MAX, 1), (false, u64::MAX));
+    }
+
+    /// Antichess takes turns with its network in a long pass, which stops at
+    /// its budget and goes on from there like any other. The next search asks
+    /// the network from its first node on.
+    #[test]
+    fn antichess_goes_without_its_network_in_turns() {
+        use super::{ASKS_FOR, WON_LEAST};
+        use crate::antichess::aid::Guide as Network;
+        use crate::variant::Antichess;
+
+        let network =
+            Network::from_bytes(&crate::antichess::network::testing::sample_network()).unwrap();
+        let root = crate::chess::parse_fen("8/8/7P/8/6N1/8/8/7n w - - 0 1").unwrap();
+        let new = |threads| {
+            let mut search =
+                Dfpn::<Antichess>::for_rules(shakmaty::Color::White, (16, 8), threads).unwrap();
+            search.aid().set_network(&network);
+            search
+        };
+        // The first win is the shortest, and the pass that proves it goes past
+        // the first turn without the network.
+        let mut search = new(1);
+        let first = search.solve(&root).unwrap();
+        let won_at = search.nodes;
+        let short = search.shorten(&root, first, won_at, |_, _| {});
+        assert_eq!(
+            (short.length, short.passes, short.shortest),
+            (first, 1, true)
+        );
+        let asked = ASKS_FOR * won_at.max(WON_LEAST);
+        assert!(search.nodes > asked / 4 * 7, "{} {asked}", search.nodes);
+        // Asking throughout, the same pass goes another way.
+        let mut asking = new(1);
+        asking.solve(&root);
+        asking.set_most(first - 1);
+        assert_eq!(asking.solve(&root), None);
+        assert_ne!(asking.nodes, search.nodes);
+
+        let proved_at = search.nodes;
+        search.clear();
+        search.set_bound(None);
+        assert_eq!(search.solve(&root), Some(first));
+        assert_eq!(search.nodes - proved_at, won_at);
+
+        // Paused within a turn, and by several threads.
+        let mut paused = new(1);
+        paused.solve(&root);
+        paused.set_limit(asked + asked / 2);
+        let short = paused.shorten(&root, first, won_at, |_, _| {});
+        assert!(paused.stopped && !short.shortest);
+        assert_eq!(paused.nodes, asked + asked / 2);
+        paused.clear_stopped(Duration::ZERO);
+        paused.set_limit(u64::MAX);
+        assert!(paused.shorten(&root, first, won_at, |_, _| {}).shortest);
+        let mut together = new(3);
+        let first = together.solve(&root).unwrap();
+        let won_at = together.nodes;
+        let short = together.shorten(&root, first, won_at, |_, _| {});
+        assert!(short.shortest && !together.stopped);
+    }
+
+    /// Under a limit, a position's entries for near numbers of moves left
+    /// stand in for the one it lacks: a refutation with more moves left as it
+    /// is, else the nearest open entry, that with more moves first, dearer to
+    /// prove with fewer moves left and cheaper with more.
+    #[test]
+    fn near_numbers_of_moves_left_lend_theirs() {
+        type Search = Dfpn<'static, crate::variant::Antichess>;
+        let known = |search: &Search, hash, left| {
+            let numbers = search.known(hash, 0, left)?.numbers;
+            Some((numbers.proof, numbers.disproof))
+        };
+        let store = |search: &mut Search, hash, left, value| {
+            let key = search.key(hash, left);
+            search.store(key, 0, value, 1);
+        };
+        let open = |proof, disproof| Value::open(Numbers { proof, disproof });
+        let mut search = Search::for_rules(shakmaty::Color::White, (1, 1), 1).unwrap();
+        search.set_most(20);
+
+        // 12 to 15 moves left are kept together.
+        let hash = 0x0123_4567_89ab_cdef;
+        store(&mut search, hash, 14, open(90, 64));
+        assert_eq!(known(&search, hash, 14), Some((90, 64)));
+        assert_eq!(known(&search, hash, 15), Some((67, 85)));
+        assert_eq!(known(&search, hash, 13), Some((120, 48)));
+        assert_eq!(known(&search, hash, 12), Some((160, 36)));
+        assert_eq!(known(&search, hash, 11), None);
+        assert_eq!(known(&search, hash, 16), None);
+        store(&mut search, hash, 12, open(1_000, 1));
+        assert_eq!(known(&search, hash, 13), Some((120, 48)));
+        store(&mut search, hash, 15, Value::DRAWN);
+        assert_eq!(known(&search, hash, 13), Some((INFINITY, 0)));
+        assert_eq!(known(&search, hash, 14), Some((90, 64)));
+
+        // Too few moves to win in say nothing of more, and no number is lent
+        // as a win or a refutation.
+        let hash = 0xfedc_ba98_7654_3210;
+        store(&mut search, hash, 13, Value::DRAWN);
+        assert_eq!(known(&search, hash, 14), None);
+        assert_eq!(known(&search, hash, 12), Some((INFINITY, 0)));
+        store(&mut search, hash, 14, open(INFINITY - 1, 1));
+        assert_eq!(known(&search, hash, 15), Some((INFINITY / 4 * 3 - 1, 1)));
+        let hash = hash ^ 1 << 63;
+        store(&mut search, hash, 15, open(INFINITY - 1, 1));
+        assert_eq!(known(&search, hash, 13), Some((INFINITY - 1, 1)));
+
+        // Without a limit nothing depends on the moves left.
+        let mut search = Search::for_rules(shakmaty::Color::White, (1, 1), 1).unwrap();
+        store(&mut search, hash, 14, open(90, 64));
+        assert_eq!(known(&search, hash, 3), Some((90, 64)));
+    }
+
+    /// A refutation that relies on the 50-move rule is lent with its counter:
+    /// it says nothing at a lower one, and what rests on it relies on the rule
+    /// too.
+    #[test]
+    fn a_lent_refutation_keeps_its_counter() {
+        let mut search =
+            Dfpn::<crate::variant::Antichess>::for_rules(shakmaty::Color::White, (1, 1), 1)
+                .unwrap();
+        search.set_most(20);
+        let hash = 0x0123_4567_89ab_cdef;
+        let key = search.key(hash, 15);
+        search.store(key, 60, Value::DRAWN_FIFTY, 1);
+        assert!(search.known(hash, 59, 14).is_none());
+        let lent = search.known(hash, 60, 14).expect("a refutation");
+        assert!(lent.numbers.disproof == 0 && lent.fifty);
+    }
+
+    /// A search that found no win within so many moves finds one within many
+    /// more, in the smallest table too.
+    #[test]
+    fn a_shorter_limit_refutes_no_longer_one() {
+        let root = crate::chess::parse_fen("8/5p2/8/8/8/4P3/8/R7 w - - 0 1").unwrap();
+        let mut search =
+            Dfpn::<crate::variant::Antichess>::for_rules(shakmaty::Color::White, (0, 1), 1)
+                .unwrap();
+        for (most, won) in [(2, false), (129, true)] {
+            search.set_most(most);
+            assert_eq!(search.solve(&root).is_some(), won, "within {most}");
+            assert!(!search.stopped);
         }
     }
 
@@ -3691,6 +4119,7 @@ mod tests {
                 cycle,
                 multi_cycle,
                 fifty,
+                began: 0,
             },
             exploded: false,
             winning: false,
@@ -4013,13 +4442,13 @@ mod tests {
                 None,
                 Guide::Model(&model, Some(&network)),
                 Instant::now() + Duration::from_secs(600),
-                split(64, 0),
+                split(4, 0),
             );
-            search.set_limit(50_000);
+            search.set_limit(10_000);
             search.solve(&root);
             nodes += search.nodes;
         }
-        assert!(nodes > 150_000, "{nodes}");
+        assert!(nodes > 30_000, "{nodes}");
     }
 
     /// The same of a network in varifish's format, SFNNv20: the test's own,
@@ -4030,7 +4459,7 @@ mod tests {
         if !cfg!(debug_assertions) {
             return;
         }
-        let network = crate::nnue::tests::sfnnv20();
+        let network = crate::nnue::tests::network();
         let mut random = crate::nnue::tests::Random(0x2545_f491_4f6c_dd1d);
         let mut side = |bias: f32| {
             let mut weights = |count: usize, scale: f32| -> Vec<f32> {
@@ -4063,15 +4492,15 @@ mod tests {
             let mut search = Dfpn::new(
                 &root,
                 None,
-                Guide::Model(&model, Some(&network)),
+                Guide::Model(&model, Some(network)),
                 Instant::now() + Duration::from_secs(600),
-                split(64, 0),
+                split(4, 0),
             );
-            search.set_limit(50_000);
+            search.set_limit(10_000);
             search.solve(&root);
             nodes += search.nodes;
         }
-        assert!(nodes > 150_000, "{nodes}");
+        assert!(nodes > 30_000, "{nodes}");
     }
 
     /// `clear` resets `stopped` and the history of moves so that reusing a

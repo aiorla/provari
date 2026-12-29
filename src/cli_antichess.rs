@@ -1,7 +1,7 @@
-//! Antichess's own commands (`--features antichess`): `serve` and
-//! `unpack-tables` under `--variant antichess` (`provari::antichess`).
+//! Antichess's own command (`--features antichess`): `serve` under `--variant
+//! antichess` (`provari::antichess`).
 //!
-//! `serve` keeps one search's memory (`--memory MB`, 256 by default; `--table
+//! It keeps one search's memory (`--memory MB`, 256 by default; `--table
 //! MB` is the table, a quarter by default, and the rest the proofs) and
 //! answers each JSON line of its standard input with one on its standard
 //! output, so that a driver can choose each position as the last ones come
@@ -11,14 +11,11 @@
 //! keeps it until the proofs fill half their room. `--threads N` searches each
 //! position with N threads sharing that memory. `--network FILE` guides the
 //! search by varifish's Antichess network or Fairy-Stockfish's, and
-//! `--tablebases DIR[:DIR]` opens tolius's `.an0` tables (`--tablebase-memory
-//! MB`, 2048 by default) and/or Lichess's Antichess Syzygy WDL/DTZ tables.
-//! `unpack-tables PACKED PLAIN` writes the tables of `PACKED` unpacked into
-//! the new folder `PLAIN`, which `--tablebases` then reads in place.
+//! `--tablebases DIR[:DIR]` opens varibases' tables of distances to a win
+//! (`distances`) and Lichess's Antichess Syzygy WDL/DTZ tables.
 
 use std::io::{BufRead, Write};
 use std::path::Path;
-use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -27,7 +24,6 @@ use provari::antichess::aid::Guide as Network;
 use provari::antichess::search::{
     DEFAULT_MEMORY_MB, DEFAULT_MOST, Dfpn, limits, most, root, search_next,
 };
-use provari::antichess::tablebases::{self, Tablebases};
 
 use super::Options;
 use super::cli_chess::antichess::Opened;
@@ -51,7 +47,7 @@ impl Inputs {
             Some(path) => Some(&*Box::leak(Box::new(Network::load(path)?))),
             None => None,
         };
-        let tablebases = super::cli_chess::antichess::open_tablebases(options)?;
+        let tablebases = Opened::open(options.tablebases.as_deref())?;
         let total = options.memory.unwrap_or(DEFAULT_MEMORY_MB);
         let table = options.table.unwrap_or(total / 4);
         if table == 0 || table >= total {
@@ -77,11 +73,11 @@ impl Inputs {
         if let Some(network) = self.network {
             dfpn.set_network(network);
         }
-        if let Some(tables) = self.tablebases.dtw {
+        // Only `serve` keeps one search for the entire process.
+        if let Some(tables) = self.tablebases.distances {
             dfpn.set_tablebases(tables);
         }
         if let Some(syzygy) = self.tablebases.syzygy {
-            // Only `serve` keeps one search for the entire process.
             dfpn.set_syzygy(Box::leak(Box::new(syzygy)));
         }
         dfpn.set_tablebase_wins(self.tablebase_wins);
@@ -192,34 +188,4 @@ fn answer(dfpn: &mut Dfpn, request: &Value, options: &Options) -> Result<Value, 
         result["proof"] = json!(path);
     }
     Ok(result)
-}
-
-/// `provari unpack-tables --variant antichess PACKED PLAIN`: unpacks the
-/// tables of `PACKED` into `PLAIN`, then opens them there, so that the reader
-/// has taken every one.
-pub fn unpack_tables(free: &[String]) -> Result<(), String> {
-    let [packed, plain] = free else {
-        return Err("usage: provari unpack-tables --variant antichess PACKED PLAIN".into());
-    };
-    let (packed, plain) = (Path::new(packed), Path::new(plain));
-    let started = Instant::now();
-    let unpacked = tablebases::unpack(packed, plain)?;
-    let tables = Tablebases::open(plain)?;
-    if tables.count != unpacked.tables {
-        return Err(format!(
-            "{} holds {} tables, not the {} unpacked",
-            plain.display(),
-            tables.count,
-            unpacked.tables
-        ));
-    }
-    println!(
-        "{}",
-        json!({
-            "tables": unpacked.tables,
-            "bytes": unpacked.bytes,
-            "ms": started.elapsed().as_millis() as u64,
-        })
-    );
-    Ok(())
 }

@@ -288,6 +288,13 @@ for (const [fen, most] of [[positions[1], 13], [positions[1], 9], [positions[2],
 // proof handed over valid and each shorter than the one before, the later
 // ones at progress lines.
 const header = (bytes) => JSON.parse(decoder.decode(bytes.subarray(0, bytes.indexOf(10))));
+// The page's search goes on from the first proof it handed over, the native one
+// from the length it searched. Where that is longer the two search differently,
+// and need only settle on the same shortest win.
+const shortened = (ours, theirs) => ours.first_mate === theirs.first_mate
+  ? ours.nodes === theirs.nodes && ours.passes === theirs.passes && ours.shortest === theirs.shortest &&
+    (ours.mate ?? null) === (theirs.mate ?? null)
+  : ours.first_mate < theirs.first_mate && (!ours.shortest || !theirs.shortest || ours.mate === theirs.mate);
 for (const fen of [positions[0], positions[1]]) {
   handed.length = 0;
   const ours = must(await request("prove", { request: { fen, nodes, memory_mb: memory, shorten: true, progress: 0.05 } }));
@@ -296,9 +303,7 @@ for (const fen of [positions[0], positions[1]]) {
   let valid = true;
   for (const proof of handed) valid &&= (await request("check", { proof })).valid === true;
   const shrinking = lengths.every((length, i) => i === 0 || length < lengths[i - 1]);
-  const agree = ours.found === theirs.found && ours.nodes === theirs.nodes &&
-    (ours.mate ?? null) === (theirs.mate ?? null) && ours.first_mate === theirs.first_mate &&
-    ours.passes === theirs.passes && ours.shortest === theirs.shortest &&
+  const agree = ours.found === theirs.found && shortened(ours, theirs) &&
     (!ours.found || (valid && shrinking && lengths[0] === ours.first_mate && lengths.at(-1) >= ours.mate));
   ok &&= agree;
   console.log(`shorten: found ${ours.found}/${theirs.found}, mate ${ours.first_mate}->${ours.mate}/` +
@@ -647,8 +652,7 @@ for (const [game, fens] of Object.entries(GAMES)) {
   let valid = true;
   for (const proof of shorter) valid &&= (await ask("check", { proof })).valid === true;
   const shrinking = lengths.every((length, i) => i === 0 || length < lengths[i - 1]);
-  const agree = ours.found && ours.nodes === native.nodes && ours.mate === native.mate &&
-    ours.first_mate === native.first_mate && ours.passes === native.passes && ours.shortest === native.shortest &&
+  const agree = ours.found && shortened(ours, native) &&
     valid && shrinking && lengths[0] === ours.first_mate && lengths.at(-1) >= ours.mate;
   ok &&= agree;
   console.log(`${game} shorten: mate ${ours.first_mate}->${ours.mate}/${native.first_mate}->${native.mate}, ` +

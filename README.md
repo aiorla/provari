@@ -12,20 +12,33 @@ Written in Rust, it uses multithreaded depth-first proof-number search
 
 ## Benchmarks
 
-These results come from provari 0.8.0 in Atomic and December 2026
+The Antichess benchmark runs provari 0.10.0 on two disjoint sets of
+positions, once with the distance tables of [varibases] (28.6 GB) and once
+with Syzygy’s WDL and DTZ (10.5 GB), both of up to five pieces. Each
+position gets a blind search with shortening, then a fresh search with a
+verified bound N in White moves.
+
+| [Antichess v2](docs/BENCHMARKS.md#antichess) | Tables | Blind wins | Blind within N | Given N |
+| --- | --- | ---: | ---: | ---: |
+| Varied, 60 s per search | varibases | **135 / 140** | **125 / 140** | **129 / 140** |
+| | Syzygy | 130 / 140 | 109 / 140 | 114 / 140 |
+| Challenge, 300 s per search | varibases | **26 / 28** | **23 / 28** | **25 / 28** |
+| | Syzygy | 22 / 28 | 13 / 28 | 22 / 28 |
+
+Earlier comparisons used provari 0.8.0 in Atomic and December 2026
 development builds in standard chess and Antichess.
 
 | Variant | Suite | Time per position | provari proofs | Best rival tested |
 | --- | --- | ---: | ---: | --- |
 | Standard chess | [matetrack #10+](docs/BENCHMARKS.md#standard-chess) | 10 s | **2,407 / 2,472** | 2,162 verified mate bounds · The Huntsman 1 |
 | Atomic | [high200](docs/BENCHMARKS.md#atomic) | 60 s | **37 / 200** | 16 mate claims · Multi-Variant Stockfish |
-| Antichess | [antichess-e3-v1](docs/BENCHMARKS.md#antichess) | 10 min | **68 / 100** | 53 win claims · [varifish] |
+| Antichess | [antichess-e3-v1](docs/BENCHMARKS.md#antichess-v1) | 10 min | **68 / 100** | 53 win claims · [varifish] |
 
-Each search used one thread. Atomic and Antichess used Syzygy tables
-through five pieces. Every provari proof passed `provari check` without
-tablebases.
+Each search used one thread. These Atomic and Antichess runs used Syzygy
+tables through five pieces. Every provari proof passed `provari check`
+without tablebases.
 
-In Antichess, 45 of varifish’s 53 claims and 44 of Fairy-Stockfish’s 51
+On Antichess v1, 45 of varifish’s 53 claims and 44 of Fairy-Stockfish’s 51
 came from tablebase scores. [Full results and settings](docs/BENCHMARKS.md)
 
 <a name="quick-start"></a>
@@ -58,6 +71,10 @@ to save progress. To resume for up to another hour, run
 ```sh
 ./provari prove --checkpoint run.ckpt --seconds 3600 --proofs win.pvr
 ```
+
+In Atomic and Antichess, the [tables of varibases](docs/USAGE.md#distance-tables)
+tell the shortest win of every ending of up to five pieces. Give their folder to
+`--tablebases`, with Syzygy’s if you have them.
 
 Run `sh fetch.sh` for all networks and use
 [`--variant chess`](docs/USAGE.md#games) for standard chess.
@@ -97,6 +114,7 @@ provari and its networks are licensed under the [GNU GPL v3 or later](LICENSE).
 [Stockfish]: https://github.com/official-stockfish/Stockfish
 [Atomic-Stockfish]: https://github.com/Belzedar94/Atomic-Stockfish
 [varifish]: https://github.com/aiorla/varifish
+[varibases]: https://github.com/aiorla/varibases
 [Fairy-Stockfish]: https://github.com/fairy-stockfish/Fairy-Stockfish
 [lc0]: https://storage.lczero.org/files/training_data
 [ODbL]: https://opendatacommons.org/licenses/odbl/odbl-10.txt

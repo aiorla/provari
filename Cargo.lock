@@ -3,12 +3,6 @@
 version = 4
 
 [[package]]
-name = "adler2"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
-
-[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -160,15 +154,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "miniz_oxide"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
-dependencies = [
- "adler2",
-]
-
-[[package]]
 name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -212,10 +197,9 @@ dependencies = [
 
 [[package]]
 name = "provari"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "memmap2",
- "miniz_oxide",
  "serde_json",
  "sha2",
  "shakmaty",
@@ -300,8 +284,7 @@ dependencies = [
 [[package]]
 name = "shakmaty"
 version = "0.30.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "112f34413cdc32e9c15d74798cd57583bfc228c42e8dd30570d1af62305fcdc4"
+source = "git+https://github.com/niklasf/shakmaty?rev=0eee17887bfc60085243d683cd41a71f87f1e18d#0eee17887bfc60085243d683cd41a71f87f1e18d"
 dependencies = [
  "arrayvec",
  "bitflags",

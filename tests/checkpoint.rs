@@ -838,13 +838,16 @@ fn rejects_symlink_dotdot_proof_and_checkpoint_collisions() {
 #[test]
 fn sigint_pauses_cleanly_and_writes_resumable_checkpoint() {
     use std::ffi::c_int;
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read};
+    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
 
     unsafe extern "C" {
         fn kill(pid: c_int, sig: c_int) -> c_int;
+        fn signal(sig: c_int, handler: usize) -> usize;
     }
     const SIGINT: c_int = 2;
+    const SIG_DFL: usize = 0;
 
     let dir = std::env::temp_dir().join(format!("provari-sigint-ckpt-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -852,7 +855,8 @@ fn sigint_pauses_cleanly_and_writes_resumable_checkpoint() {
     let ckpt = dir.join("sigint.ckpt");
     let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
-    let mut child = Command::new(provari())
+    let mut command = Command::new(provari());
+    command
         .args([
             "prove",
             fen,
@@ -869,9 +873,17 @@ fn sigint_pauses_cleanly_and_writes_resumable_checkpoint() {
             "--json",
         ])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    // Where the test runs with SIGINT ignored, as in a shell's background
+    // job, provari would inherit that and keep it.
+    // SAFETY: the closure only calls `signal`, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            signal(SIGINT, SIG_DFL);
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
 
     // Wait for the first progress line so we know the search has started and
     // installed its SIGINT handler.
@@ -891,6 +903,9 @@ fn sigint_pauses_cleanly_and_writes_resumable_checkpoint() {
     let rc = unsafe { kill(child.id() as c_int, SIGINT) };
     assert_eq!(rc, 0, "kill(SIGINT) failed");
 
+    // To its end, so that a search that goes on is not left waiting for room
+    // in the pipe.
+    stderr.read_to_string(&mut line).unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),

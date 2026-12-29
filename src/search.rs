@@ -17,6 +17,7 @@ use shakmaty::{
     zobrist::Zobrist64,
 };
 
+use crate::chess::Game;
 use crate::tablebase::{Tablebase, Verdict};
 
 /// A position and its 50-move counter, which can turn a win into a draw.
@@ -270,7 +271,7 @@ pub fn status(pos: &Atomic, attacker: Color) -> Status {
             Status::Over
         };
     }
-    if pos.is_insufficient_material() || pos.halfmoves() >= 100 {
+    if Color::ALL.into_iter().all(|color| pos.cannot_win(color)) || pos.halfmoves() >= 100 {
         return Status::Over;
     }
     Status::Open

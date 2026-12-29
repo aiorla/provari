@@ -9,14 +9,13 @@
 //! corners.
 
 use shakmaty::{
-    Bitboard, CastlingSide, Color, EnPassantMode, Piece, Position as _, Role, Setup, Square,
-    attacks,
+    Bitboard, CastlingSide, Color, EnPassantMode, Piece, Position as _, Role, Square, attacks,
     variant::Atomic,
     zobrist::{Zobrist64, ZobristValue},
 };
 
 use crate::chess::position::{
-    self, CORNERS, Kind, STANDARD_ROOKS, castling_hash, color_rights, file_hash, piece_hash, side,
+    self, CORNERS, Kind, castling_hash, color_rights, file_hash, piece_hash, side,
 };
 use crate::chess::{Ending, Take};
 use crate::moves::Mover;
@@ -107,6 +106,11 @@ impl Move {
 
     pub fn is_castle(self) -> bool {
         self.kind() == CASTLE
+    }
+
+    /// The same move on a board whose squares are elsewhere.
+    pub(crate) fn moved(self, to: impl Fn(Square) -> Square) -> Move {
+        Move::new(to(self.from()), to(self.to()), self.kind())
     }
 }
 
@@ -292,18 +296,8 @@ impl Kind for Atom {
 
 impl Position {
     pub fn to_atomic(&self) -> Atomic {
-        let mut setup = Setup::empty();
-        for square in self.occupied {
-            if let Some(piece) = self.piece_at(square) {
-                setup.board.set_piece_at(square, piece);
-            }
-        }
-        setup.turn = self.turn;
-        setup.castling_rights = position::rights_setup(self.castling, STANDARD_ROOKS);
-        setup.ep_square = self.ep;
-        setup.halfmoves = self.halfmoves;
         // Read as the root was, which may hold more material than a game can.
-        crate::from_setup(setup).expect("a position the rules reached")
+        crate::from_setup(self.to_setup()).expect("a position the rules reached")
     }
 
     /// The position's key, shakmaty's.

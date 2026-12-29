@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use shakmaty::{Color, Move};
 
-use crate::chess::{Game, key};
+use crate::chess::format::{self, Walked};
+use crate::chess::position::Position;
+use crate::chess::{Game, key, packed};
 use crate::lines::Verdicts;
 use crate::walk::{Measure, Moves, Status, Walk, measure, measure_after, status, winning};
 
@@ -243,26 +245,20 @@ pub fn refine<P: Game>(
     Ok((moves, result))
 }
 
-/// Writes a proof of `attacker`'s win in `variant` from its moves, in the
-/// proof format (`chess::format`).
-pub fn write<P: Game>(
-    variant: &'static str,
-    root: &P,
+/// Writes a proof of `attacker`'s win from its moves, in the proof format
+/// (`chess::format`).
+pub fn write<K: Walked>(
+    root: &K::Shakmaty,
     attacker: Color,
-    tables: &impl Verdicts<P>,
+    tables: &impl Verdicts<K::Shakmaty>,
     path: &Path,
     moves: &Moves,
 ) -> Result<(), String> {
-    let decides = |pos: &P| tables.verdict(pos);
-    let proof = crate::chess::format::write(
-        variant,
-        root,
-        attacker,
-        crate::format::MOST,
-        Some(&decides),
-        |_, key, _, _| moves.get(&key).copied().flatten(),
-    )?;
-    crate::chess::format::save(path, &proof.bytes)
+    let decides = |pos: &Position<K>| tables.verdict(&pos.to_game()?);
+    let played = |pos: &Position<K>, _, _: &[_]| moves.get(&pos.key())?.map(packed);
+    let most = crate::format::MOST;
+    let proof = format::write(root, attacker, most, Some(&decides), played)?;
+    format::save(path, &proof.bytes)
 }
 
 /// The distinct attacker positions a proof lists from its root: tablebase
@@ -320,6 +316,7 @@ mod tests {
     use shakmaty::{Color, EnPassantMode, Position as _, fen::Fen, variant::Atomic};
 
     use super::{Objective, Settings, refine, write};
+    use crate::board::{Atom, Position};
     use crate::dfpn::{Dfpn, Guide};
     use crate::walk::{Moves, strategy};
 
@@ -346,13 +343,10 @@ mod tests {
     /// The moves of a search's proof of `attacker`'s win from `root`, read
     /// back from the proof as written.
     fn moves_of(search: &Dfpn, root: &Atomic, attacker: Color, length: u32) -> Moves {
-        let proof = crate::format::write(root, attacker, length, None, |pos| {
-            let board = crate::board::Position::of(pos);
-            search.proof_move(&board).map(|m| board.to_shakmaty(m))
-        })
-        .unwrap();
+        assert_eq!(search.attacker(), attacker);
+        let proof = crate::format::from_search(search, root, length, None, 1).unwrap();
         let (header, indices) = crate::chess::format::decode(&proof.bytes).unwrap();
-        strategy::<Atomic>(&header, &indices, &()).unwrap().2
+        strategy::<Atom>(&header, &indices, &()).unwrap().2
     }
 
     /// Atomic's search with the hand-crafted guide, as refine's tries run it.
@@ -408,7 +402,7 @@ mod tests {
             assert!(number("after") <= number("before"), "{result}");
             assert!(result["tries"].as_u64().unwrap() > 0, "{result}");
             let out = dir.join(format!("{measure}.pvr"));
-            write("atomic", &root, root.turn(), &(), &out, &refined).unwrap();
+            write::<Atom>(&root, root.turn(), &(), &out, &refined).unwrap();
             assert!(crate::chess::check::run(&[out.display().to_string()]).unwrap());
         }
         fs::remove_dir_all(&dir).unwrap();
@@ -423,11 +417,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut search = Dfpn::new(&root, None, Guide::None, deadline, (16, 8));
         assert!(search.solve(&root).is_some());
-        let m = search
-            .winning_move(&root, &crate::search::key(&root))
-            .unwrap();
+        let board = Position::of(&root);
+        let m = search.proof_move(&board).unwrap();
         let mut after = root.clone();
-        after.play_unchecked(m);
+        after.play_unchecked(board.to_shakmaty(m));
         let moves = found_from(&after, Color::White);
         let dir = scratch("defender");
         for (objective, measure) in [
@@ -449,7 +442,7 @@ mod tests {
             );
             assert!(after_refining <= before, "{result}");
             let out = dir.join(format!("{measure}.pvr"));
-            write("atomic", &after, Color::White, &(), &out, &refined).unwrap();
+            write::<Atom>(&after, Color::White, &(), &out, &refined).unwrap();
             let bytes = fs::read(&out).unwrap();
             let checked = crate::chess::check::check_proof(measure, &bytes, None);
             assert_eq!(checked["valid"], true, "{checked}");

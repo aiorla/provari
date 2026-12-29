@@ -7,10 +7,11 @@
 
 use shakmaty::{CastlingSide, Color, Role, variant::Atomic};
 
-use crate::board::{Move, Position};
+use crate::board::{Atom, Move, Position};
 #[cfg(test)]
 use crate::chess::format::Header;
-use crate::chess::format::{self as common, Written};
+use crate::chess::format::{self as common, Outline, Written};
+use crate::dfpn::Dfpn;
 use crate::moves::{self, Mover};
 use crate::proofs::SHORT;
 #[cfg(test)]
@@ -34,7 +35,7 @@ enum State {
     Open,
 }
 
-/// How the game stands, as shakmaty's rules have it: a king exploded, a
+/// How the game stands, as Lichess's rules have it: a king exploded, a
 /// mate, a stalemate, too little material for either side to win, the
 /// 50-move limit. `legal` holds the side to move's legal moves.
 fn judge(pos: &Position, attacker: Color, legal: &[Move]) -> State {
@@ -298,31 +299,40 @@ fn held_verdict(pos: &Position, tablebase: Option<&Tablebase>) -> Option<Verdict
     tables.probe_held(&pos.to_atomic()).ok()
 }
 
-/// The tables' verdict as the proof format asks for it (`common::Tables`).
-fn decides(tablebase: &Tablebase) -> impl Fn(&Atomic) -> Option<bool> + '_ {
-    move |pos| match tablebase.probe(pos) {
-        Some(Verdict::Win) => Some(true),
-        Some(Verdict::Loss) => Some(false),
-        _ => None,
-    }
-}
-
-/// Writes the proof that `attacker` wins from `root` within `moves`, with
-/// the move `winning_move` gives in each attacker position that needs one,
-/// and lines ended by the tables' verdicts where given.
-pub fn write(
+/// The proof that the search's attacker wins from `root` within `moves`, as the
+/// search left it, its moves worked out by `threads` threads
+/// (`Dfpn::with_moves_ahead`), with lines ended by the tables' verdicts where given.
+pub fn from_search(
+    search: &Dfpn<'_>,
     root: &Atomic,
-    attacker: Color,
     moves: u32,
     tablebase: Option<&Tablebase>,
-    mut winning_move: impl FnMut(&Atomic) -> Option<shakmaty::Move>,
+    threads: usize,
 ) -> Result<Written, String> {
-    let decides = tablebase.map(decides);
-    let tables = decides
-        .as_ref()
-        .map(|decides| decides as common::Tables<'_, Atomic>);
-    common::write("atomic", root, attacker, moves, tables, |pos, _, _, _| {
-        winning_move(pos)
+    let decides = |pos: &Position| tablebase?.decides(pos);
+    let tables: Option<common::Verdicts<'_, Atom>> = tablebase.is_some().then_some(&decides);
+    // Where a line may end at a verdict, the search's own win can be shorter than the
+    // one that the tables of distances tell, and `Dfpn::proof_move` compares them.
+    let told = |pos: &Position| search.distance(pos);
+    let distances: Option<common::Distances<'_, Atom>> = tables.is_none().then_some(&told);
+    let (version, attacker) = (common::VERSION, search.attacker());
+    search.with_moves_ahead(threads, |winning_move| {
+        let source = |pos: &Position, _: u32, _: &[Move]| winning_move(pos);
+        common::write_as(version, root, attacker, moves, tables, distances, source)
+    })
+}
+
+/// What the proof that `from_search` gives without verdicts tells, without writing it.
+pub fn outline_search(
+    search: &Dfpn<'_>,
+    root: &Atomic,
+    moves: u32,
+    threads: usize,
+) -> Result<Outline, String> {
+    let told = |pos: &Position| search.distance(pos);
+    search.with_moves_ahead(threads, |winning_move| {
+        let source = |pos: &Position, _: u32, _: &[Move]| winning_move(pos);
+        common::outline(root, search.attacker(), moves, None, &told, source)
     })
 }
 
@@ -337,7 +347,7 @@ fn strategy(
     if header.variant != "atomic" {
         return Err(format!("a proof of {}, not of atomic", header.variant));
     }
-    walk::strategy::<Atomic>(header, indices, &tablebase)
+    walk::strategy::<Atom>(header, indices, &tablebase)
 }
 
 #[cfg(test)]
@@ -412,8 +422,8 @@ pub fn small_moves() -> (
 #[cfg(test)]
 pub fn small_from(root: &Atomic) -> (Header, Vec<u8>) {
     let (_, moves) = small_moves();
-    let proof = write(root, Color::White, MOST, None, |pos| {
-        moves.get(&hash(pos)).copied().flatten()
+    let proof = common::write(root, Color::White, MOST, None, |pos, _, _| {
+        pos.pack_move(moves.get(&pos.hash()).copied().flatten()?)
     })
     .unwrap();
     (proof.header, proof.bytes)
@@ -440,27 +450,39 @@ mod tests {
 
     use super::{
         CIRCLE, MOST, State, circle_move, common, is_capture, legal_moves, number, short, small,
-        small_defended, state, strategy, won_at_once, write,
+        small_defended, state, strategy, won_at_once,
     };
-    use crate::board::{Position, from_fen};
+    use crate::board::{Move, Position, from_fen};
     use crate::tablebase::Tablebase;
 
-    fn circle(pos: &Atomic, furthest: bool) -> Option<shakmaty::Move> {
-        let uci = circle_move(&crate::chess::fen(pos), furthest)?;
-        uci.parse::<UciMove>().ok()?.to_move(pos).ok()
+    fn circle(pos: &Position, furthest: bool) -> Option<Move> {
+        let pos = pos.to_atomic();
+        let uci = circle_move(&crate::chess::fen(&pos), furthest)?;
+        let m = uci.parse::<UciMove>().ok()?.to_move(&pos).ok()?;
+        Position::of(&pos).pack_move(m)
     }
 
-    /// A position written at two counters with two moves: A's first move and
-    /// B's second, each the shortest at its counter. Each line of the walk
-    /// wins without repeating a position, which is what the checker asks, so
-    /// it accepts the proof, as it does with the moves that hold furthest,
-    /// one a position.
+    /// A win whose positions have two moves at two counters is written as
+    /// the search gives its moves: White's rook positions A (rook c7, king
+    /// e8) and B (rook f7, king d8) each reach the other by a rook move and
+    /// the king's only reply, and each win by a check and a mate; Black's
+    /// pawn reaches h5 at once or a move later, so White meets A and B at
+    /// the counters 2 and 4 and, after its rook has gone round, at 10 and 8.
+    /// Below the counter 6 A goes to B and B checks, and from 6 on, or asked
+    /// for the moves that hold furthest, B goes to A and A checks. No line
+    /// repeats a position either way, so the checker accepts both.
     #[test]
     fn a_position_may_take_two_moves_at_two_counters() {
-        let root: Atomic = crate::position(CIRCLE).unwrap();
-        for furthest in [false, true] {
-            let proof =
-                write(&root, Color::White, MOST, None, |pos| circle(pos, furthest)).unwrap();
+        let first = "2Nk1N2/2R4p/3PP3/8/7P/8/8/6K1 w - - 0 1";
+        for (root, furthest) in [
+            (CIRCLE, false),
+            (CIRCLE, true),
+            (first, false),
+            (first, true),
+        ] {
+            let root: Atomic = crate::position(root).unwrap();
+            let moves = |pos: &Position, _: u32, _: &[Move]| circle(pos, furthest);
+            let proof = common::write(&root, Color::White, MOST, None, moves).unwrap();
             let checked = crate::chess::check::check_proof("proof", &proof.bytes, None);
             assert_eq!(checked["valid"], true, "{furthest}: {checked}");
             assert_eq!(checked["moves"], proof.header.moves, "{checked}");

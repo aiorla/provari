@@ -12,7 +12,8 @@ use std::collections::{HashMap, HashSet};
 
 use shakmaty::{Color, Move};
 
-use crate::chess::format::{Header, read};
+use crate::chess::format::{Header, Walked, read};
+use crate::chess::position::Position;
 use crate::chess::{Ending, Game, LAST_COUNTER, counter, ending, key};
 use crate::lines::Verdicts;
 
@@ -142,24 +143,40 @@ pub fn measure_after<P: Game>(
     Ok(total)
 }
 
-/// The root, attacker and moves of a proof, one move a position: of each,
-/// the move proven at its highest counter, the shortest there, which holds
-/// at every counter below; none for a tablebase win.
-pub fn strategy<P: Game>(
+/// The root, attacker and moves of a proof, one move a position: of each, the
+/// proof's at the highest counter that the position is met at, which wins at every
+/// counter below; none for a tablebase win.
+pub fn strategy<K: Walked>(
     header: &Header,
     indices: &[u32],
-    tables: &impl Verdicts<P>,
-) -> Result<(P, Color, Moves), String> {
-    let decides = |pos: &P| tables.verdict(pos);
-    let (root, proven) = read::<P>(header, indices, Some(&decides))?;
-    let mut moves = Moves::with_capacity(proven.len());
-    for (key, (_, at)) in proven {
-        let best = at
-            .iter()
-            .max_by_key(|&&(counter, length, _)| (counter, std::cmp::Reverse(length)));
-        if let Some(&(_, _, m)) = best {
-            moves.insert(key, m);
+    tables: &impl Verdicts<K::Shakmaty>,
+) -> Result<(K::Shakmaty, Color, Moves), String> {
+    let (root, wins) = read::<K>(header, indices, tables)?;
+    let mut moves = Moves::new();
+    let mut met: HashMap<u64, u32> = HashMap::new();
+    let mut pending = vec![Position::<K>::of(&root)];
+    while let Some(pos) = pending.pop() {
+        let ending = pos.ending(usize::from(pos.has_legal_move()));
+        if ending != Ending::Open {
+            continue;
         }
+        if pos.turn() != header.attacker {
+            if wins.verdict(&pos, tables) == Some(false) {
+                continue;
+            }
+            let replies = pos.legal_moves_only();
+            pending.extend(replies.as_slice().iter().map(|&m| pos.play(m)));
+            continue;
+        }
+        let (key, counter) = (pos.key(), pos.counter());
+        if met.get(&key).is_some_and(|&met| met >= counter) {
+            continue;
+        }
+        let missing = || format!("the proof has no move for {}", pos.fen());
+        let (_, m) = wins.of(&pos).ok_or_else(missing)?;
+        met.insert(key, counter);
+        moves.insert(key, m.map(|m| pos.to_shakmaty(m)));
+        pending.extend(m.map(|m| pos.play(m)));
     }
     Ok((root, header.attacker, moves))
 }

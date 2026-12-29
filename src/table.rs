@@ -32,18 +32,42 @@ pub enum Known {
     Open {
         proof: u32,
         disproof: u32,
+        /// How the position began, for a search that learns from it
+        /// (`dfpn::learned`), or 0.
+        began: u8,
     },
     /// The attacker cannot win from here: on any line, or only while the
     /// single repeated ancestor with these check bits is on the line, and from
     /// this 50-move counter upward. Refutations relying on more than one
     /// ancestor are never cached in the table (avoiding GHI false refutations).
-    Refuted {
-        cycle: Option<u32>,
-        from: u32,
-    },
+    Refuted { cycle: Option<u32>, from: u32 },
     /// The attacker mates at once with the move of these bits, believed only
     /// once checked: another position can share the entry.
     Mate(u16),
+}
+
+impl Known {
+    /// What a taken slot's two words say.
+    #[inline(always)]
+    fn of(head: u64, tail: u64) -> Known {
+        let (first, disproof, meta) = ((head >> 32) as u32, tail as u32, (tail >> 32) as u32);
+        if disproof != 0 {
+            if first != 0 {
+                Known::Open {
+                    proof: first,
+                    disproof,
+                    began: meta as u8,
+                }
+            } else {
+                Known::Mate(disproof as u16)
+            }
+        } else {
+            Known::Refuted {
+                cycle: (first != 0).then_some(first),
+                from: meta & 0xff,
+            }
+        }
+    }
 }
 
 /// Bits of a hash that tell positions in the same cluster apart; never zero,
@@ -52,12 +76,44 @@ pub fn check(hash: u64) -> u32 {
     ((hash >> 32) as u32).max(1)
 }
 
+/// The most bits of a check that pick a filter's bit: a filter of up to 4 MB,
+/// which stays in the cache.
+const FILTER_BITS: u32 = 25;
+
+/// How many consecutive numbers of attacker moves left share a cluster in
+/// `bounded` keys: as many as a cluster has slots.
+pub const BOUNDS: u32 = 4;
+
+/// The fewest clusters `Table::new` makes, 16 KB: enough that no two numbers of
+/// moves left with the same `bound` share a cluster, up to the 1,023 moves that
+/// a proof can record.
+pub const LEAST_CLUSTERS: usize = 256;
+
+/// What tells a number of moves left from the 126 above and below it, in the 7
+/// bits of a check that the filter does not read: never zero, which leaves a
+/// position's own check.
+fn bound(left: u32) -> u32 {
+    left % ((1 << (u32::BITS - FILTER_BITS)) - 1) + 1
+}
+
+/// The key of a position with `left` attacker moves left, from its hash. Its
+/// cluster is the same for `BOUNDS` consecutive numbers, so that one read
+/// brings what the table holds of the position at all of them. Its check tells
+/// these apart by the bits the filter does not read, so that the filter knows
+/// the position, whatever the number. Only the cluster tells numbers 127 apart
+/// from each other (`LEAST_CLUSTERS`).
+#[inline(always)]
+pub fn bounded(hash: u64, left: u32) -> u64 {
+    let cluster = (left / BOUNDS).wrapping_mul(0x85EB_CA6B);
+    hash ^ (u64::from(bound(left)) << (32 + FILTER_BITS) | u64::from(cluster))
+}
+
 /// One entry, in two words: the check bits and the first number, then the
 /// disproof number and the meta, the work behind the entry, saturating,
-/// above the refutation's counter. The first number is the proof number, for
-/// a refutation (disproof zero) the single repeated ancestor's check bits (or
-/// zero for any line), and for a mate in one zero, with its move's bits as the
-/// disproof number.
+/// above the refutation's counter or the byte for how an open position
+/// began. The first number is the proof number, for a refutation (disproof
+/// zero) the single repeated ancestor's check bits (or zero for any line),
+/// and for a mate in one zero, with its move's bits as the disproof number.
 #[derive(Default)]
 #[repr(C)]
 struct Slot {
@@ -106,10 +162,11 @@ pub struct Table {
 }
 
 impl Table {
-    /// A table of at most `megabytes`, and at least one cluster, for threads
-    /// to share or not, unless its memory cannot be had.
+    /// A table of at most `megabytes`, and at least `LEAST_CLUSTERS`, for
+    /// threads to share or not, unless its memory cannot be had.
     pub fn new(megabytes: usize, shared: bool) -> Result<Table, TryReserveError> {
-        let clusters = (megabytes.saturating_mul(1 << 20) / size_of::<Cluster>()).max(1);
+        let clusters = megabytes.saturating_mul(1 << 20) / size_of::<Cluster>();
+        let clusters = clusters.max(LEAST_CLUSTERS);
         Table::with_clusters(clusters, shared)
     }
 
@@ -124,7 +181,9 @@ impl Table {
             0
         };
         // Eight bits an entry, as long as the filter stays in the cache.
-        let bits = (clusters * 32).next_power_of_two().clamp(1 << 20, 1 << 25);
+        let bits = (clusters * 32)
+            .next_power_of_two()
+            .clamp(1 << 20, 1 << FILTER_BITS);
         Ok(Table {
             clusters: large(clusters)?,
             turn,
@@ -219,21 +278,38 @@ impl Table {
                 (head as u32 == check).then(|| (head, slot.tail.load(Relaxed)))
             }
         })?;
-        let (first, disproof, meta) = ((head >> 32) as u32, tail as u32, (tail >> 32) as u32);
-        Some(if disproof != 0 {
-            if first != 0 {
-                Known::Open {
-                    proof: first,
-                    disproof,
-                }
-            } else {
-                Known::Mate(disproof as u16)
-            }
-        } else {
-            Known::Refuted {
-                cycle: (first != 0).then_some(first),
-                from: meta & 0xff,
-            }
+        Some(Known::of(head, tail))
+    }
+
+    /// Whether the table holds anything of a position for `left` attacker moves
+    /// left or for a number whose key shares its cluster (`bounded`).
+    #[inline(always)]
+    pub fn holds_near(&self, hash: u64, left: u32, filtering: bool) -> bool {
+        let slots = &self.cluster(bounded(hash, left)).slots;
+        self.may_hold(hash, filtering) && slots.iter().any(|slot| self.shares(slot, hash))
+    }
+
+    /// Whether a slot's entry is of the position of a hash, for any number of
+    /// moves left: an empty slot may say so.
+    #[inline(always)]
+    fn shares(&self, slot: &Slot, hash: u64) -> bool {
+        (self.check_of(slot) ^ (hash >> 32) as u32) << (u32::BITS - FILTER_BITS) == 0
+    }
+
+    /// What the table holds of a position for the other numbers of attacker
+    /// moves left whose keys share the cluster of its key with `left`
+    /// (`bounded`), each with its number.
+    pub fn others(&self, hash: u64, left: u32) -> impl Iterator<Item = (u32, Known)> + '_ {
+        let slots = &self.cluster(bounded(hash, left)).slots;
+        let first = left - left % BOUNDS;
+        slots.iter().filter_map(move |slot| {
+            // Both words are read once, so that the check vouches for what
+            // they say though another thread writes them meanwhile.
+            let (head, tail) = (slot.head.load(Relaxed), slot.tail.load(Relaxed));
+            let held = head as u32 ^ if self.shared { mix(tail) } else { 0 };
+            let other = (first..first + BOUNDS)
+                .find(|&other| other != left && check(bounded(hash, other)) == held)?;
+            Some((other, Known::of(head, tail)))
         })
     }
 
@@ -243,10 +319,14 @@ impl Table {
     #[inline(always)]
     pub fn put(&self, hash: u64, known: Known, work: u64, filtering: bool) -> bool {
         let check = check(hash);
-        let (first, disproof, from) = match known {
-            Known::Open { proof, disproof } => {
+        let (first, disproof, last) = match known {
+            Known::Open {
+                proof,
+                disproof,
+                began,
+            } => {
                 debug_assert!(proof != 0, "a win is a mate in one or kept as a proof");
-                (proof, disproof.max(1), 0)
+                (proof, disproof.max(1), u32::from(began))
             }
             Known::Refuted { cycle, from } => {
                 debug_assert_ne!(cycle, Some(0), "table::check is never zero");
@@ -255,7 +335,7 @@ impl Table {
             // A move's bits are never zero.
             Known::Mate(m) => (0, u32::from(m), 0),
         };
-        let meta = ((work.min(WORK_MAX) as u32) << 8) | from;
+        let meta = ((work.min(WORK_MAX) as u32) << 8) | last;
         let tail = u64::from(disproof) | u64::from(meta) << 32;
         let kept = if self.shared {
             check ^ mix(tail)
@@ -738,7 +818,7 @@ impl Filter {
 
 #[cfg(test)]
 mod tests {
-    use super::{Known, Table, check};
+    use super::{BOUNDS, Known, Table, bound, bounded, check};
 
     /// A hash whose check bits, and so whose filter bit, are `check`.
     fn hash(check: u64) -> u64 {
@@ -750,6 +830,98 @@ mod tests {
     /// 2^19's.
     fn spread(i: u64) -> u64 {
         hash(u64::from((i as u32).wrapping_mul(0x9e37_79b9)))
+    }
+
+    /// An open entry comes back with the byte its search gave it, whatever the
+    /// work beside it, and a refutation's counter is not taken for one.
+    #[test]
+    fn an_open_entry_keeps_how_it_began() {
+        for shared in [false, true] {
+            let table = Table::new(1, shared).unwrap();
+            for (check, began, work) in [(1, 0, 5), (2, 255, 1), (3, 129, u64::MAX)] {
+                let known = Known::Open {
+                    proof: 3,
+                    disproof: 9,
+                    began,
+                };
+                table.put(hash(check), known, work, false);
+                let found = table.get(hash(check), false);
+                assert!(
+                    matches!(found, Some(Known::Open { proof: 3, disproof: 9, began: kept }) if kept == began),
+                    "{found:?}"
+                );
+            }
+        }
+    }
+
+    /// A position's entries for the numbers of moves left that share a
+    /// cluster are each found by their own key and by `others`, which finds
+    /// neither the number asked for, nor those of another cluster, nor
+    /// another position's.
+    #[test]
+    fn neighbouring_bounds_share_a_cluster() {
+        for shared in [false, true] {
+            let table = Table::new(1, shared).unwrap();
+            let position = 0x0123_4567_89ab_cdef;
+            let known = |left| Known::Open {
+                proof: left + 1,
+                disproof: 7,
+                began: 0,
+            };
+            let first = 3 * BOUNDS;
+            for left in first..first + BOUNDS {
+                let key = bounded(position, left);
+                assert_eq!(table.index(key), table.index(bounded(position, first)));
+                table.put(key, known(left), 1, false);
+            }
+            for left in first..first + BOUNDS {
+                let found = table.get(bounded(position, left), false);
+                assert!(matches!(found, Some(Known::Open { proof, .. }) if proof == left + 1));
+                let mut others: Vec<_> = table
+                    .others(position, left)
+                    .map(|(other, known)| match known {
+                        Known::Open { proof, .. } => (other, proof),
+                        _ => panic!("{known:?}"),
+                    })
+                    .collect();
+                others.sort_unstable();
+                let expected: Vec<_> = (first..first + BOUNDS)
+                    .filter(|&other| other != left)
+                    .map(|other| (other, other + 1))
+                    .collect();
+                assert_eq!(others, expected);
+            }
+            assert_eq!(table.others(position, first - 1).count(), 0);
+            assert_eq!(table.others(position, first + BOUNDS).count(), 0);
+            // Another position of the same cluster.
+            assert_eq!(table.others(position ^ 1 << 40, first).count(), 0);
+        }
+    }
+
+    /// No position has the same check and cluster at two numbers of moves left,
+    /// in the smallest table or in larger ones: a refutation within the one
+    /// would pass for a refutation within the other.
+    #[test]
+    fn distant_bounds_never_share_a_cluster() {
+        for megabytes in [0, 1, 3] {
+            let table = Table::new(megabytes, false).unwrap();
+            for left in 0..1024 {
+                for other in (left + 1..1024).filter(|&other| bound(other) == bound(left)) {
+                    // Where the size is no power of two, the nearest clusters
+                    // that any position has at the two numbers.
+                    let apart = (bounded(0, left) ^ bounded(0, other)) as u32;
+                    let nearest = apart ^ 1 << apart.ilog2();
+                    let position = bounded(u64::from(nearest), left);
+                    let [one, two] = [left, other].map(|left| bounded(position, left));
+                    assert_eq!((check(one), one as u32), (check(two), nearest));
+                    assert_ne!(
+                        table.index(one),
+                        table.index(two),
+                        "{left} and {other} in {megabytes} MB"
+                    );
+                }
+            }
+        }
     }
 
     /// The filter turns away positions while it is sparse, and is dropped
@@ -765,6 +937,7 @@ mod tests {
             Known::Open {
                 proof: 2,
                 disproof: 7,
+                began: 0,
             },
             1,
             true,
@@ -783,7 +956,8 @@ mod tests {
             table.get(held, filtering),
             Some(Known::Open {
                 proof: 2,
-                disproof: 7
+                disproof: 7,
+                began: 0,
             })
         ));
         assert!(table.get(absent, filtering).is_none());
@@ -800,6 +974,7 @@ mod tests {
             Known::Open {
                 proof: 2,
                 disproof: 7,
+                began: 0,
             },
             1,
             true,
@@ -819,7 +994,8 @@ mod tests {
             table.get(held, false),
             Some(Known::Open {
                 proof: 2,
-                disproof: 7
+                disproof: 7,
+                began: 0,
             })
         ));
     }
@@ -843,7 +1019,16 @@ mod tests {
         assert_eq!(table.index(last(1)), clusters - 1);
         for check in 1..=4 {
             let proof = check as u32;
-            table.put(last(check), Known::Open { proof, disproof: 1 }, 1, true);
+            table.put(
+                last(check),
+                Known::Open {
+                    proof,
+                    disproof: 1,
+                    began: 0,
+                },
+                1,
+                true,
+            );
         }
         for check in 1..=4 {
             let known = table.get(last(check), true);
@@ -871,6 +1056,7 @@ mod tests {
                 Known::Open {
                     proof: 2,
                     disproof: 7,
+                    began: 0,
                 },
                 1,
                 true,
@@ -910,6 +1096,7 @@ mod tests {
             Known::Open {
                 proof: 5,
                 disproof: 11,
+                began: 0,
             },
             300,
             true,
@@ -928,7 +1115,8 @@ mod tests {
             table.get(open, true),
             Some(Known::Open {
                 proof: 5,
-                disproof: 11
+                disproof: 11,
+                began: 0,
             })
         ));
         assert!(matches!(
@@ -977,6 +1165,7 @@ mod tests {
                         let entry = Known::Open {
                             proof,
                             disproof: proof,
+                            began: 0,
                         };
                         table.put(position(p) | x >> 52, entry, i, true);
                         if i % 4 == 0 {
@@ -984,7 +1173,10 @@ mod tests {
                         }
                         let p = (x >> 20) % 4096;
                         if let Some(known) = table.get(position(p) | x >> 52, true) {
-                            let Known::Open { proof, disproof } = known else {
+                            let Known::Open {
+                                proof, disproof, ..
+                            } = known
+                            else {
                                 panic!("only open entries were stored");
                             };
                             assert_eq!((proof, u64::from(proof / 4 - 1)), (disproof, p));
@@ -1012,6 +1204,7 @@ mod tests {
                 Known::Open {
                     proof: 13,
                     disproof: 29,
+                    began: 0,
                 },
                 500,
             ),
@@ -1037,6 +1230,7 @@ mod tests {
                 Known::Open {
                     proof: 1,
                     disproof: 999,
+                    began: 0,
                 },
                 123_456,
             ),
@@ -1061,10 +1255,12 @@ mod tests {
                             Some(Known::Open {
                                 proof: p1,
                                 disproof: d1,
+                                began: 0,
                             }),
                             Known::Open {
                                 proof: p2,
                                 disproof: d2,
+                                began: 0,
                             },
                         ) => assert_eq!((p1, d1), (p2, d2)),
                         (

@@ -1,9 +1,12 @@
 //! Exhaustive cross-checks of provari's Antichess search, proof writer,
-//! rules, guidance, and (with `antichess-tablebases`) depth-to-win tables.
+//! rules, guidance and distance tables.
 
 mod common;
+#[path = "common/tables.rs"]
+mod tables;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 
 use shakmaty::{Color, Position, variant::Antichess};
 
@@ -11,20 +14,12 @@ use provari::antichess::aid::Guide;
 use provari::antichess::format::{self, Header, Step};
 use provari::antichess::rules::{self, Status};
 use provari::antichess::search::{Dfpn, Limits, Outcome, Stop};
-#[cfg(feature = "antichess-tablebases")]
-use provari::antichess::search::{Settled, settle};
-#[cfg(feature = "antichess-tablebases")]
-use provari::antichess::tablebases::{self, Entry, Tablebases, WHOLE_SET};
-use provari::chess::exhaustive;
+use provari::chess::{exhaustive, position::Anti};
+use provari::distances::{Entry, Tablebases};
 
-/// The tables the tests read, from `PROVARI_ANTICHESS_TABLEBASES`: tolius's
-/// whole set, or the few that antichess-tb-sys's repository holds for its own
-/// tests. Without it, the tests that need them pass without them.
-#[cfg(feature = "antichess-tablebases")]
-fn tables() -> Option<Tablebases> {
-    let dir = std::path::PathBuf::from(std::env::var_os("PROVARI_ANTICHESS_TABLEBASES")?);
-    Some(Tablebases::open(&dir).unwrap())
-}
+use tables::{folder, opened};
+
+static TABLES: LazyLock<Tablebases<Anti>> = LazyLock::new(opened);
 
 fn position(fen: &str) -> Antichess {
     rules::parse_fen(fen).unwrap()
@@ -309,7 +304,6 @@ fn fen(board: &[Option<char>; 64], counter: u64) -> String {
 
 /// Random positions with White to move of the pieces one of `sides` gives,
 /// White's in capitals, each on its own square, pawns off the back ranks.
-#[cfg(feature = "antichess-tablebases")]
 fn random_material(
     seed: u64,
     count: usize,
@@ -407,63 +401,8 @@ fn agrees_with_exhaustive_search_with_more_pieces() {
     assert!(won > 100, "only {won} wins: the positions test little");
 }
 
-/// Antichess's own driver and the prover every game on chess's board has
-/// (`chess::search::Prover`) run one search: White's wins under a limit come
-/// out node for node the same through both without a network or tables, the
-/// same outcome after the same nodes, with the same proofs kept, whether a
-/// search starts afresh or carries over what the last ones learned.
-#[test]
-fn both_drivers_search_node_for_node() {
-    both_drivers_search_alike(false, |_, _| {});
-}
-
-/// The same with a network to guide both: one of random weights, which
-/// steers a search as far from the unguided order as any, guiding from the
-/// last move on the small positions and from `GUIDE_FROM` on whole boards.
-#[test]
-fn both_drivers_search_node_for_node_with_a_network() {
-    both_drivers_search_alike(true, |own, common| {
-        let network: &'static _ = Box::leak(Box::new(Guide::Fairy(
-            provari::antichess::nnue::testing::random(5),
-        )));
-        own.set_network(network);
-        common.aid().set_network(network);
-    });
-}
-
-/// The same with a trained network guiding both, varifish's or
-/// Fairy-Stockfish's, where the tests are given it
-/// (`PROVARI_ANTICHESS_NETWORK`).
-#[test]
-fn both_drivers_search_node_for_node_with_the_network() {
-    let Some(path) = std::env::var_os("PROVARI_ANTICHESS_NETWORK") else {
-        return;
-    };
-    let network = Guide::load(std::path::Path::new(&path));
-    let network: &'static _ = Box::leak(Box::new(network.expect("the network loads")));
-    both_drivers_search_alike(true, |own, common| {
-        own.set_network(network);
-        common.aid().set_network(network);
-    });
-}
-
-/// The same with tolius's tables settling both, where the tests have the
-/// whole set: the tables settle the same positions in both.
-#[cfg(feature = "antichess-tablebases")]
-#[test]
-fn both_drivers_search_node_for_node_with_tablebases() {
-    let Some(tables) = tables().filter(|tables| tables.count >= WHOLE_SET) else {
-        return;
-    };
-    both_drivers_search_alike(false, |own, common| {
-        own.set_tablebases(tables);
-        common.aid().set_tablebases(tables);
-    });
-}
-
 /// The same position with the colours changed: the board turned over, the
 /// other side to move.
-#[cfg(feature = "antichess-tablebases")]
 fn mirrored(pos: &Antichess) -> Antichess {
     let fen = rules::fen(pos);
     let fields: Vec<&str> = fen.split(' ').collect();
@@ -493,22 +432,17 @@ fn mirrored(pos: &Antichess) -> Antichess {
 }
 
 /// On the layer the tables settle long wins at once for either side as the
-/// attacker, within as many of its moves as their depth takes and no fewer,
-/// and the proof it writes plays them out to the end of every line, valid
-/// by the checker of its format, where they hold before the 50-move rule
-/// could draw.
-#[cfg(feature = "antichess-tablebases")]
+/// attacker, within as many of its moves as they say and no fewer, and the
+/// proof it writes plays them out to the end of every line, valid by the
+/// checker of its format, where they hold before the 50-move rule could draw.
 #[test]
 fn the_layers_proofs_play_the_tables_wins_out() {
     use common as layer;
-    let Some(tables) = tables() else {
-        return;
-    };
-    let mut on_layer = Layer::new((4, 12), 1).unwrap();
-    on_layer.aid().set_tablebases(tables);
+    let mut on_layer = layer::Prover::<provari::variant::Antichess>::new((4, 12), 1).unwrap();
+    on_layer.aid().set_tablebases(*TABLES);
     let mut proven = 0;
-    for root in tabled_positions(tables, 0x10e6_3a1e_0000_0002, 3000, 0..=0) {
-        let Some(Entry::Win(plies)) = tables.probe(&root) else {
+    for root in random_material(0x10e6_3a1e_0000_0002, 3000, &TABLED, 0..=0) {
+        let Some(Entry::Win(plies)) = TABLES.probe(&root) else {
             continue;
         };
         if !(20..=100).contains(&plies) {
@@ -533,7 +467,8 @@ fn the_layers_proofs_play_the_tables_wins_out() {
                 );
                 assert!(on_layer.nodes - before < 1000, "{at}");
                 let written =
-                    provari::chess::format::from_search(on_layer.search(), &root, need).unwrap();
+                    provari::chess::format::from_search(on_layer.search(), &root, need, None)
+                        .unwrap();
                 let line = provari::chess::check::check_proof("proof", &written.bytes, None);
                 assert_eq!(line["valid"], true, "{at}: {line}");
                 assert_eq!(line["moves"], need, "{at}");
@@ -554,19 +489,17 @@ fn the_layers_proofs_play_the_tables_wins_out() {
 }
 
 /// `provari bench --variant antichess` takes `--tablebases DIR` as
-/// `provari serve --variant antichess` does: only the whole set, and
-/// `--tablebase-memory` only with it. Each position ends after the same nodes
-/// with the same answer through both, and `bench`'s proofs check: with the
-/// whole set where the tests have it, as many positions settled from the
-/// tables by both, and without it unaided. A game already over is the one
-/// place the two answer apart: `serve` calls the side that has won found in no
-/// moves, and `bench`, as for every game, says how the game ended and searches
-/// nothing.
+/// `provari serve --variant antichess` does. Each position ends after the same
+/// nodes with the same answer through both, as many positions settled from the
+/// tables, and `bench`'s proofs check. A game already over is the one place the
+/// two answer apart: `serve` calls the side that has won found in no moves, and
+/// `bench`, as for every game, says how the game ended and searches nothing.
 #[test]
 fn both_commands_take_the_tables() {
     use std::fs::File;
     use std::process::Command;
-    let dir = std::env::temp_dir().join(format!("provari-layer-tables-{}", std::process::id()));
+    let set = folder::<Anti>("layer-tables");
+    let dir = set.join("results");
     let empty = dir.join("empty");
     std::fs::create_dir_all(&empty).unwrap();
     let provari = || Command::new(env!("CARGO_BIN_EXE_provari"));
@@ -579,29 +512,20 @@ fn both_commands_take_the_tables() {
         "--nodes",
         "100",
     ];
-    for given in [
-        vec!["--tablebases", empty.to_str().unwrap()],
-        vec!["--tablebase-memory", "16"],
-    ] {
-        let output = provari()
-            .args(["prove", start])
-            .args(base)
-            .args(&given)
-            .output()
-            .unwrap();
-        // What a command cannot open is an error before any search, as for
-        // every game.
-        let printed = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            !output.status.success() && printed.contains("tablebases"),
-            "{given:?}: {output:?}"
-        );
-    }
-    #[cfg(feature = "antichess-tablebases")]
-    let set = std::env::var_os("PROVARI_ANTICHESS_TABLEBASES")
-        .filter(|_| tables().is_some_and(|tables| tables.count >= WHOLE_SET));
-    #[cfg(not(feature = "antichess-tablebases"))]
-    let set: Option<std::ffi::OsString> = None;
+    // What a command cannot open is an error before any search, as for every
+    // game.
+    let output = provari()
+        .args(["prove", start])
+        .args(base)
+        .arg("--tablebases")
+        .arg(&empty)
+        .output()
+        .unwrap();
+    let printed = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && printed.contains("tablebases"),
+        "{output:?}"
+    );
     let roots = random_positions(0x7ab1_e5c0_0000_0005, 60, 3, 0..=0);
     let positions = dir.join("positions.jsonl");
     let lines: Vec<String> = roots
@@ -628,9 +552,7 @@ fn both_commands_take_the_tables() {
             "20000",
         ]);
         command.args(["--memory", "64", "--out"]).arg(&out);
-        if let Some(set) = &set {
-            command.arg("--tablebases").arg(set);
-        }
+        command.arg("--tablebases").arg(&set);
         command.arg("--proofs").arg(dir.join("proofs"));
         let output = command.output().unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -648,10 +570,7 @@ fn both_commands_take_the_tables() {
     let run_serve = || -> Vec<serde_json::Value> {
         let mut command = provari();
         command.args(["serve", "--variant", "antichess", "--nodes", "20000"]);
-        command.args(["--memory", "64"]);
-        if let Some(set) = &set {
-            command.arg("--tablebases").arg(set);
-        }
+        command.args(["--memory", "64", "--tablebases"]).arg(&set);
         command.stdin(File::open(&positions).unwrap());
         let output = command.output().unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -673,8 +592,7 @@ fn both_commands_take_the_tables() {
     for ((root, own), common) in roots.iter().zip(&own).zip(&common) {
         let found = own["found"].as_bool().unwrap();
         won += usize::from(found);
-        hits += own["tablebase_hits"].as_u64().unwrap_or(0);
-        assert_eq!(own["tablebase_hits"].is_u64(), set.is_some(), "{own}");
+        hits += own["tablebase_hits"].as_u64().unwrap();
         if common.get("over").is_some() {
             // Over at the root: no search by either, and `serve` finds it for
             // the side to move exactly when that side has won.
@@ -701,9 +619,7 @@ fn both_commands_take_the_tables() {
         }
     }
     assert!(won >= 10 && over >= 1, "{won} wins, {over} over");
-    if set.is_some() {
-        assert!(hits > 100, "{hits} hits");
-    }
+    assert!(hits > 100, "{hits} hits");
     let proofs: Vec<_> = std::fs::read_dir(dir.join("proofs"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -715,7 +631,7 @@ fn both_commands_take_the_tables() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&set).unwrap();
 }
 
 /// `provari bench --variant antichess --network FILE` is guided as
@@ -794,99 +710,6 @@ fn both_commands_take_a_network() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-type Layer = common::Prover<provari::variant::Antichess>;
-
-/// Antichess's own driver and the common prover, each given the same by
-/// `equip`, held against each other search by search, the network guiding
-/// them or not.
-fn both_drivers_search_alike(guided: bool, equip: impl Fn(&mut Dfpn, &mut Layer)) {
-    use common as layer;
-    let mut own = prover(4, 12);
-    let mut common = Layer::new((4, 12), 1).unwrap();
-    equip(&mut own, &mut common);
-    let tabled = own.tablebases().is_some();
-    let mut compare = |root: &Antichess, most: u32, nodes: Option<u64>, fresh: bool, from: u32| {
-        if guided {
-            own.set_guide_from(from);
-            common.aid().set_guide_from(from);
-        }
-        if fresh {
-            own.clear();
-            common.clear();
-        }
-        let limits = Limits {
-            nodes,
-            ..Limits::default()
-        };
-        let old = own.solve(root, most, limits);
-        let limits = layer::Limits {
-            most: Some(most),
-            nodes,
-            ..layer::Limits::default()
-        };
-        let new = match common.solve(root, Color::White, limits) {
-            layer::Outcome::Won { need } => Outcome::Won { need },
-            layer::Outcome::Refuted => Outcome::NotWithin,
-            layer::Outcome::Unknown(layer::Stop::Nodes) => Outcome::Unknown(Stop::Nodes),
-            other => panic!("{other:?}"),
-        };
-        let at = format!("{} within {most}", rules::fen(root));
-        assert_eq!(new, old, "{at}");
-        assert_eq!(common.nodes, own.nodes, "{at}");
-        assert_eq!(common.proofs_len(), own.proofs_len(), "{at}");
-        assert_eq!(common.aid().hits, own.tablebase_hits(), "{at}");
-        assert_eq!(common.aid().by_pieces, own.by_pieces, "{at}");
-        // The common proof is valid by the checker of its format, and as
-        // long as the one Antichess's own search writes.
-        if let Outcome::Won { need } = old {
-            let theirs = provari::antichess::search::write(&own, root, most).unwrap();
-            let ours = provari::chess::format::from_search(common.search(), root, need).unwrap();
-            let line = provari::chess::check::check_proof("proof", &ours.bytes, None);
-            assert_eq!(line["valid"], true, "{at}: {line}");
-            assert_eq!(line["moves"], theirs.header.moves, "{at}");
-        }
-        (matches!(old, Outcome::Won { .. }), own.nodes)
-    };
-    let mut won = 0;
-    for (seed, count, pieces, counters, most) in [
-        (0x5eed_1234_abcd_0001, 300, 3, 0..=0, 4),
-        (0x0dd_ba11_c0ff_ee00, 300, 3, 94..=99, 4),
-        (0x1234_5678_9abc_def1, 300, 2, 0..=99, 5),
-        (0xfeed_f00d_dead_beef, 200, 4, 0..=0, 3),
-    ] {
-        let positions = random_positions(seed, count, pieces, counters);
-        for (index, root) in positions.iter().enumerate() {
-            for most in 0..=most {
-                won += usize::from(compare(root, most, None, index % 2 == 0, 1).0);
-            }
-        }
-    }
-    assert!(won > 900, "only {won} wins: the positions test little");
-    // Whole boards, each search stopped at its nodes: the replies to 1. e3
-    // and to 1. b3 after a few moves more, played by a seed.
-    let (mut first, mut last) = (None, 0);
-    let mut random = Random(0x0b5e_55ed_0a11_d00d);
-    for opening in ["e2e3", "b2b3", "g2g3"] {
-        for game in 0..6 {
-            let mut pos = position("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1");
-            pos.play_unchecked(rules::parse_uci(&pos, opening).unwrap());
-            // An odd number of plies more, so that White is to move.
-            for _ in 0..1 + 2 * game {
-                let legal = pos.legal_moves();
-                pos.play_unchecked(legal[random.below(legal.len() as u64) as usize]);
-            }
-            for most in [6, 14, 30] {
-                let from = provari::antichess::aid::GUIDE_FROM;
-                last = compare(&pos, most, Some(60_000), game % 2 == 0, from).1;
-                first.get_or_insert(last);
-            }
-        }
-    }
-    let searched = last - first.unwrap();
-    assert!(searched > 1_000_000, "{searched}");
-    assert!(!tabled || own.tablebase_hits() > 1000);
-}
-
 /// A network's guidance changes the search's order, never its answers: a
 /// network of random weights steers it as far from the unguided order as any.
 #[test]
@@ -901,146 +724,34 @@ fn agrees_with_exhaustive_search_when_guided() {
     assert!(won > 200, "only {won} wins: the positions test little");
 }
 
-/// A depth to win settles a position by the White moves left and the 50-move
-/// counter.
-#[cfg(feature = "antichess-tablebases")]
-#[test]
-fn tablebase_entries_settle_by_moves_left_and_counter() {
-    let proven = |need, limit| Some(Settled::Won { need, limit });
-    let refuted = Some(Settled::Refuted);
-    // White, to move, wins in ten plies, five White moves, and the game ends
-    // by the 50-move rule's draw at counter 90 or below.
-    assert_eq!(settle(Entry::Win(10), Color::White, 0, 5), proven(5, 90));
-    assert_eq!(settle(Entry::Win(10), Color::White, 90, 9), proven(5, 90));
-    assert_eq!(settle(Entry::Win(10), Color::White, 91, 9), None);
-    assert_eq!(settle(Entry::Win(10), Color::White, 91, 4), refuted);
-    // Black, to move, loses in nine: four White moves after its reply.
-    assert_eq!(settle(Entry::Loss(9), Color::Black, 91, 4), proven(4, 91));
-    assert_eq!(settle(Entry::Loss(9), Color::Black, 0, 3), refuted);
-    assert_eq!(settle(Entry::Loss(1), Color::Black, 99, 0), proven(0, 99));
-    // Draws, and wins for Black, are no wins for White at any counter.
-    for (entry, turn) in [
-        (Entry::Draw, Color::White),
-        (Entry::Draw, Color::Black),
-        (Entry::Loss(4), Color::White),
-        (Entry::Win(3), Color::Black),
-    ] {
-        assert_eq!(settle(entry, turn, 0, 50), refuted);
-    }
-    // Beyond 100 plies, a depth shows only that every win takes more.
-    assert_eq!(settle(Entry::Win(148), Color::White, 0, 50), refuted);
-    assert_eq!(settle(Entry::Win(148), Color::White, 0, 51), None);
-    assert_eq!(settle(Entry::Loss(161), Color::Black, 0, 49), refuted);
-    assert_eq!(settle(Entry::Loss(161), Color::Black, 0, 50), None);
-}
+/// Pieces that the tables hold in every position their lines reach.
+const TABLED: [&str; 8] = ["Rk", "Kr", "PRk", "Kpr", "KRk", "Pn", "Bq", "Bb"];
 
-/// The positions to check the tables on: with tolius's whole set, random
-/// ones of two to four pieces; with the few of antichess-tb-sys's repository,
-/// a king against a rook, either side with either, which they hold with every
-/// position their lines reach, as each capture ends the game.
-#[cfg(feature = "antichess-tablebases")]
-fn tabled_positions(
-    tables: Tablebases,
-    seed: u64,
-    count: usize,
-    counters: std::ops::RangeInclusive<u64>,
-) -> Vec<Antichess> {
-    if tables.count >= WHOLE_SET {
-        random_positions(seed, count, 2, counters)
-    } else {
-        random_material(seed, count, &["Kr", "Rk"], counters)
-    }
-}
-
-/// Settling positions from tolius's tables changes no answer, and every
-/// proof found still checks, at every counter.
-#[cfg(feature = "antichess-tablebases")]
+/// Settling positions from the tables changes no answer, and every proof found
+/// still checks, at every counter: where they hold the root, and where they
+/// hold only what some of its lines lead to.
 #[test]
 fn agrees_with_exhaustive_search_with_tablebases() {
-    let Some(tables) = tables() else {
-        return;
-    };
     let mut dfpn = prover(4, 12);
-    dfpn.set_tablebases(tables);
-    let positions = tabled_positions(tables, 0x7ab1_e5e7_0000_0001, 300, 0..=99);
-    let won = cross_check_with(&mut dfpn, &positions, 4);
-    assert!(won > 200, "only {won} wins: the positions test little");
+    dfpn.set_tablebases(*TABLES);
+    for sides in [&TABLED[..], &["PRkn", "BPbp", "KRpr", "QNrb"]] {
+        let positions = random_material(0x7ab1_e5e7_0000_0001, 150, sides, 0..=99);
+        let won = cross_check_with(&mut dfpn, &positions, 4);
+        assert!(won > 100, "only {won} wins: the positions test little");
+    }
     assert!(dfpn.tablebase_hits() > 1000, "{}", dfpn.tablebase_hits());
 }
 
-/// Bishops and pawns, where Lichess's insufficient material may draw what
-/// the tables play on: settling from them still changes no answer.
-#[cfg(feature = "antichess-tablebases")]
-#[test]
-fn agrees_with_exhaustive_search_on_bishops_and_pawns_with_tablebases() {
-    let Some(tables) = tables() else {
-        return;
-    };
-    if tables.count < WHOLE_SET {
-        return;
-    }
-    let mut dfpn = prover(4, 12);
-    dfpn.set_tablebases(tables);
-    let sides = ["BPbp", "BPpp", "PPbp", "PPpp", "BPb", "Bbp", "BBbp", "BPbb"];
-    let positions = random_material(0xb15b_0b0b_0000_0003, 300, &sides, 0..=99);
-    let won = cross_check_with(&mut dfpn, &positions, 4);
-    assert!(won > 50, "only {won} wins: the positions test little");
-    assert!(dfpn.tablebase_hits() > 1000, "{}", dfpn.tablebase_hits());
-}
-
-/// The whole set answers every position of two to four pieces whose game
-/// goes on, but those that may get stuck, with a depth a game can reach:
-/// misread, the code a 12-bit table gives a draw looks like a win in 2013
-/// plies, and a table the reader cannot read is dropped for good.
-#[cfg(feature = "antichess-tablebases")]
-#[test]
-fn tablebases_answer_every_position_with_a_depth() {
-    let Some(tables) = tables() else {
-        return;
-    };
-    if tables.count < WHOLE_SET {
-        return;
-    }
-    let (mut draws, mut decided) = (0, 0);
-    for pos in random_positions(0xd7a3_5e70_0000_0004, 20_000, 2, 0..=0) {
-        // Black has won once White took its last piece, so no game comes to
-        // White's move with Black bare, and no table holds a lone piece.
-        if rules::status(&pos, &pos.legal_moves()) != Status::Open
-            || pos.them().is_empty()
-            || tablebases::may_get_stuck(pos.board())
-        {
-            continue;
-        }
-        match tables.probe(&pos) {
-            // The longest wins of four pieces take a few hundred plies.
-            Some(Entry::Win(plies) | Entry::Loss(plies)) => {
-                assert!(plies <= 1000, "{plies} plies in {}", rules::fen(&pos));
-                decided += 1;
-            }
-            Some(Entry::Draw) => draws += 1,
-            None => panic!("no answer for {}", rules::fen(&pos)),
-        }
-    }
-    assert!(
-        draws > 1000 && decided > 1000,
-        "{draws} draws, {decided} decided"
-    );
-}
-
-/// The tables settle long wins at once, within as many White moves as their
-/// depth takes and no fewer, and a proof plays them out to the end of every
-/// line, where they hold before the 50-move rule could draw.
-#[cfg(feature = "antichess-tablebases")]
+/// The tables settle long wins at once, within as many White moves as they say
+/// and no fewer, and a proof plays them out to the end of every line, where
+/// they hold before the 50-move rule could draw.
 #[test]
 fn tablebases_prove_long_wins() {
-    let Some(tables) = tables() else {
-        return;
-    };
     let mut dfpn = prover(4, 12);
-    dfpn.set_tablebases(tables);
+    dfpn.set_tablebases(*TABLES);
     let mut proven = 0;
-    for root in tabled_positions(tables, 0x10e6_3a1e_0000_0002, 3000, 0..=0) {
-        let Some(Entry::Win(plies)) = tables.probe(&root) else {
+    for root in random_material(0x10e6_3a1e_0000_0002, 3000, &TABLED, 0..=0) {
+        let Some(Entry::Win(plies)) = TABLES.probe(&root) else {
             continue;
         };
         if !(20..=100).contains(&plies) {
@@ -1072,6 +783,8 @@ fn tablebases_prove_long_wins() {
     assert!(proven >= 5, "only {proven} long wins");
 }
 
+/// Each search has the whole of its own node budget, also one that goes on
+/// from what a stopped search learned.
 #[test]
 fn stops_at_its_node_budget() {
     let mut dfpn = prover(1, 2);
@@ -1083,8 +796,11 @@ fn stops_at_its_node_budget() {
         nodes: Some(500),
         deadline: None,
     };
-    assert_eq!(dfpn.solve(&root, 20, limits), Outcome::Unknown(Stop::Nodes));
-    assert!(dfpn.nodes <= 510);
+    for _ in 0..2 {
+        let before = dfpn.nodes;
+        assert_eq!(dfpn.solve(&root, 20, limits), Outcome::Unknown(Stop::Nodes));
+        assert!((500..=510).contains(&(dfpn.nodes - before)));
+    }
 }
 
 /// The same position with another 50-move counter.
@@ -1200,30 +916,47 @@ fn counted_moves_match_shakmatys() {
     );
 }
 
-/// The bitboard Antichess proof writer (`from_search_antichess`) produces
-/// bit-for-bit identical `.pvr` bytes to the generic `shakmaty` walk
-/// (`from_search_with_tables`), including promotions, en passant, and 50-move
-/// counters.
+/// The proofs written of wins, in both versions, are valid, with promotions, en passant
+/// captures and the 50-move counter.
 #[test]
-fn bitboard_antichess_writer_matches_shakmaty_writer_byte_for_byte() {
-    use provari::chess::format::{from_search_antichess, from_search_with_tables};
+fn written_proofs_are_valid() {
+    use provari::chess::check::check_proof;
+    use provari::chess::format::{from_search, from_search_as};
     use provari::dfpn::Dfpn as GenericDfpn;
     use provari::variant;
 
-    let mut checked = 0;
-    for root in random_positions(0xba5e_f00d_1234_5678, 120, 3, 0..=99) {
+    // In the longer wins lines meet again after a capture or a pawn's move.
+    let longer = [
+        "8/1p6/8/8/8/8/P4R2/3N4 w - - 0 1",
+        "n7/8/8/8/8/8/6P1/3R4 w - - 0 1",
+        "rnbqkbnr/ppp1pppp/3p4/8/8/4P3/PPPP1PPP/RNBQKBNR w - - 0 2",
+    ];
+    let longer = longer.map(|fen| (rules::parse_fen(fen).unwrap(), None));
+    let short = random_positions(0xba5e_f00d_1234_5678, 120, 3, 0..=99);
+    let short = short.into_iter().map(|root| (root, Some(4)));
+    let (mut checked, mut fewer) = (0, 0);
+    for (root, most) in short.chain(longer) {
         let mut search =
             GenericDfpn::<variant::Antichess>::for_rules(Color::White, (4, 8), 1).unwrap();
-        search.set_bound(Some(4));
+        search.set_bound(most);
         let Some(length) = search.solve(&root) else {
+            assert!(most.is_some(), "{} is won", rules::fen(&root));
             continue;
         };
-        let slow = from_search_with_tables(&search, &root, length, None).unwrap();
-        let fast = from_search_antichess(&search, &root, length, None).unwrap();
-        assert_eq!(fast.header, slow.header, "{}", rules::fen(&root));
-        assert_eq!(fast.walked, slow.walked, "{}", rules::fen(&root));
-        assert_eq!(fast.bytes, slow.bytes, "{}", rules::fen(&root));
+        let written = from_search(&search, &root, length, None).unwrap();
+        let earlier = from_search_as(2, &search, &root, length, None).unwrap();
+        for proof in [&written, &earlier] {
+            let line = check_proof("proof", &proof.bytes, None);
+            assert_eq!(line["valid"], true, "{line}");
+            assert_eq!(line["moves"], length, "{line}");
+            assert_eq!(line["won_positions"], proof.walked, "{line}");
+        }
+        common::check_longest_line(&search, &root, length, &written);
+        fewer += earlier.walked - written.walked;
         checked += 1;
     }
-    assert!(checked > 25, "only {checked} proofs cross-checked");
+    assert!(
+        checked > 25 && fewer > 100,
+        "{checked} proofs, {fewer} fewer"
+    );
 }

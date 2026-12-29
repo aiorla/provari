@@ -58,7 +58,6 @@ fn manifest(options: &Options, positions: &[u8]) -> Result<Value, String> {
         "tablebases": options.tablebases,
         "tablebase_wins": options.tablebase_wins,
         "tablebase_playout": options.tablebase_playout,
-        "tablebase_memory": options.tablebase_memory,
     });
     let mut data = json!({
         "schema": 1, "kind": "provari",

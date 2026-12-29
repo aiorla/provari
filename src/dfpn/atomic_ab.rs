@@ -1161,7 +1161,7 @@ mod tests {
         use crate::clock::Instant;
         use crate::dfpn::Guide;
 
-        let network = crate::nnue::tests::sfnnv20();
+        let network = crate::nnue::tests::network();
         let root: Atomic = "2kr3r/1p5p/2np2pB/p4b2/1PPP1Q1b/8/P4PPP/2KRR3 b - - 0 1"
             .parse::<shakmaty::fen::Fen>()
             .unwrap()
@@ -1172,7 +1172,7 @@ mod tests {
 
         // 1. Pre-set stop flag: probe aborts immediately with 0 extra visits and no cache write.
         let stop = AtomicBool::new(true);
-        let mut search = Dfpn::new(&root, None, Guide::Network(&network), deadline, mem);
+        let mut search = Dfpn::new(&root, None, Guide::Network(network), deadline, mem);
         search.set_attacker(shakmaty::Color::White);
         search.set_stop(&stop);
         let board = Position::of(&root);
@@ -1203,7 +1203,7 @@ mod tests {
 
         // 2. Tight node budget during probe: probe counts every visit against `limit`,
         // stops at `limit`, and discards partial results without writing to `ProbeCache`.
-        let mut bounded = Dfpn::new(&root, None, Guide::Network(&network), deadline, mem);
+        let mut bounded = Dfpn::new(&root, None, Guide::Network(network), deadline, mem);
         bounded.set_attacker(shakmaty::Color::White);
         bounded.set_limit(247);
         let mut bounded_children = Vec::new();
@@ -1233,7 +1233,7 @@ mod tests {
 
         // 3. End-to-end solve with a 247-node limit on the defender root never
         // exceeds the budget even when the root probe triggers at work >= 200.
-        let mut e2e = Dfpn::new(&root, None, Guide::Network(&network), deadline, mem);
+        let mut e2e = Dfpn::new(&root, None, Guide::Network(network), deadline, mem);
         e2e.set_attacker(shakmaty::Color::White);
         e2e.set_limit(247);
         let _ = e2e.solve(&root);
@@ -1294,7 +1294,7 @@ mod tests {
         use crate::clock::Instant;
         use crate::dfpn::Guide;
 
-        let network = crate::nnue::tests::sfnnv20();
+        let network = crate::nnue::tests::network();
         let root: Atomic = "rnb1kbnr/pp2p1pp/2pq1p2/3p2N1/4P3/2N5/PPPP1PPP/R1BQKB1R w KQkq - 0 1"
             .parse::<shakmaty::fen::Fen>()
             .unwrap()
@@ -1304,7 +1304,7 @@ mod tests {
         let mem = crate::dfpn::split(32, 4);
 
         // Run once with a cold evaluation cache.
-        let mut cold = Dfpn::new(&root, None, Guide::Network(&network), deadline, mem);
+        let mut cold = Dfpn::new(&root, None, Guide::Network(network), deadline, mem);
         cold.set_attacker(shakmaty::Color::Black);
         cold.set_limit(532);
         cold.keep_line();
@@ -1312,7 +1312,7 @@ mod tests {
 
         // Run again after pre-populating alternating root replies in EvalCache
         // (simulating cache-size-dependent hits/evictions between native and wasm32).
-        let mut warm = Dfpn::new(&root, None, Guide::Network(&network), deadline, mem);
+        let mut warm = Dfpn::new(&root, None, Guide::Network(network), deadline, mem);
         warm.set_attacker(shakmaty::Color::Black);
         warm.set_limit(532);
         warm.keep_line();

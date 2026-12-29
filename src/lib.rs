@@ -10,6 +10,7 @@ pub mod chess;
 pub mod clock;
 pub mod defaults;
 pub mod dfpn;
+pub mod distances;
 pub mod eval;
 pub mod format;
 pub mod lines;
@@ -176,6 +177,10 @@ mod tests {
                 "4k3/8/8/8/8/8/8/4K2N w - -",
                 (None, "insufficient_material"),
             ),
+            (
+                "8/8/3k4/8/8/8/B6b/K7 b - -",
+                (None, "insufficient_material"),
+            ),
         ] {
             for clock in [0, 100] {
                 let fen = format!("{board} {clock} 80");
@@ -191,6 +196,12 @@ mod tests {
             (
                 "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
                 None,
+            ),
+            // Black mates with 1... Be5.
+            ("8/8/3k4/8/8/8/B6b/KB6 b - - 0 1", None),
+            (
+                "8/8/3k4/4b3/8/8/B7/KB6 w - - 1 2",
+                Some((Some(Color::Black), "checkmate")),
             ),
         ] {
             assert_eq!(ended(fen), end, "{fen}");

@@ -19,6 +19,7 @@ use std::time::Duration;
 use shakmaty::Color;
 
 use super::guide::{GuideStep, scale};
+use super::learned::{Kind, Lessons};
 use super::{
     Board as _, Child, Dfpn, GROUP, LAST, Numbers, PIECE_TO, Value, before, proof_through,
 };
@@ -75,6 +76,9 @@ pub struct State<'a, R: Rules> {
     pub(super) aid: <R::Aid as Aid<R>>::State<'a>,
     /// Reusable line of position keys visited during Kawano proof simulation.
     line: Vec<u64>,
+    /// What the thread keeps to teach by, in a game that learns
+    /// (`Rules::LEARNS`).
+    pub(super) lessons: Lessons,
 }
 
 /// What every thread of a game's search shares and reads.
@@ -89,6 +93,7 @@ impl<'a, R: Rules> State<'a, R> {
             history: [vec![0; places], vec![0; places]],
             aid: R::Aid::state(shared),
             line: Vec::new(),
+            lessons: Lessons::default(),
         }
     }
 
@@ -114,6 +119,7 @@ impl<'a, R: Rules> State<'a, R> {
         }
         R::Aid::clear(&mut self.aid);
         self.line.clear();
+        self.lessons.clear();
     }
 
     /// Writes move history and any persistent aid caches to a checkpoint
@@ -126,6 +132,9 @@ impl<'a, R: Rules> State<'a, R> {
             for &count in table {
                 out.write_all(&count.to_le_bytes())?;
             }
+        }
+        if R::LEARNS {
+            self.lessons.write(out)?;
         }
         R::Aid::write_checkpoint(&self.aid, out)
     }
@@ -149,6 +158,9 @@ impl<'a, R: Rules> State<'a, R> {
                 input.read_exact(&mut raw).map_err(damaged)?;
                 *slot = u32::from_le_bytes(raw);
             }
+        }
+        if R::LEARNS {
+            self.lessons.read(input)?;
         }
         R::Aid::read_checkpoint(&mut self.aid, input)
     }
@@ -200,16 +212,10 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         &self.var.aid
     }
 
-    /// The attacker's move where the game's aid knows a win that the proofs
-    /// may not keep (`Aid::plays`), for the proof's writer.
-    pub fn plays(
-        &self,
-        memo: &mut <R::Aid as Aid<R>>::Memo,
-        pos: &R::Pos,
-        budget: u32,
-        ordered: &[shakmaty::Move],
-    ) -> Option<shakmaty::Move> {
-        R::Aid::plays(&self.var.aid, memo, pos, budget, ordered)
+    /// What the search's tables of distances tell of a position, for its side to
+    /// move.
+    pub fn distance(&self, pos: &R::Board) -> Option<crate::distances::Entry> {
+        R::Aid::distance(&self.var.aid, pos)
     }
 
     /// Accepts only wins in at most `most` attacker moves, or of any length.
@@ -259,6 +265,9 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         let left = remaining_after(remaining, attacking);
         let level = self.path.len();
         R::Aid::expands(&mut self.var.aid, pos, level, remaining);
+        if R::LEARNS && level == 0 {
+            self.embark(pos);
+        }
         // With one move left, skip plain moves unless the tables can
         // settle them. Recording root features still needs every move.
         let last = R::SHORTCUT && attacking && left == 0 && !self.record;
@@ -266,7 +275,9 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         let mover = pos.mover_for(attacking, last || group);
         let mut scratch = std::mem::take(&mut self.var.scratch);
         let held = self.list(pos, &mover, left, &mut scratch, |m| {
-            if !((last || group) && R::Board::plain(&mover, m)) {
+            if R::Board::loses(&mover, m) {
+                Take::Skip
+            } else if !((last || group) && R::Board::plain(&mover, m)) {
                 Take::List
             } else if group {
                 Take::Count
@@ -300,13 +311,14 @@ impl<'a, R: Rules> Dfpn<'a, R> {
             }
             return Step::Done(None);
         }
+        let listed = children.len();
         if let Some(base) = R::GROUP
             && held > 0
         {
             let key = self.key(pos.hash(), remaining) ^ GROUP;
             let counter = pos.halfmoves();
             let known = self
-                .lookup(key, counter, |_| false)
+                .known(pos.hash() ^ GROUP, counter, remaining)
                 .filter(|value| value.numbers.disproof != 0);
             let disproof = held;
             children.push(Child {
@@ -326,7 +338,8 @@ impl<'a, R: Rules> Dfpn<'a, R> {
                 weight: 1,
             });
         }
-        if !<R::Aid as Aid<R>>::STEPS || !R::Aid::active(&self.var.aid) {
+        let guided = <R::Aid as Aid<R>>::STEPS && R::Aid::active(&self.var.aid);
+        if !guided && !R::LEARNS {
             return Step::Done(None);
         }
         let (mut settled, mut any_fresh) = (false, false);
@@ -339,6 +352,14 @@ impl<'a, R: Rules> Dfpn<'a, R> {
             };
             any_fresh |= child.fresh;
         }
+        let kind = Kind::of(attacking, false);
+        if !guided {
+            if any_fresh && !settled {
+                self.recall(pos, kind, &children[..listed]);
+                self.foresee(&mut children[..listed]);
+            }
+            return Step::Done(None);
+        }
         if settled && !self.record {
             return Step::Skipped;
         }
@@ -349,8 +370,14 @@ impl<'a, R: Rules> Dfpn<'a, R> {
             R::Aid::defer(&mut self.var.aid, pos, level);
             return Step::Skipped;
         }
+        if R::LEARNS {
+            self.recall(pos, kind, &children[..listed]);
+        }
         let step = R::Aid::step(self, pos, attacking, children, held);
         scale(children, attacking, step);
+        if R::LEARNS {
+            self.foresee(&mut children[..listed]);
+        }
         Step::Done(step)
     }
 
@@ -369,7 +396,7 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         let mover = pos.mover_for(true, true);
         let mut scratch = std::mem::take(&mut self.var.scratch);
         self.list(pos, &mover, left, &mut scratch, |m| {
-            if R::Board::plain(&mover, m) {
+            if R::Board::plain(&mover, m) && !R::Board::loses(&mover, m) {
                 Take::List
             } else {
                 Take::Skip
@@ -381,6 +408,9 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         }
         self.var.scratch = scratch;
         let plain = &mut children[first..];
+        if R::LEARNS {
+            self.recall(pos, Kind::Plain, plain);
+        }
         let step = match step {
             Step::Done(step) => step,
             Step::Skipped => {
@@ -392,6 +422,9 @@ impl<'a, R: Rules> Dfpn<'a, R> {
             }
         };
         scale(plain, true, step);
+        if R::LEARNS {
+            self.foresee(plain);
+        }
         R::Aid::grade(self, pos, plain);
     }
 
@@ -484,7 +517,7 @@ impl<'a, R: Rules> Dfpn<'a, R> {
                 if self.proof_within(hash, counter, left).is_some() {
                     Some(Value::WON)
                 } else {
-                    self.lookup(self.key(hash, left), counter, |_| false)
+                    self.known(hash, counter, left)
                 }
             } else {
                 None
@@ -547,6 +580,9 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         if self.exact && left < 16 && R::cannot_win_within(&after, self.attacker, left) {
             return Value::DRAWN;
         }
+        if !attacking && R::escapes(&after) {
+            return Value::DRAWN;
+        }
         // A defence costs no attacker move. It may lose the game itself
         // or be forced to reach a tablebase win for the attacker.
         let spent = left == 0
@@ -581,7 +617,13 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         if spent || after.cannot_win(self.attacker) {
             return Value::DRAWN;
         }
-        let moves = moves as u32;
+        let mut moves = moves as u32;
+        if attacking && let Some(kept) = R::kept(&after) {
+            if kept == 0 {
+                return Value::DRAWN;
+            }
+            moves = kept;
+        }
         let numbers = if attacking {
             Numbers {
                 proof: 1,
@@ -622,13 +664,16 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         children: &[Child],
         attacking: bool,
     ) {
+        let left = remaining_after(self.remaining(self.path.len()), attacking);
         // A child's proof: its length and the highest counter it holds at.
+        // One kept from a higher counter may take more moves than are left,
+        // where the game's aid settled the child at this one.
         let reach = |child: &Child| -> Option<(u32, u32, bool)> {
             if child.value.numbers.proof != 0 {
                 return None;
             }
             let proof = self
-                .proof_at(child.hash, child.counter)
+                .proof_within(child.hash, child.counter, left)
                 .or_else(|| self.finished(&pos.play_known(child.m, child.hash)))?;
             Some((proof.length, proof.limit, false))
         };
@@ -1404,9 +1449,10 @@ mod tests {
         let m19: Chess = parse_fen("b6b/rp4p1/1p4P1/1p4PK/kp4P1/1p4P1/1P4P1/8 w - - 0 1").unwrap();
         let mut search = Dfpn::<variant::Chess>::for_rules(Color::White, (64, 32), 1).unwrap();
         let first = search.solve(&m19).unwrap();
-        let shortened = search.shorten(&m19, first, |_, _| {});
+        let shortened = search.shorten(&m19, first, search.nodes, |_, _| {});
         assert_eq!((shortened.length, shortened.shortest), (19, true));
-        let proof = crate::chess::format::from_search(&search, &m19, shortened.length).unwrap();
+        let proof =
+            crate::chess::format::from_search(&search, &m19, shortened.length, None).unwrap();
         assert_eq!(proof.header.moves, 19);
         let checked = crate::chess::check::check_proof("m19", &proof.bytes, None);
         assert_eq!(checked["valid"], true, "{checked}");
@@ -1418,7 +1464,7 @@ mod tests {
         let mut bounded = Dfpn::<variant::Chess>::for_rules(Color::White, (64, 32), 1).unwrap();
         bounded.set_most(45);
         assert_eq!(bounded.solve(&m45), Some(45));
-        let proof = crate::chess::format::from_search(&bounded, &m45, 45).unwrap();
+        let proof = crate::chess::format::from_search(&bounded, &m45, 45, None).unwrap();
         assert_eq!(proof.header.moves, 45);
         let checked = crate::chess::check::check_proof("m45", &proof.bytes, None);
         assert_eq!(checked["valid"], true, "{checked}");

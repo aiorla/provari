@@ -3,15 +3,77 @@
 
 #![allow(dead_code)]
 
+use std::collections::HashSet;
 use std::time::Duration;
 
-use shakmaty::Color;
+use shakmaty::{Color, Position as _};
 
-use provari::chess::{Aid, Rules};
+use provari::chess::format::{self, Proved, Walked};
+use provari::chess::{Aid, Ending, Rules, ending, fen, key};
 use provari::clock::Instant;
 use provari::dfpn::Dfpn;
+use provari::lines;
 use provari::proofs::Proof;
 use provari::variant;
+
+/// Holds the longest lines of a proof written without tables, and the one told
+/// without it, against each other and the one found in its file: as long, legal,
+/// and won at their ends. The search won within `length` moves.
+pub fn check_longest_line<G: Proved>(
+    search: &Dfpn<'_, G>,
+    root: &G::Pos,
+    length: u32,
+    written: &format::Written,
+) {
+    let at = fen(root);
+    let moves = written.header.moves;
+    let told = format::outline_search(search, root, length, None).unwrap();
+    let (_, mut proof) = lines::open::<G::Kind>(&written.bytes, &()).unwrap();
+    let (line, _) = proof.longest_line(root, &()).unwrap();
+    assert_eq!((told.moves, told.tablebases), (moves, 0), "{at}");
+    for (found, at_table) in [&told.longest, &written.longest] {
+        assert_eq!((found.len(), *at_table), (line.len(), false), "{at}");
+        let mut pos = root.clone();
+        for &m in found {
+            assert!(pos.is_legal(m), "{at}");
+            pos.play_unchecked(m);
+        }
+        let won = Ending::Won(search.attacker());
+        assert_eq!(ending(&pos, pos.legal_moves().len()), won, "{at}");
+    }
+}
+
+/// Plays a proof written without tables against random defences, picked by
+/// `below`: its moves win each game within the moves that it tells, and no
+/// position comes twice or past the 50-move rule.
+pub fn check_played_out<K: Walked>(
+    written: &format::Written,
+    mut below: impl FnMut(usize) -> usize,
+) {
+    let (root, mut proof) = lines::open::<K>(&written.bytes, &()).unwrap();
+    for _ in 0..10 {
+        let (mut pos, mut left, mut met) = (root.clone(), written.header.moves, HashSet::new());
+        loop {
+            let (at, legal) = (fen(&pos), pos.legal_moves());
+            let stands = ending(&pos, legal.len());
+            if stands != Ending::Open {
+                assert_eq!(stands, Ending::Won(proof.attacker()), "{at}");
+                break;
+            }
+            assert!(!K::FIFTY || pos.halfmoves() < 100, "{at}");
+            assert!(met.insert(key(&pos)), "{at}");
+            assert!(proof.value(&pos, &()).unwrap() <= left, "{at}");
+            let m = if pos.turn() == proof.attacker() {
+                left -= 1;
+                proof.proof_move(&pos, &()).unwrap().unwrap()
+            } else {
+                legal[below(legal.len())]
+            };
+            assert!(legal.contains(&m), "{at}");
+            pos.play_unchecked(m);
+        }
+    }
+}
 
 /// A time no search reaches: a deadline so far off stands for none.
 const FAR: Duration = Duration::from_secs(100 * 365 * 86_400);
@@ -122,7 +184,8 @@ impl<R: Rules> Prover<R> {
     /// that took, and whether no shorter win exists. `most` is the bound later
     /// searches keep, as the passes set their own.
     pub fn shorten(&mut self, root: &R::Pos, length: u32, most: Option<u32>) -> (u32, u32, bool) {
-        let shortening = self.search.shorten(root, length, |_, _| {});
+        let won_at = self.search.nodes;
+        let shortening = self.search.shorten(root, length, won_at, |_, _| {});
         self.nodes = self.search.nodes;
         self.search.set_bound(most);
         (shortening.length, shortening.passes, shortening.shortest)

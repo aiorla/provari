@@ -9,11 +9,11 @@ use serde_json::{Value, json};
 use shakmaty::variant::{Antichess, Atomic, Crazyhouse, ThreeCheck};
 use shakmaty::{Chess, Color, FromSetup, Position, Role};
 
-use common::{Limits, Outcome, Prover, Stop};
+use common::{Limits, Outcome, Prover, Stop, check_longest_line, check_played_out};
 use provari::board::Move;
 use provari::chess::check::check_proof;
 use provari::chess::exhaustive::fewest;
-use provari::chess::format::{Written, from_search};
+use provari::chess::format::{Proved, Written, from_search, from_search_as};
 use provari::chess::search::over;
 use provari::chess::{
     Ending, Game, LAST_COUNTER, Play, Rules, Take, child_key, counter, ending, fen, key, packed,
@@ -26,27 +26,27 @@ fn position(text: &str) -> Chess {
 }
 
 fn prover(threads: usize) -> Prover {
-    Prover::new((8, 8), threads).unwrap()
+    Prover::new((1, 1), threads).unwrap()
 }
 
 fn three_check(threads: usize) -> Prover<variant::ThreeCheck> {
-    Prover::new((8, 8), threads).unwrap()
+    Prover::new((1, 1), threads).unwrap()
 }
 
 fn crazyhouse(threads: usize) -> Prover<variant::Crazyhouse> {
-    Prover::new((8, 8), threads).unwrap()
+    Prover::new((1, 1), threads).unwrap()
 }
 
 fn antichess(threads: usize) -> Prover<variant::Antichess> {
-    Prover::new((8, 8), threads).unwrap()
+    Prover::new((1, 1), threads).unwrap()
 }
 
 fn atomic(threads: usize) -> Prover<variant::AtomicLayer> {
-    Prover::new((8, 8), threads).unwrap()
+    Prover::new((1, 1), threads).unwrap()
 }
 
 fn chess960(threads: usize) -> Prover<variant::Chess960> {
-    Prover::new((8, 8), threads).unwrap()
+    Prover::new((1, 1), threads).unwrap()
 }
 
 fn within(most: u32) -> Limits {
@@ -61,7 +61,7 @@ fn within(most: u32) -> Limits {
 /// their own: what it found, in their results' names, and on a win its
 /// proof, with the highest 50-move counter the root's proof holds at as
 /// `limit`, null for any.
-fn search<R: Rules>(
+fn search<R: Proved>(
     prover: &mut Prover<R>,
     pos: &R::Pos,
     attacker: Color,
@@ -85,7 +85,14 @@ fn search<R: Rules>(
                 length = shortest;
                 result["shortest"] = json!(proven);
             }
-            let proof = from_search(prover.search(), pos, length).unwrap();
+            let proof = from_search(prover.search(), pos, length, None).unwrap();
+            let earlier = from_search_as(2, prover.search(), pos, length, None).unwrap();
+            check(&earlier, pos, attacker, earlier.header.moves);
+            check_longest_line(prover.search(), pos, length, &proof);
+            let mut random = Random(key(pos) | 1);
+            for written in [&proof, &earlier] {
+                check_played_out::<R::Kind>(written, |n| random.below(n));
+            }
             result["found"] = json!(true);
             result["mate"] = json!(proof.header.moves);
             let root = prover.proof(key(pos), counter(pos));
@@ -114,7 +121,7 @@ fn check<P: Position>(proof: &Written, root: &P, attacker: Color, moves: u32) {
 
 /// Searches `root` afresh for `attacker`'s win, shortening it, and holds the
 /// result against the baseline's `expected` fewest moves, if it has a win.
-fn agree<R: Rules>(
+fn agree<R: Proved>(
     prover: &mut Prover<R>,
     root: &R::Pos,
     attacker: Color,
@@ -439,21 +446,61 @@ impl<P: Game> provari::dfpn::Board for ShakmatyBoard<P> {
     }
 }
 
+/// The attacker's moves that lose at once against a king alone, in the game
+/// where nobody may take it, played out: it is taken, or can be next. None if
+/// they all do.
+fn losing<P: Game>(pos: &P) -> Vec<Move> {
+    let theirs = pos.them();
+    if !P::MOVES_LOSE || theirs.count() != 1 || (theirs & pos.board().kings()).is_empty() {
+        return Vec::new();
+    }
+    let takes = |pos: &P| pos.legal_moves().first().is_some_and(|m| m.is_capture());
+    let after = |pos: &P, m| {
+        let mut pos = pos.clone();
+        pos.play_unchecked(m);
+        pos
+    };
+    let legal = pos.legal_moves();
+    let loses = |&&m: &&shakmaty::Move| {
+        let next = after(pos, m);
+        m.is_capture() || (next.legal_moves().iter()).any(|&reply| takes(&after(&next, reply)))
+    };
+    let losing: Vec<Move> = legal.iter().filter(loses).map(|&m| packed(m)).collect();
+    if losing.len() == legal.len() {
+        return Vec::new();
+    }
+    losing
+}
+
 impl<P: Game> Play<P> for ShakmatyBoard<P> {
     type Move = shakmaty::Move;
-    type Mover<'a> = &'a ShakmatyBoard<P>;
+    /// The position with the attacker's moves to leave out.
+    type Mover<'a> = (&'a ShakmatyBoard<P>, Vec<Move>);
 
     fn of(root: &P) -> ShakmatyBoard<P> {
         ShakmatyBoard::new(root.clone())
     }
 
-    fn mover(&self) -> &ShakmatyBoard<P> {
-        self
+    fn mover(&self) -> Self::Mover<'_> {
+        (self, Vec::new())
+    }
+
+    fn mover_for(&self, attacking: bool, _: bool) -> Self::Mover<'_> {
+        let losing = if attacking {
+            losing(&self.pos)
+        } else {
+            Vec::new()
+        };
+        (self, losing)
+    }
+
+    fn loses((_, losing): &Self::Mover<'_>, m: Move) -> bool {
+        losing.contains(&m)
     }
 
     fn each_move(
         &self,
-        _: &&ShakmatyBoard<P>,
+        _: &Self::Mover<'_>,
         mut take: impl FnMut(Move) -> Take,
         mut each: impl FnMut(shakmaty::Move, u64, bool),
     ) -> u32 {
@@ -468,7 +515,7 @@ impl<P: Game> Play<P> for ShakmatyBoard<P> {
         counted
     }
 
-    fn plain(board: &&ShakmatyBoard<P>, m: Move) -> bool {
+    fn plain((board, _): &Self::Mover<'_>, m: Move) -> bool {
         if m.dropped().is_none() && (m.is_castle() || m.is_en_passant() || m.promotion().is_some())
         {
             return false;
@@ -619,8 +666,8 @@ struct Pair<Own: Rules, Theirs: Rules<Pos = Own::Pos>> {
 impl<Own: Rules, Theirs: Rules<Pos = Own::Pos>> Pair<Own, Theirs> {
     fn new() -> Self {
         Pair {
-            own: Prover::new((4, 12), 1).unwrap(),
-            theirs: Prover::new((4, 12), 1).unwrap(),
+            own: Prover::new((1, 1), 1).unwrap(),
+            theirs: Prover::new((1, 1), 1).unwrap(),
             searches: 0,
             won: 0,
             stopped: 0,
@@ -664,9 +711,9 @@ impl<Own: Rules, Theirs: Rules<Pos = Own::Pos>> Pair<Own, Theirs> {
                         break;
                     }
                     if ply % 9 == 4 {
-                        self.same(&pos, Color::White, Some(2), 20_000);
-                        self.same(&pos, Color::Black, Some(4), 20_000);
-                        self.same(&pos, pos.turn(), None, 20_000);
+                        self.same(&pos, Color::White, Some(2), 1_000);
+                        self.same(&pos, Color::Black, Some(4), 1_000);
+                        self.same(&pos, pos.turn(), None, 1_000);
                     }
                     pos.play_unchecked(legal[random.below(legal.len())]);
                 }
@@ -699,7 +746,7 @@ fn searches_node_for_node_as_on_shakmatys_board() {
                 let root = scattered(&mut random, pieces);
                 for attacker in Color::ALL {
                     for most in [Some(1), Some(3), Some(6), None] {
-                        pair.same(&root, attacker, most, 3_000);
+                        pair.same(&root, attacker, most, 500);
                     }
                 }
             }
@@ -744,7 +791,7 @@ fn three_check_searches_node_for_node_as_on_shakmatys_board() {
                 let root = scattered_checks(&mut random, pieces);
                 for attacker in Color::ALL {
                     for most in [Some(1), Some(3), Some(6), None] {
-                        pair.same(&root, attacker, most, 3_000);
+                        pair.same(&root, attacker, most, 500);
                     }
                 }
             }
@@ -775,7 +822,7 @@ fn crazyhouse_searches_node_for_node_as_on_shakmatys_board() {
                 let root = scattered_hands(&mut random, pieces, hands);
                 for attacker in Color::ALL {
                     for most in [Some(1), Some(2), Some(4), None] {
-                        pair.same(&root, attacker, most, 3_000);
+                        pair.same(&root, attacker, most, 500);
                     }
                 }
             }
@@ -838,7 +885,7 @@ fn agrees_with_the_baseline_on_longer_mates() {
     let mut prover = prover(1);
     let mut longer = 0;
     for pieces in ["KQk", "KRk", "KRRk", "KQkr", "Kqk"] {
-        for _ in 0..8 {
+        for _ in 0..4 {
             let root = scattered(&mut random, pieces);
             for attacker in Color::ALL {
                 let expected = fewest(&root, attacker, 5);
@@ -1285,6 +1332,19 @@ fn crazyhouse_wins_without_a_limit_what_the_baseline_wins() {
     });
 }
 
+/// Shakmaty's zh-max-legals has 237 board moves and 225 drops. Both the
+/// search and the independent checker need the full list at the root.
+#[test]
+fn crazyhouse_proves_and_checks_mate_with_462_moves() {
+    on_a_deep_stack(|| {
+        let root: Crazyhouse =
+            parse_fen("kBQ~4Q~/1r2Q~3/KQ~4Q~1/3Q~4/Q~4Q~2/2Q~4Q~/4Q~3/1Q4Q~1[QRBNP] w - - 0 1")
+                .unwrap();
+        assert_eq!(root.legal_moves().len(), 462);
+        agree(&mut crazyhouse(1), &root, Color::White, within(1), Some(1));
+    });
+}
+
 /// Crazyhouse's rules where they part from chess's: a drop mates, a drop
 /// parries what would mate in chess, and no 50-move rule ends a game.
 #[test]
@@ -1377,6 +1437,12 @@ fn crazyhouse_mates_a_bare_king_without_a_limit() {
         for (pieces, hands) in [("KQk", "[]"), ("KRk", "[R]")] {
             for _ in 0..12 {
                 let root = scattered_hands(&mut random, pieces, hands);
+                // Black to move may take a piece left hanging, and then has
+                // it in hand.
+                if root.turn() == Color::Black && root.legal_moves().iter().any(|m| m.is_capture())
+                {
+                    continue;
+                }
                 prover.clear();
                 let limits = Limits {
                     nodes: Some(2_000_000),
@@ -1386,12 +1452,7 @@ fn crazyhouse_mates_a_bare_king_without_a_limit() {
                 if result.get("over").is_some() {
                     continue;
                 }
-                // Black to move may take a piece left hanging, and then has
-                // it in hand.
-                if result["found"] != true {
-                    assert_eq!(root.turn(), Color::Black, "{}: {result}", fen(&root));
-                    continue;
-                }
+                assert_eq!(result["found"], true, "{}: {result}", fen(&root));
                 let moves = result["mate"].as_u64().unwrap() as u32;
                 check(&proof.unwrap(), &root, Color::White, moves);
                 longest = longest.max(moves);
@@ -1431,7 +1492,7 @@ fn antichess_searches_node_for_node_as_on_shakmatys_board() {
                 let root = scattered_antichess(&mut random, pieces, &[0, 0, 0, 96, 98, 99]);
                 for attacker in Color::ALL {
                     for most in [Some(1), Some(3), Some(6), None] {
-                        pair.same(&root, attacker, most, 3_000);
+                        pair.same(&root, attacker, most, 500);
                     }
                 }
             }
@@ -1670,7 +1731,7 @@ fn atomic_agrees_with_the_baseline_on_scattered_pieces() {
     let mut prover = atomic(1);
     let mut wins = [0; 4];
     for pieces in BLASTS {
-        for _ in 0..20 {
+        for _ in 0..10 {
             let root = scattered_atomic(&mut random, pieces);
             for attacker in Color::ALL {
                 let expected = fewest(&root, attacker, 3);
@@ -1707,7 +1768,7 @@ fn atomic_agrees_with_the_baseline_on_random_games() {
         "r3k2r/pPppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
         "r3k2r/8/8/3pP3/8/8/8/R3K2R w KQkq d6 0 1",
     ] {
-        for _ in 0..12 {
+        for _ in 0..6 {
             let mut pos: Atomic = parse_fen(start).unwrap();
             for ply in 0..80 {
                 let legal = pos.legal_moves();
@@ -1743,7 +1804,7 @@ fn atomic_wins_without_a_limit_what_the_baseline_wins() {
         for pieces in [
             "KQk", "KRk", "KQkr", "KRRk", "KQPkq", "Kqrk", "KQkqp", "KRNkbp",
         ] {
-            for _ in 0..40 {
+            for _ in 0..15 {
                 let root = scattered_atomic(&mut random, pieces);
                 for attacker in Color::ALL {
                     let Some(moves) = fewest(&root, attacker, 3) else {

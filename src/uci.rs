@@ -32,15 +32,16 @@ use shakmaty::{Color, Move, Position as _, uci::UciMove};
 
 use provari::{
     STACK,
-    chess::move_to_uci,
+    board::Atom,
+    chess::{move_to_uci, position::Anti},
     dfpn::Dfpn,
-    tablebase::{self, Syzygy, Tablebase},
+    distances::Tabled,
+    tablebase::{Syzygy, Variant},
     variant, walk,
 };
 
-use super::{
-    Commanded, GAMES, Game, Options, cli_chess, parse, physical_mb, text, warn, with_defaults,
-};
+use super::{Commanded, GAMES, Game, Options, parse, physical_mb, text, warn, with_defaults};
+use crate::cli_tables::{Opened, with_syzygy, with_tables};
 
 /// A UCI game uses the same rules to validate a position and to search it.
 #[derive(Clone, Copy)]
@@ -123,13 +124,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if let Some(dir) = options.tablebases.as_deref() {
         match options.variant {
             "atomic" => {
-                Tablebase::open(dir).map_err(|e| format!("tablebases: {e}"))?;
+                Opened::<Atom>::open(Some(dir))?;
             }
             "chess" | "chess960" => {
                 Syzygy::<shakmaty::Chess>::open(dir).map_err(|e| format!("tablebases: {e}"))?;
             }
             "antichess" => {
-                cli_chess::antichess::open_tablebases(&options)?;
+                Opened::<Anti>::open(Some(dir))?;
             }
             other => return Err(format!("--tablebases is not for --variant {other}")),
         }
@@ -150,7 +151,6 @@ struct InputsKey {
     network: Option<PathBuf>,
     model: Option<PathBuf>,
     tablebases: Option<PathBuf>,
-    tablebase_memory: Option<usize>,
 }
 
 /// The engine between commands: its options, the position set up, and the
@@ -440,64 +440,41 @@ impl Engine {
             return;
         }
         let spec = Path::new(path);
-        let atomic_dirs = matching_dirs::<shakmaty::variant::Atomic>(spec, false);
-        let chess_dirs = matching_dirs::<shakmaty::Chess>(spec, false);
-        let antichess_dirs = matching_dirs::<shakmaty::variant::Antichess>(spec, true);
-
-        let atomic_tb = atomic_dirs.as_deref().map(Tablebase::open).transpose();
-        let chess_tb = chess_dirs
-            .as_deref()
-            .map(Syzygy::<shakmaty::Chess>::open)
-            .transpose();
-        let antichess_tb = antichess_dirs.as_ref().map(|dirs| {
-            let mut probe = self.options.clone();
-            probe.tablebases = Some(dirs.clone());
-            cli_chess::antichess::open_tablebases(&probe)
+        // What each game finds in the folders with its files, or what is wrong.
+        fn told<K: Tabled<Shakmaty: Variant>>(spec: &Path) -> Option<Result<String, String>> {
+            let opened = Opened::<K>::open(Some(&with_tables::<K>(spec)?));
+            Some(opened.map(|opened| opened.told().collect::<Vec<_>>().join(", ")))
+        }
+        let chess = with_syzygy::<shakmaty::Chess>(spec).map(|dirs| {
+            let tables = Syzygy::<shakmaty::Chess>::open(&dirs).map_err(|e| e.to_string())?;
+            Ok(format!("chess up to {} pieces", tables.max_pieces()))
         });
-
-        let mut summary = Vec::new();
-        let mut atomic_pieces = None;
-        if let Ok(Some(tb)) = atomic_tb {
-            summary.push(format!("atomic up to {} pieces", tb.max_pieces()));
-            atomic_pieces = Some(tb.max_pieces());
-        }
-        if let Ok(Some(tb)) = chess_tb {
-            summary.push(format!("chess up to {} pieces", tb.max_pieces()));
-        }
-        if let Some(Ok(opened)) = antichess_tb {
-            let pieces = opened
-                .syzygy
-                .map(|s| s.max_pieces())
-                .unwrap_or(0)
-                .max(if opened.dtw.is_some() { 4 } else { 0 });
-            if pieces > 0 {
-                summary.push(format!("antichess up to {pieces} pieces"));
+        let games = [told::<Atom>(spec), chess, told::<Anti>(spec)];
+        let (mut summary, mut wrong) = (Vec::new(), Vec::new());
+        for game in games.into_iter().flatten() {
+            match game {
+                Ok(told) => summary.push(told),
+                Err(error) => wrong.push(error),
             }
         }
-        if summary.is_empty() {
+        if summary.is_empty() && wrong.is_empty() {
             let error = match self.game().name {
                 "chess" | "chess960" => Syzygy::<shakmaty::Chess>::open(spec)
                     .err()
                     .map(|e| e.to_string()),
-                "antichess" => {
-                    let mut probe = self.options.clone();
-                    probe.tablebases = Some(spec.to_path_buf());
-                    cli_chess::antichess::open_tablebases(&probe).err()
-                }
-                _ => Tablebase::open(spec).err().map(|e| e.to_string()),
-            }
-            .unwrap_or_else(|| format!("{path}: no Syzygy tablebases found"));
+                "antichess" => Opened::<Anti>::open(Some(spec)).err(),
+                _ => Opened::<Atom>::open(Some(spec)).err(),
+            };
+            wrong.push(error.unwrap_or_else(|| format!("{path}: no tablebases found")));
+        }
+        for error in wrong {
             self.say(&format!("tablebases: {error}"));
+        }
+        if summary.is_empty() {
             return;
         }
         self.options.tablebases = Some(spec.to_path_buf());
-        if summary.len() == 1
-            && let Some(pieces) = atomic_pieces
-        {
-            self.say(&format!("tablebases of up to {pieces} pieces"));
-        } else {
-            self.say(&format!("tablebases: {}", summary.join(", ")));
-        }
+        self.say(&format!("tablebases: {}", summary.join(", ")));
     }
 
     /// Look up only this game's files. A cache hit needs neither a table
@@ -516,7 +493,6 @@ impl Engine {
             network: own.network.clone(),
             model: own.model.clone(),
             tablebases: own.tablebases.clone(),
-            tablebase_memory: own.tablebase_memory,
         };
         if let Some((cached_key, cached_inputs)) = &self.cached
             && *cached_key == key
@@ -528,9 +504,9 @@ impl Engine {
             warn(&message);
         }
         own.tablebases = own.tablebases.as_deref().and_then(|spec| match G::NAME {
-            "atomic" => matching_dirs::<shakmaty::variant::Atomic>(spec, false),
-            "chess" | "chess960" => matching_dirs::<shakmaty::Chess>(spec, false),
-            "antichess" => matching_dirs::<shakmaty::variant::Antichess>(spec, true),
+            "atomic" => with_tables::<Atom>(spec),
+            "chess" | "chess960" => with_syzygy::<shakmaty::Chess>(spec),
+            "antichess" => with_tables::<Anti>(spec),
             _ => None,
         });
         let inputs = Arc::new(G::open(&own)?);
@@ -570,9 +546,6 @@ impl Engine {
         options.variant = G::NAME;
         // The GUI's settings persist across games. Only apply them to games
         // with tables, and always play wins out under `go mate`.
-        if !G::AIDED {
-            options.tablebase_memory = None;
-        }
         if !G::TABLEBASES {
             options.tablebases = None;
             options.tablebase_playout = None;
@@ -650,37 +623,6 @@ impl Engine {
             let _ = running.thread.join();
         }
     }
-}
-
-/// Filters a `PATH`-separated list of directories to those containing Syzygy
-/// tablebase files for `S` (and, when `dtw` is true, Tolius `.an0` folders).
-fn matching_dirs<S: tablebase::Variant>(spec: &Path, dtw: bool) -> Option<PathBuf> {
-    let mut kept = Vec::new();
-    for dir in std::env::split_paths(spec) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let ok = tablebase::dir_has_files::<S>(&dir).unwrap_or(false) || (dtw && dir_has_an0(&dir));
-        if ok {
-            kept.push(dir);
-        }
-    }
-    (!kept.is_empty())
-        .then(|| std::env::join_paths(kept).ok())
-        .flatten()
-        .map(PathBuf::from)
-}
-
-fn dir_has_an0(dir: &Path) -> bool {
-    std::fs::read_dir(dir).ok().is_some_and(|entries| {
-        entries.flatten().any(|entry| {
-            entry
-                .path()
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("an0"))
-        })
-    })
 }
 
 /// What `go` asks for: times in milliseconds.
@@ -875,7 +817,7 @@ impl<G: Commanded> Job<G> {
         let mut best = report.win(&search, length);
         if self.options.shorten {
             let start = best.as_ref().map_or(length, |win| win.moves).min(length);
-            let shortening = search.shorten(root, start, |search, length| {
+            let shortening = search.shorten(root, start, search.nodes, |search, length| {
                 if let Ok(win) = report.describe(search, length)
                     && best.as_ref().is_none_or(|best| win.moves < best.moves)
                 {
@@ -1091,11 +1033,7 @@ mod tests {
     const SHORTENS: &str = "r1b1kb1r/pp1p1qp1/2n1p3/1B3P1p/3PP3/2P5/PP4PP/R2QK2R w KQkq - 0 1";
 
     fn inputs() -> Inputs {
-        Inputs {
-            tablebase: None,
-            network: None,
-            model: None,
-        }
+        Inputs::default()
     }
 
     /// An engine guided by the hand-crafted evaluation, 16 MB a search, and
@@ -1726,7 +1664,8 @@ mod tests {
             inputs
                 .downcast_ref::<Inputs>()
                 .unwrap()
-                .tablebase
+                .tables
+                .syzygy
                 .as_ref()
                 .unwrap()
                 .max_pieces(),
@@ -1741,7 +1680,8 @@ mod tests {
         assert!(engine.command("go nodes 1"));
         engine.finish();
         let (_, inputs) = engine.cached.as_ref().unwrap();
-        assert!(inputs.downcast_ref::<Inputs>().unwrap().tablebase.is_none());
+        let tables = &inputs.downcast_ref::<Inputs>().unwrap().tables;
+        assert!(tables.syzygy.is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 

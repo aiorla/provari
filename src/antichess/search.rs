@@ -21,13 +21,12 @@ use shakmaty::{CastlingMode, Color, EnPassantMode, FromSetup, Position, variant:
 use crate::antichess::aid::{Guide, PIECE_COUNTS};
 use crate::antichess::rules;
 use crate::antichess::syzygy::Syzygy;
-use crate::antichess::tablebases::{self, Tablebases};
-use crate::chess::format::Written;
+use crate::chess::format::{Verdicts, Written, from_search_as};
+use crate::chess::position::{Anti, Position as Board};
 use crate::dfpn::Dfpn as Search;
+use crate::distances::Tablebases;
 use crate::proofs::Proof;
 use crate::variant::Antichess as AntichessRules;
-
-pub use crate::antichess::aid::{Settled, settle};
 
 /// The most White moves a proof may need: what its 10 bits hold.
 pub const MOST_NEED: u32 = (1 << 10) - 1;
@@ -105,15 +104,10 @@ impl Dfpn {
         self.search.set_seed(seed);
     }
 
-    /// Settles later searches' positions of four pieces or fewer from
-    /// tolius's tables where they can (`settle`).
-    pub fn set_tablebases(&mut self, tables: Tablebases) {
+    /// Settles later searches' positions from tables of distances to a win
+    /// where they can (`settle`).
+    pub fn set_tablebases(&mut self, tables: Tablebases<Anti>) {
         self.search.aid().set_tablebases(tables);
-    }
-
-    /// The tables the search reads, if any.
-    pub fn tablebases(&self) -> Option<Tablebases> {
-        self.search.aid_kept().tablebases()
     }
 
     /// Refutes newly expanded quiet positions using Lichess's Antichess Syzygy
@@ -273,12 +267,8 @@ pub fn search(
     if dfpn.threads > 1 {
         result["threads"] = json!(dfpn.threads);
     }
-    if dfpn.tablebases().is_some() || dfpn.syzygy().is_some() {
+    if dfpn.search.aid_kept().has_tables() {
         result["tablebase_hits"] = json!(dfpn.tablebase_hits() - hits);
-    }
-    if let Some(tables) = dfpn.tablebases() {
-        // For the whole process, over its searches so far.
-        result["tablebase_memory_mb"] = json!(tables.kept() >> 20);
     }
     let mut written = None;
     match outcome {
@@ -317,14 +307,11 @@ pub fn search(
     (result, written)
 }
 
-/// The proof that White, to move in `root`, wins within `most` moves, as the
-/// search left it in its proofs and with its tables, in the format every
-/// game shares (`chess::format`, `.pvr`): from the highest counter the
-/// root's proof holds at, the tables' quickest win where they give one
-/// (`tablebases::quickest`), otherwise each position's shortest proof at its
-/// counter.
+/// The proof that White, to move in `root`, wins within `most` moves, in the
+/// format every game shares (`chess::format::from_search`), from the highest
+/// counter the root's proof holds at. It is of version 2, whose walk
+/// `antichess::format` reads.
 pub fn write(search: &Dfpn, root: &Antichess, most: u32) -> Result<Written, String> {
-    let tables = search.tablebases();
     let counter = root.halfmoves();
     let (top, need) = match search.proof(rules::key(root), counter, most) {
         Some(proof) if proof.limit > counter && proof.limit <= rules::LAST_COUNTER => {
@@ -334,35 +321,10 @@ pub fn write(search: &Dfpn, root: &Antichess, most: u32) -> Result<Written, Stri
         // A root already won needs no proof, and the search keeps none.
         None => (root.clone(), 0),
     };
-    let mut answers = std::collections::HashMap::new();
-    let shared_answers = search.search.aid_kept().answers();
     let syzygy = search.syzygy().filter(|_| search.tablebase_wins());
-    let decides = |pos: &crate::chess::position::Position<crate::chess::position::Anti>| {
-        syzygy?.proof_verdict_pos(pos)
-    };
-    let tb_leaves: Option<crate::chess::format::AntiTables<'_>> =
-        syzygy.is_some().then_some(&decides);
-    crate::chess::format::write_antichess(
-        &top,
-        Color::White,
-        need,
-        tb_leaves,
-        |pos, key, budget, ordered| {
-            if let Some(tables) = tables
-                && let Some(m) = tablebases::quickest_pos(
-                    tables,
-                    shared_answers,
-                    &mut answers,
-                    pos,
-                    budget,
-                    ordered,
-                )
-            {
-                return Some(m);
-            }
-            search.proof(key, pos.halfmoves(), MOST_NEED)?.m
-        },
-    )
+    let decides = |pos: &Board<Anti>| syzygy?.proof_verdict_pos(pos);
+    let tables: Option<Verdicts<'_, Anti>> = syzygy.is_some().then_some(&decides);
+    from_search_as(2, &search.search, &top, need, tables)
 }
 
 /// The same position at another 50-move counter.
@@ -399,10 +361,20 @@ pub fn search_next(
 
 #[cfg(test)]
 mod tests {
-    use super::{Dfpn, Limits, Outcome, root, search};
+    use shakmaty::Color;
+
+    use super::{AntichessRules, Dfpn, Limits, Outcome, Search, root, search};
 
     /// After 1. e3 d6, which White wins in 14 moves and not in 8.
     const D6: &str = "rnbqkbnr/ppp1pppp/3p4/8/8/4P3/PPPP1PPP/RNBQKBNR w - - 0 2";
+
+    /// The table and the proofs each get the memory asked for them.
+    #[test]
+    fn takes_the_memory_it_is_given() {
+        let own = Dfpn::new(2, 4);
+        let engine = Search::<AntichessRules>::for_rules(Color::White, (2, 4), 1).unwrap();
+        assert_eq!(own.search.geometry(), engine.geometry());
+    }
 
     #[test]
     fn counts_expansions_with_extra_material() {
@@ -451,8 +423,8 @@ mod tests {
         let bytes = crate::antichess::network::tests::file();
         let network: &'static Guide = Box::leak(Box::new(Guide::from_bytes(&bytes).unwrap()));
         assert!(matches!(network, Guide::Varifish(_)));
-        let chess = crate::nnue::tests::file_of::<crate::chess::position::Standard>();
-        assert!(Guide::from_bytes(&chess).is_err());
+        let chess = crate::nnue::tests::start_of::<crate::chess::position::Standard>();
+        assert!(Guide::from_bytes(&chess).is_err_and(|error| error.contains("Antichess")));
         let pos = root(D6).unwrap();
         let mut plain = Dfpn::with_threads(4, 12, 1);
         let (unguided, _) = search(&mut plain, &pos, 14, Limits::default());
@@ -467,6 +439,15 @@ mod tests {
             assert_eq!(line["valid"], true, "{threads} threads: {line}");
             if threads == 1 {
                 assert_ne!(result["nodes"], unguided["nodes"]);
+                // The engine by itself, with the same network guiding from
+                // the same move on, searches the same nodes.
+                let mut engine =
+                    Search::<AntichessRules>::for_rules(Color::White, (4, 12), 1).unwrap();
+                engine.aid().set_network(network);
+                engine.aid().set_guide_from(1);
+                engine.set_most(14);
+                assert!(engine.solve(&pos).is_some());
+                assert_eq!(result["nodes"], engine.nodes);
                 let mut seeded = Dfpn::with_threads(4, 12, 1);
                 seeded.set_network(network);
                 seeded.set_guide_from(1);

@@ -403,7 +403,6 @@ impl<'a, K: Evaluated> Guided<'a, K> {
 impl<K: Evaluated, R: Rules<Board = Position<K>, Aid = Networked<K>>> Aid<R> for Networked<K> {
     type Shared<'a> = NetworkedShared<'a, K>;
     type State<'a> = Guided<'a, K>;
-    type Memo = ();
     const STEPS: bool = true;
     const STARTS: bool = K::SYZYGY;
     const SETTLES: bool = K::SYZYGY;
@@ -822,35 +821,35 @@ mod tests {
     use crate::nnue::{self, Evaluated};
     use crate::variant;
 
-    /// A game's search with its network finds, within four moves, the wins
-    /// the plain search finds, through other nodes, on one thread and on
-    /// two; a non-zero seed perturbs the guided path without changing what is
-    /// won; and in a build that asserts, each first layer it carried down its
-    /// line is the position's own (`Frames::value`).
-    fn guides<G: Networks>(fens: &[&str])
+    /// A game's search with its network finds, within the moves given for
+    /// each position, the wins the plain search finds, through other nodes,
+    /// on one thread and on two; a non-zero seed perturbs the guided path
+    /// without changing what is won; and in a build that asserts, each first
+    /// layer it carried down its line is the position's own (`Frames::value`).
+    fn guides<G: Networks>(positions: &[(u32, &str)])
     where
         G::Pos: FromSetup,
     {
         let network = nnue::tests::whole::<<G::Kind as Evaluated>::Net>();
         let mut guides = false;
         let mut seeded = false;
-        for fen in fens {
+        for &(most, fen) in positions {
             let root: G::Pos = parse_fen_as(fen, G::CHESS960).unwrap();
             let make = |threads| {
                 let mut search = Dfpn::<G>::for_rules(Color::White, (16, 8), threads).unwrap();
-                search.set_bound(Some(4));
+                search.set_bound(Some(most));
                 search
             };
             let mut plain = make(1);
             let found = plain.solve(&root).is_some();
             for threads in [1, 2] {
                 let mut guided = make(threads);
-                guided.aid().set_network(&network);
+                guided.aid().set_network(network);
                 assert_eq!(guided.solve(&root).is_some(), found, "{fen} {threads}");
                 if threads == 1 {
                     guides |= guided.nodes != plain.nodes;
                     let mut with_seed = make(1);
-                    with_seed.aid().set_network(&network);
+                    with_seed.aid().set_network(network);
                     with_seed.set_seed(1);
                     assert_eq!(with_seed.solve(&root).is_some(), found, "{fen} seed=1");
                     seeded |= with_seed.nodes != guided.nodes;
@@ -864,38 +863,44 @@ mod tests {
     #[test]
     fn a_network_guides_chess_without_changing_what_is_won() {
         guides::<variant::Chess>(&[
-            "8/8/8/3k4/8/8/8/R3K3 w - - 0 1",
-            "r5rk/5p1p/5R2/4B3/8/8/7P/7K w - - 0 1",
-            "kbK5/pp6/1P6/8/8/8/8/R7 w - - 0 1",
-            "2r3k1/5ppp/8/8/3N4/8/5PPP/3RR1K1 w - - 0 1",
+            (4, "8/8/8/3k4/8/8/8/R3K3 w - - 0 1"),
+            (4, "r5rk/5p1p/5R2/4B3/8/8/7P/7K w - - 0 1"),
+            (4, "kbK5/pp6/1P6/8/8/8/8/R7 w - - 0 1"),
+            (3, "2r3k1/5ppp/8/8/3N4/8/5PPP/3RR1K1 w - - 0 1"),
         ]);
     }
 
     #[test]
     fn a_network_guides_chess960_sharing_chess_network() {
         guides::<variant::Chess960>(&[
-            "2rkr3/2p1p3/8/8/8/8/8/RK6 w A - 0 1",
-            "r5rk/5p1p/5R2/4B3/8/8/7P/7K w - - 0 1",
-            "2r3k1/5ppp/8/8/3N4/8/5PPP/3RR1K1 w - - 0 1",
+            (4, "2rkr3/2p1p3/8/8/8/8/8/RK6 w A - 0 1"),
+            (4, "r5rk/5p1p/5R2/4B3/8/8/7P/1K1R4 w D - 0 1"),
+            (4, "1r3kr1/5p1p/8/8/8/8/5P1P/1R3KR1 w GBgb - 0 1"),
         ]);
     }
 
     #[test]
     fn a_network_guides_three_check_without_changing_what_is_won() {
         guides::<variant::ThreeCheck>(&[
-            "8/8/8/3k4/8/8/8/R3K3 w - - 3+3 0 1",
-            "r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 1+3 4 4",
-            "4k3/8/8/8/8/8/8/R3K2R w KQ - 2+3 0 1",
-            "6k1/5ppp/8/8/8/8/5PPP/3RR1K1 w - - 2+3 0 1",
+            (4, "8/8/8/3k4/8/8/8/R3K3 w - - 3+3 0 1"),
+            (
+                4,
+                "r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 1+3 4 4",
+            ),
+            (4, "4k3/8/8/8/8/8/8/R3K2R w KQ - 2+3 0 1"),
+            (4, "6k1/5ppp/8/8/8/8/5PPP/3RR1K1 w - - 2+3 0 1"),
         ]);
     }
 
     #[test]
     fn a_network_guides_crazyhouse_without_changing_what_is_won() {
         guides::<variant::Crazyhouse>(&[
-            "6k1/5ppp/8/8/8/8/8/4K3[QR] w - - 0 1",
-            "r5rk/5p1p/5R2/4B3/8/8/7P/7K[Nn] w - - 0 1",
-            "r4rk1/ppp2ppp/8/8/8/8/PPP2PPP/R4RK1[QRNNBPqrbbnp] w - - 0 20",
+            (4, "6k1/5ppp/8/8/8/8/8/4K3[QR] w - - 0 1"),
+            (3, "r5rk/5p1p/5R2/4B3/8/8/7P/7K[Nn] w - - 0 1"),
+            (
+                3,
+                "r4rk1/ppp2ppp/8/8/8/8/PPP2PPP/R4RK1[QRNNBPqrbbnp] w - - 0 20",
+            ),
         ]);
     }
 
@@ -905,10 +910,10 @@ mod tests {
         let root: shakmaty::Chess =
             parse_fen_as("r5rk/5p1p/5R2/4B3/8/8/7P/7K w - - 0 1", false).unwrap();
         let mut search = Dfpn::<variant::Chess>::for_rules(Color::White, (16, 8), 1).unwrap();
-        search.aid().set_network(&network);
+        search.aid().set_network(network);
         search.set_bound(Some(4));
         let first = search.solve(&root).expect("forced mate");
-        let short = search.shorten(&root, first, |_, _| {});
+        let short = search.shorten(&root, first, search.nodes, |_, _| {});
         assert!(short.shortest);
         assert!(short.length <= first);
         // Guidance resumes cleanly for a subsequent solve after shorten().
@@ -926,7 +931,7 @@ mod tests {
         let chess_pos: shakmaty::Chess =
             parse_fen_as("r5rk/5p1p/5R2/4B3/8/8/7P/7K w - - 0 1", false).unwrap();
         let mut chess_search = Dfpn::<variant::Chess>::for_rules(Color::White, (16, 8), 1).unwrap();
-        let chess_step = super::band(&mut chess_search, &chess_net, &Play::of(&chess_pos), true);
+        let chess_step = super::band(&mut chess_search, chess_net, &Play::of(&chess_pos), true);
         assert!(matches!(chess_step, GuideStep::Scale { .. }));
 
         let tc_net = nnue::tests::whole::<crate::chess::position::ThreeChecks>();
@@ -935,12 +940,12 @@ mod tests {
         let mut tc_search =
             Dfpn::<variant::ThreeCheck>::for_rules(Color::White, (16, 8), 1).unwrap();
         let tc_board = Play::of(&tc_pos);
-        let tc_step = super::band(&mut tc_search, &tc_net, &tc_board, true);
+        let tc_step = super::band(&mut tc_search, tc_net, &tc_board, true);
         assert!(matches!(tc_step, GuideStep::Band(_)));
         // Verify non-root Three-check uses SPREAD = 350.0, not CHESS_SPREAD.
         tc_search.var.aid.root_eval = Some(tc_search.var.aid.root_eval.unwrap() - 350);
         tc_search.path.push(0);
-        let GuideStep::Band(tc_off) = super::band(&mut tc_search, &tc_net, &tc_board, true) else {
+        let GuideStep::Band(tc_off) = super::band(&mut tc_search, tc_net, &tc_board, true) else {
             panic!("expected Band for Three-check");
         };
         let expected = 2.0 / (1.0 + (-1.0f32).exp());
@@ -950,7 +955,7 @@ mod tests {
         );
         tc_search.path.pop();
         tc_search.clear();
-        tc_search.aid().set_network(&tc_net);
+        tc_search.aid().set_network(tc_net);
         tc_search.set_limit(512);
         assert_eq!(tc_search.solve(&tc_pos), Some(3));
 
@@ -963,11 +968,11 @@ mod tests {
         let mut zh_search =
             Dfpn::<variant::Crazyhouse>::for_rules(Color::White, (16, 8), 1).unwrap();
         let zh_board = Play::of(&zh_pos);
-        let zh_step = super::band(&mut zh_search, &zh_net, &zh_board, true);
+        let zh_step = super::band(&mut zh_search, zh_net, &zh_board, true);
         assert!(matches!(zh_step, GuideStep::Band(_)));
         zh_search.var.aid.root_eval = Some(zh_search.var.aid.root_eval.unwrap() - 350);
         zh_search.path.push(0);
-        let GuideStep::Band(zh_off) = super::band(&mut zh_search, &zh_net, &zh_board, true) else {
+        let GuideStep::Band(zh_off) = super::band(&mut zh_search, zh_net, &zh_board, true) else {
             panic!("expected Band for Crazyhouse");
         };
         assert!(
@@ -976,7 +981,7 @@ mod tests {
         );
         zh_search.path.pop();
         zh_search.clear();
-        zh_search.aid().set_network(&zh_net);
+        zh_search.aid().set_network(zh_net);
         zh_search.set_limit(2048);
         assert!(zh_search.solve(&zh_pos).is_some());
     }
@@ -991,7 +996,8 @@ mod tests {
         use crate::chess::position::Standard;
 
         let first = nnue::tests::whole::<Standard>();
-        let mut second = nnue::tests::whole::<Standard>();
+        let file = nnue::tests::file_of::<Standard>();
+        let mut second = nnue::Network::<Standard, WHOLE>::from_bytes(&file).unwrap();
         second.shift_biases(16);
 
         let root_pos: shakmaty::Chess =
@@ -1006,12 +1012,12 @@ mod tests {
         assert_ne!(first_expected, second_expected);
 
         let mut search = Dfpn::<variant::Chess>::for_rules(Color::White, (16, 8), 1).unwrap();
-        search.aid().set_network(&first);
+        search.aid().set_network(first);
         search.aid().frames.enter(0);
-        let _ = search.aid().frames.value(&first, 0, &root_board);
+        let _ = search.aid().frames.value(first, 0, &root_board);
         search.aid().frames.enter(1);
         assert_eq!(
-            search.aid().frames.value(&first, 1, &child_board),
+            search.aid().frames.value(first, 1, &child_board),
             first_expected
         );
 

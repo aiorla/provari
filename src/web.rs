@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 use shakmaty::variant::{Antichess, Atomic, Crazyhouse, ThreeCheck};
 use shakmaty::{Chess, Color, Position};
 
-use crate::chess::format::Header;
+use crate::chess::format::{Header, Proved};
 use crate::chess::search::over;
 use crate::chess::{Game, Networks, Rules, check, move_to_uci};
 use crate::clock::Instant;
@@ -343,7 +343,7 @@ untabled!(Chess, ThreeCheck, Crazyhouse, Antichess);
 
 /// A game's search as the browser runs it: made with what the worker has
 /// loaded for the game, and its proofs written in the game's format.
-trait Searched: Rules<Pos: Shown> {
+trait Searched: Proved<Pos: Shown> {
     /// Loads the network used by this game's search.
     fn load(inputs: &mut Inputs, bytes: &[u8]) -> Result<(), String>;
 
@@ -379,11 +379,10 @@ trait Searched: Rules<Pos: Shown> {
     fn written(
         search: &Dfpn<'_, Self>,
         root: &Self::Pos,
-        _attacker: Color,
         _tables: Option<&Tablebase>,
         length: u32,
     ) -> Result<(Header, Vec<u8>), String> {
-        let proof = crate::chess::format::from_search(search, root, length)?;
+        let proof = crate::chess::format::from_search(search, root, length, None)?;
         Ok((proof.header, proof.bytes))
     }
 }
@@ -419,15 +418,11 @@ impl Searched for variant::Atomic {
     fn written(
         search: &Dfpn<'_>,
         root: &Atomic,
-        attacker: Color,
         tables: Option<&Tablebase>,
         length: u32,
     ) -> Result<(Header, Vec<u8>), String> {
         let tables = tables.filter(|_| search.tablebase_wins());
-        let proof = format::write(root, attacker, length, tables, |pos| {
-            let board = crate::board::Position::of(pos);
-            search.proof_move(&board).map(|m| board.to_shakmaty(m))
-        })?;
+        let proof = format::from_search(search, root, length, tables, 1)?;
         Ok((proof.header, proof.bytes))
     }
 }
@@ -590,7 +585,6 @@ fn search<R: Searched>(
         let first_ms = started.elapsed().as_millis() as u64;
         let mut first = Handoff {
             root: root.clone(),
-            attacker,
             tables,
             handed: u32::MAX,
             length,
@@ -601,7 +595,8 @@ fn search<R: Searched>(
         let first_moves = first.handed;
         *handoff.borrow_mut() = Some(first);
         let mut mate_ms = first_ms;
-        let shortening = search.shorten(&root, length.min(first_moves), |_, length| {
+        let (start, won_at) = (length.min(first_moves), search.nodes);
+        let shortening = search.shorten(&root, start, won_at, |_, length| {
             mate_ms = started.elapsed().as_millis() as u64;
             if let Some(handoff) = handoff.borrow_mut().as_mut() {
                 handoff.length = length;
@@ -652,7 +647,7 @@ fn search<R: Searched>(
     }
     let mut file = None;
     if let Some(length) = found {
-        let (header, written) = R::written(&search, &root, attacker, tables, length)?;
+        let (header, written) = R::written(&search, &root, tables, length)?;
         result["mate"] = json!(header.moves);
         result["proof_moves"] = json!(header.positions);
         file = Some(written);
@@ -677,7 +672,6 @@ fn hand(file: &[u8]) {
 /// (`Dfpn::set_progress_hook`); one still waiting goes with the reply.
 struct Handoff<'a, R: Rules> {
     root: R::Pos,
-    attacker: Color,
     tables: Option<&'a Tablebase>,
     /// The shortest win handed, as written.
     handed: u32,
@@ -698,7 +692,7 @@ impl<R: Searched> Handoff<'_, R> {
     /// handed before; one whose walk fails still waits.
     fn hand(&mut self, search: &Dfpn<'_, R>) -> Result<(), String> {
         let began = Instant::now();
-        let written = R::written(search, &self.root, self.attacker, self.tables, self.length);
+        let written = R::written(search, &self.root, self.tables, self.length);
         self.walked += began.elapsed();
         let (header, file) = written?;
         if header.moves < self.handed {
@@ -748,18 +742,16 @@ trait Browse {
     ) -> Result<String, String>;
 }
 
-/// A proof of a game open for browsing, with its root, and whether the game
-/// is Chess960, whose FENs castle by its rule.
-struct Opened<P> {
-    root: P,
-    proof: lines::Proof<P>,
-    chess960: bool,
+/// A proof of a game open for browsing, with its root.
+struct Opened<G: Searched> {
+    root: G::Pos,
+    proof: lines::Proof<G::Kind>,
 }
 
-impl<P: Shown> Browse for Opened<P> {
+impl<G: Searched> Browse for Opened<G> {
     fn show(&mut self, fen: &str, tables: Option<&Tablebase>) -> Result<Value, String> {
-        let pos = P::read_as(fen, self.chess960)?;
-        shown(&pos, Some(&mut self.proof), tables, self.chess960)
+        let pos = G::Pos::read_as(fen, G::CHESS960)?;
+        shown::<G>(&pos, Some(&mut self.proof), tables)
     }
 
     fn pgn(
@@ -767,7 +759,7 @@ impl<P: Shown> Browse for Opened<P> {
         tables: Option<&Tablebase>,
         report: &mut dyn FnMut(u64),
     ) -> Result<String, String> {
-        self.proof.pgn(&self.root, &P::tables(tables), report)
+        self.proof.pgn(&self.root, &G::Pos::tables(tables), report)
     }
 }
 
@@ -789,7 +781,7 @@ pub unsafe extern "C" fn open_proof(ptr: *mut u8, len: usize) -> u64 {
         let tables = state.inputs.tables.as_ref();
         let (reply, opened) = with_game!(
             header.variant,
-            G => opened::<<G as Rules>::Pos>(&header, &indices, tables, G::CHESS960),
+            G => opened::<G>(&header, &indices, tables),
             other => Err(format!("a proof of {other}, which provari does not read"))
         )?;
         state.open = Some(opened);
@@ -798,14 +790,13 @@ pub unsafe extern "C" fn open_proof(ptr: *mut u8, len: usize) -> u64 {
 }
 
 /// A proof of a game opened for browsing, and what `open_proof` replies.
-fn opened<P: Shown>(
+fn opened<G: Searched>(
     header: &Header,
     indices: &[u32],
     tables: Option<&Tablebase>,
-    chess960: bool,
 ) -> Result<(Value, Box<dyn Browse>), String> {
-    let tables = P::tables(tables);
-    let (root, mut proof) = lines::of::<P>(header, indices, &tables)?;
+    let tables = G::Pos::tables(tables);
+    let (root, mut proof) = lines::of::<G::Kind>(header, indices, &tables)?;
     let attacker = proof.attacker();
     let (longest, _) = proof.longest_line(&root, &tables)?;
     let reply = json!({
@@ -815,16 +806,9 @@ fn opened<P: Shown>(
         "mate": header.moves,
         "positions": header.positions,
         "tablebases": header.tablebases,
-        "longest": longest.into_iter().map(|m| move_to_uci(m, chess960)).collect::<Vec<_>>(),
+        "longest": longest.into_iter().map(|m| move_to_uci(m, G::CHESS960)).collect::<Vec<_>>(),
     });
-    Ok((
-        reply,
-        Box::new(Opened {
-            root,
-            proof,
-            chess960,
-        }),
-    ))
+    Ok((reply, Box::new(Opened::<G> { root, proof })))
 }
 
 /// Closes the proof open for browsing.
@@ -859,7 +843,7 @@ pub unsafe extern "C" fn show_position(ptr: *mut u8, len: usize) -> u64 {
             game(&request)?,
             G => {
                 let pos = <G as Rules>::Pos::read_as(fen, G::CHESS960)?;
-                shown(&pos, None, tables, G::CHESS960)
+                shown::<G>(&pos, None, tables)
             },
             other => Err(format!("provari does not play {other}"))
         )
@@ -867,14 +851,13 @@ pub unsafe extern "C" fn show_position(ptr: *mut u8, len: usize) -> u64 {
 }
 
 /// A position as `show_position` replies, with what the proof open gives.
-fn shown<P: Shown>(
-    pos: &P,
-    mut proof: Option<&mut lines::Proof<P>>,
+fn shown<G: Searched>(
+    pos: &G::Pos,
+    mut proof: Option<&mut lines::Proof<G::Kind>>,
     tables: Option<&Tablebase>,
-    chess960: bool,
 ) -> Result<Value, String> {
-    let verdicts = P::tables(tables);
-    let mut value = |pos: &P| {
+    let verdicts = G::Pos::tables(tables);
+    let mut value = |pos: &G::Pos| {
         proof
             .as_deref_mut()
             .and_then(|proof| proof.value(pos, &verdicts))
@@ -887,7 +870,7 @@ fn shown<P: Shown>(
             let mut next = pos.clone();
             next.play_unchecked(m);
             moves.push(json!({
-                "uci": move_to_uci(m, chess960),
+                "uci": move_to_uci(m, G::CHESS960),
                 "fen": crate::chess::fen(&next),
                 "value": value(&next),
                 "ends": ending(&next).0.is_some(),
@@ -905,10 +888,10 @@ fn shown<P: Shown>(
     if let (Some(_), Some(proof), None) = (here, proof, outcome) {
         if pos.turn() == proof.attacker() {
             match proof.proof_move(pos, &verdicts)? {
-                Some(m) => reply["proof_move"] = json!(move_to_uci(m, chess960)),
+                Some(m) => reply["proof_move"] = json!(move_to_uci(m, G::CHESS960)),
                 None => reply["tablebase"] = json!(true),
             }
-        } else if P::lost(pos, tables) {
+        } else if G::Pos::lost(pos, tables) {
             reply["tablebase"] = json!(true);
         }
     }

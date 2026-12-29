@@ -926,7 +926,7 @@ pub(crate) mod tests {
     use shakmaty::variant::Antichess;
 
     use super::*;
-    use crate::nnue::tests::walks;
+    use crate::nnue::tests::{Evaluations, walks};
 
     /// A network of generated weights in varifish's format for Antichess.
     pub(crate) fn file() -> Vec<u8> {
@@ -1006,7 +1006,7 @@ pub(crate) mod tests {
             let pos: Antichess = crate::chess::parse_fen(fen).unwrap();
             assert_eq!(evaluate(&pos), value, "{fen}");
         }
-        let (mut hash, mut positions) = (0xcbf2_9ce4_8422_2325u64, 0);
+        let mut evaluations = Evaluations::new();
         let mut scratch = network.empty_accumulator();
         let mut transformed = Transformed::default();
         walks(STARTS, |before: &Antichess, pos: &Antichess| {
@@ -1036,18 +1036,14 @@ pub(crate) mod tests {
             );
             let layer = network.layer_for(&updated, pos.turn()).values;
             assert_eq!(transformed.values, layer);
-            let layer: String = layer.iter().map(|value| format!("{value:02x}")).collect();
-            for byte in format!("{value} {layer}\n").bytes() {
-                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            positions += 1;
+            evaluations.add(value, &layer);
         });
-        assert_eq!((positions, hash), ALL);
+        assert_eq!((evaluations.0, evaluations.1), ALL);
         assert!(
             crate::nnue::Network::<crate::chess::position::Standard, 1024>::from_bytes(&bytes)
                 .is_err()
         );
-        let chess = crate::nnue::tests::file_of::<crate::chess::position::Standard>();
+        let chess = crate::nnue::tests::start_of::<crate::chess::position::Standard>();
         assert!(Network::from_bytes(&chess).is_err_and(|error| error.contains("Antichess")));
     }
 

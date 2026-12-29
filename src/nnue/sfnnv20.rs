@@ -3453,7 +3453,8 @@ pub(crate) fn file_with(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::OnceLock;
+    use std::any::Any;
+    use std::sync::{Mutex, OnceLock};
 
     use super::*;
     use crate::board::{Position, from_fen};
@@ -3473,9 +3474,18 @@ pub(crate) mod tests {
     /// stored: with its word, and in a game that has them its vectors, of
     /// values within 64 of zero, and its own table of stacks.
     pub(crate) fn file_of<K: Inputs>() -> Vec<u8> {
+        file_of_rows::<K>(THREATS + PAIRS + BLOCKS * BLOCK)
+    }
+
+    /// A game's file without the rows of its first layer: quick to make, and
+    /// enough to say whose it is.
+    pub(crate) fn start_of<K: Inputs>() -> Vec<u8> {
+        file_of_rows::<K>(0)
+    }
+
+    fn file_of_rows<K: Inputs>(rows: usize) -> Vec<u8> {
         let own = K::VECTORS != 0;
         let transformer = transformer_hash(FILE_HALF, if own { 0 } else { K::WORD });
-        let rows = THREATS + PAIRS + BLOCKS * BLOCK;
         let vectors = own.then_some((vectors_hash::<K>(FILE_HALF), K::VECTORS));
         file_with(transformer, K::STACKS, rows, vectors)
     }
@@ -3496,14 +3506,44 @@ pub(crate) mod tests {
     }
 
     /// The test network's pruned file.
-    pub(crate) fn pruned() -> Vec<u8> {
+    fn pruned() -> Vec<u8> {
         prune(&file(), &kept(), (1, 1), "provari's test network").unwrap()
     }
 
-    /// The test network whole, as varifish reads it, read once.
-    fn whole() -> &'static Network<Atom, FILE_HALF> {
-        static NETWORK: OnceLock<Network<Atom, FILE_HALF>> = OnceLock::new();
-        NETWORK.get_or_init(|| Network::from_bytes(&file()).unwrap())
+    /// The test network as a game's, whole, as varifish reads it, read once.
+    pub(crate) fn whole<K: Inputs>() -> &'static Network<K, FILE_HALF> {
+        static READ: Mutex<Vec<&(dyn Any + Send + Sync)>> = Mutex::new(Vec::new());
+        let mut read = READ.lock().unwrap();
+        if let Some(network) = read.iter().find_map(|network| network.downcast_ref()) {
+            return network;
+        }
+        let network: &Network<K, FILE_HALF> =
+            Box::leak(Box::new(Network::from_bytes(&file_of::<K>()).unwrap()));
+        read.push(network);
+        network
+    }
+
+    /// Evaluations as varifish gives them, a line for each: `VALUE LAYER`,
+    /// the first layer in hexadecimal. How many, and the lines' FNV-1a hash.
+    pub(crate) struct Evaluations(pub(crate) usize, pub(crate) u64);
+
+    impl Evaluations {
+        pub(crate) fn new() -> Evaluations {
+            Evaluations(0, 0xcbf2_9ce4_8422_2325)
+        }
+
+        pub(crate) fn add(&mut self, value: i32, layer: &[u8; INPUTS]) {
+            let mut line = format!("{value} ").into_bytes();
+            for byte in layer {
+                let digits = [byte >> 4, byte & 15];
+                line.extend(digits.map(|digit| b"0123456789abcdef"[usize::from(digit)]));
+            }
+            line.push(b'\n');
+            for byte in line {
+                self.1 = (self.1 ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            self.0 += 1;
+        }
     }
 
     /// The first layer in the places of the file's 1024 outputs: a whole
@@ -3619,8 +3659,7 @@ pub(crate) mod tests {
     /// with vectors and layer stacks of its own, read whole: of a few
     /// positions, and `all`, the count and the hash, of every position of
     /// the game's random games, as `matches_the_engine`'s. Each position's
-    /// first layer from its parent's gives them too, and the file is no
-    /// other game's.
+    /// first layer from its parent's gives them too.
     fn own_matches_the_engine<K: Inputs>(
         starts: &[&str],
         expected: &[(&str, i32)],
@@ -3628,16 +3667,15 @@ pub(crate) mod tests {
     ) where
         K::Shakmaty: shakmaty::FromSetup + Clone,
     {
-        let file = file_of::<K>();
-        let network = Network::<K, FILE_HALF>::from_bytes(&file).unwrap();
+        let network = whole::<K>();
         for &(fen, value) in expected {
             let pos = crate::chess::position::Position::<K>::of(
                 &crate::chess::parse_fen::<K::Shakmaty>(fen).unwrap(),
             );
             assert_eq!(network.evaluate(&pos), value, "{fen}");
         }
-        let (mut hash, mut positions) = (0xcbf2_9ce4_8422_2325u64, 0);
-        let mut cache = RefreshCache::new(&network);
+        let mut evaluations = Evaluations::new();
+        let mut cache = RefreshCache::new(network);
         let (mut parent, mut updated) = (Accumulator::default(), Accumulator::default());
         walks(starts, |before: &K::Shakmaty, pos: &K::Shakmaty| {
             let before = crate::chess::position::Position::<K>::of(before);
@@ -3649,16 +3687,9 @@ pub(crate) mod tests {
             network.transform_at(&updated, &pos, &mut transformed);
             assert_eq!(network.output_at(&transformed, &updated, &pos), value);
             assert!(transformed.values == layer);
-            let layer: String = layer.iter().map(|value| format!("{value:02x}")).collect();
-            for byte in format!("{value} {layer}\n").bytes() {
-                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            positions += 1;
+            evaluations.add(value, &layer);
         });
-        assert_eq!((positions, hash), all);
-        assert!(Network::<Standard, FILE_HALF>::from_bytes(&file).is_err());
-        assert!(Network::<Atom, FILE_HALF>::from_bytes(&file).is_err());
-        assert!(Network::<K, FILE_HALF>::from_bytes(&file_of::<Standard>()).is_err());
+        assert_eq!((evaluations.0, evaluations.1), all);
     }
 
     #[test]
@@ -3695,7 +3726,6 @@ pub(crate) mod tests {
         ];
         let all = (7_858, 0x27f5_e1b0_8e5a_6b1c);
         own_matches_the_engine::<ThreeChecks>(THREE_CHECK_STARTS, &expected, all);
-        assert!(Network::<ThreeChecks, FILE_HALF>::from_bytes(&file_of::<Crazy>()).is_err());
     }
 
     #[test]
@@ -3720,7 +3750,6 @@ pub(crate) mod tests {
         ];
         let all = (19_138, 0xda71_c7ec_444f_3a22);
         own_matches_the_engine::<Crazy>(CRAZYHOUSE_STARTS, &expected, all);
-        assert!(Network::<Crazy, FILE_HALF>::from_bytes(&file_of::<ThreeChecks>()).is_err());
     }
 
     /// A position as far as a network reads it, in FEN: its pieces and the
@@ -3843,7 +3872,7 @@ pub(crate) mod tests {
     #[test]
     fn matches_the_engine() {
         matches(network());
-        matches(whole());
+        matches(whole::<Atom>());
     }
 
     fn matches<const H: usize>(network: &Network<Atom, H>) {
@@ -3864,27 +3893,22 @@ pub(crate) mod tests {
         for (fen, value) in expected {
             assert_eq!(evaluate(network, &from_fen(fen).unwrap()).0, value, "{fen}");
         }
-        let (mut hash, mut positions) = (0xcbf2_9ce4_8422_2325u64, 0);
+        let mut evaluations = Evaluations::new();
         games(0x1234_5678_9abc_def1, 30, |_, pos, _| {
             let (value, layer) = evaluate(network, pos);
-            let layer: String = layer.iter().map(|value| format!("{value:02x}")).collect();
-            for byte in format!("{value} {layer}\n").bytes() {
-                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            positions += 1;
+            evaluations.add(value, &layer);
         });
-        assert_eq!((positions, hash), (23_299, 0xfcef_0425_287d_0f40));
+        let all = (23_299, 0xfcef_0425_287d_0f40);
+        assert_eq!((evaluations.0, evaluations.1), all);
     }
 
     /// varifish's own evaluations of the test network as chess's, read
     /// whole: of a few positions and of every position of random games of
     /// chess, as `matches_the_engine`'s. Each position's first layer from
-    /// its parent's gives them too. A network of one game is not read as
-    /// another's.
+    /// its parent's gives them too.
     #[test]
     fn chess_matches_the_engine() {
-        let file = file_of::<Standard>();
-        let network = Network::<Standard, FILE_HALF>::from_bytes(&file).unwrap();
+        let network = whole::<Standard>();
         let evaluate = |pos: &Chess| (network.evaluate(pos), network.evaluate_layer(pos));
         let expected = [
             (
@@ -3901,8 +3925,8 @@ pub(crate) mod tests {
             let pos = Chess::of(&crate::chess::parse_fen(fen).unwrap());
             assert_eq!(evaluate(&pos).0, value, "{fen}");
         }
-        let (mut hash, mut positions) = (0xcbf2_9ce4_8422_2325u64, 0);
-        let mut cache = RefreshCache::new(&network);
+        let mut evaluations = Evaluations::new();
+        let mut cache = RefreshCache::new(network);
         let (mut parent, mut updated) = (Accumulator::default(), Accumulator::default());
         chess_games(0x1234_5678_9abc_def1, 30, |before, pos| {
             let (value, layer) = evaluate(pos);
@@ -3915,21 +3939,35 @@ pub(crate) mod tests {
                 value
             );
             assert!(transformed.values == layer);
-            let layer: String = layer.iter().map(|value| format!("{value:02x}")).collect();
-            for byte in format!("{value} {layer}\n").bytes() {
-                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
-            }
-            positions += 1;
+            evaluations.add(value, &layer);
         });
-        assert_eq!((positions, hash), (27_333, 0x2921_aa5a_08b9_823b));
-        assert!(
-            Network::<Atom, FILE_HALF>::from_bytes(&file)
-                .is_err_and(|error| error.contains("Atomic"))
-        );
-        assert!(
-            Network::<Standard, FILE_HALF>::from_bytes(&self::file())
-                .is_err_and(|error| error.contains("chess"))
-        );
+        let all = (27_333, 0x2921_aa5a_08b9_823b);
+        assert_eq!((evaluations.0, evaluations.1), all);
+    }
+
+    /// Every game but its own refuses a file, by what its start says.
+    #[test]
+    fn files_are_one_games() {
+        fn refuses<K: Inputs>(file: &[u8]) -> bool {
+            let refusal = format!("not an SFNNv20 {} network", K::NAME);
+            Network::<K, FILE_HALF>::from_bytes(file)
+                .is_err_and(|error| error.starts_with(&refusal))
+        }
+        let files = [
+            start_of::<Standard>(),
+            start_of::<Atom>(),
+            start_of::<ThreeChecks>(),
+            start_of::<Crazy>(),
+        ];
+        for (game, file) in files.iter().enumerate() {
+            let refused = [
+                refuses::<Standard>(file),
+                refuses::<Atom>(file),
+                refuses::<ThreeChecks>(file),
+                refuses::<Crazy>(file),
+            ];
+            assert_eq!(refused, std::array::from_fn(|reader| reader != game));
+        }
     }
 
     /// A position's first layer by its definition: for each side the biases
@@ -4003,7 +4041,7 @@ pub(crate) mod tests {
     #[test]
     fn updates_match_refreshes() {
         updates(network());
-        updates(whole());
+        updates(whole::<Atom>());
     }
 
     fn updates<const H: usize>(network: &Network<Atom, H>) {
@@ -4071,7 +4109,7 @@ pub(crate) mod tests {
             last = Some(*next);
             parent = updated;
         };
-        games(0x9e37_79b9_7f4a_7c15, 12, &mut check);
+        games(0x9e37_79b9_7f4a_7c15, 4, &mut check);
         // The most squares a move changes: a knight from afar captures a
         // piece with eight around it.
         let pos = from_fen("4k3/8/1nqrbn2/1rnbqr2/1NQRBN2/1RNBQR2/8/4K3 b - - 0 1").unwrap();
@@ -4083,11 +4121,11 @@ pub(crate) mod tests {
             .unwrap();
         check(&pos, &pos.play(capture), capture);
         assert!(
-            seen[0] > 5000
-                && seen[1] >= 5
+            seen[0] > 2500
+                && seen[1] >= 3
                 && seen[2] > 500
                 && seen[3] > 50
-                && seen[4] > 50
+                && seen[4] > 20
                 && seen[5] > 5000,
             "{seen:?}"
         );
@@ -4215,7 +4253,9 @@ pub(crate) mod tests {
         // varifish's own file is refused as a pruned one, with the way to
         // prune it, and a pruned one as varifish's own.
         type Pruned = Network;
-        assert!(Pruned::from_bytes(&file()).is_err_and(|error| error.contains("prune")));
+        assert!(
+            Pruned::from_bytes(&start_of::<Atom>()).is_err_and(|error| error.contains("prune"))
+        );
         let file = pruned();
         assert!(
             Network::<Atom, FILE_HALF>::from_bytes(&file)

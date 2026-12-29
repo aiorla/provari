@@ -1,8 +1,10 @@
 # The proof format
 
-Version 2, for every game provari proves wins in: chess, Chess960,
+Version 3, for every game provari proves wins in: chess, Chess960,
 Three-check, Crazyhouse, Antichess and Atomic, by Lichess's rules. Files in it
-end in `.pvr`. Version 1, Atomic's alone, is read no longer.
+end in `.pvr`. provari writes it from 0.10.0 on, and still reads and checks
+[version 2](#version-2), which earlier releases write. Version 1, Atomic's
+alone, is read no longer.
 
 A proof shows that one side, the attacker, can force a win from its root:
 the side to move, unless the header names the other side.
@@ -28,11 +30,8 @@ Proofs follow Lichess's rules for their game, with these conditions:
 - **The 50-move rule**: a position whose 50-move counter is past 99 must
   already be over. Crazyhouse has no 50-move rule: there every counter
   counts as 0.
-- **No repetition**: no line may repeat a position. Positions are compared
-  by their board, the side to move, the castling rights and the en passant
-  square, the last only when an en passant capture is legal, in Three-check
-  the checks each side has left to give, and in Crazyhouse the pieces in
-  hand and which pieces were promoted, but not by their counters.
+- **Repetition** needs no rule: a proof's lines [never repeat a
+  position](#why-a-proof-is-a-forced-win).
 - **Tablebases**, in standard chess, Chess960, Atomic and Antichess: if the
   header allows them (`tablebases > 0`), a position with at most that many
   pieces, its counter at 0 (as after a capture or pawn move) and without
@@ -47,8 +46,8 @@ by the defender's king exploding, in Three-check by the third check, and in
 Antichess when the attacker, to move, has no piece or no move left; or by
 the tablebases as above. It fails if the game ends otherwise (a stalemate,
 the attacker's king exploded, Lichess's draw on Antichess material that can
-no longer be taken), past the 50-move limit, by a repetition, or with no
-attacker move left to spend.
+no longer be taken), past the 50-move limit, or with no attacker move left to
+spend.
 
 ## The order of moves
 
@@ -78,10 +77,10 @@ frame holding the moves and nothing after it (`provari` writes the frame
 with zstd's checksum, so that a damaged file shows as damaged):
 
 ```json
-{"provari":2,"variant":"atomic","root":"FEN","tablebases":5,"moves":28,"positions":2361}
+{"provari":3,"variant":"atomic","root":"FEN","tablebases":5,"moves":28,"positions":2361}
 ```
 
-- `provari`: the format's version, 2.
+- `provari`: the format's version, 3.
 - `variant`: `chess`, `chess960`, `3check`, `crazyhouse`, `antichess` or
   `atomic`.
 - `root`: the position proven, in FEN; its 50-move counter counts, its move
@@ -95,56 +94,77 @@ with zstd's checksum, so that a damaged file shows as damaged):
   position whose verdict ends a line, whatever tables it had, so 0 where
   none does — including default mate mode without `--tablebase-wins`). A
   checker without the tables up to that many pieces cannot check the proof.
-- `moves`: the proof's length, the most attacker moves any line takes.
+- `moves`: the proof's length, as the walk counts it: no line takes more
+  attacker moves.
 - `positions`: the number of moves written.
 
-The header has exactly these fields, `attacker` only where it is needed, so
-that a proof has one header.
+The header has exactly these fields, `attacker` only where it is needed.
 The frame's content is the moves, each an unsigned LEB128 number in its
 shortest form: one byte for an index below 128, two above. It holds exactly
 `positions` numbers.
+
+## Images
+
+A position turned or mirrored on its board is won in the same way, wherever the
+rules treat both alike. The walk takes these **images** of a position as one:
+
+- with castling rights, the position alone;
+- otherwise, with a pawn on the board, or in Crazyhouse with a pawn in a hand
+  or a promoted piece on the board, the position and its mirror image, left for
+  right;
+- otherwise, all eight that turning and mirroring the board give.
+
+What stands on a square moves with it: the pieces, in Crazyhouse which of them
+were promoted, and the en passant square, which counts only when an en passant
+capture is legal. The side to move, in Three-check the checks each side has left
+to give, and in Crazyhouse the pieces in hand stay as they are. The 50-move
+counter is no part of a position here.
 
 ## The walk
 
 The checker walks the proof depth first from the root, with the header's
 `moves` attacker moves to spend, reading a move where it needs one; the
-writer writes them in the same order.
+writer writes them in the same order. For each position it tells the win's
+length in attacker moves and how far the win **holds**: the highest 50-move
+counter that the position could have and still be won by the same moves.
 
 ```text
 check(root):
-    if the attacker is to move: length = attacker(root, moves)
-    else length = defender(root, moves)
+    if the attacker is to move: (length, holds) = attacker(root, moves)
+    else (length, holds) = defender(root, moves)
     length is the header's moves, and every move written was read
 
 attacker(X, budget):                  # the attacker to move
-    if the attacker has won (Antichess): length 0
+    if the attacker has won (Antichess): (0, 100)
     X must not be over otherwise, and its counter at most 99
-    if X was proven before at a counter at least X's, with a length within
-        budget: the least such length
-    if the tablebases win X: length 0
-    budget must be 1 or more
-    if a move wins at once (the game ends in the attacker's win): length 1
-    if a check wins in two (below) within budget: its length
+    if wins of an image of X are recorded that hold at X's counter or further,
+        with a length within budget: the shortest of them, and of several the
+        one that holds furthest
+    if the tablebases win X: the win is (0, 0)
     else:
-        X's move is its only legal move, or else the next written index,
-        which must be below the number of X's legal moves
-        Y = X after its move
-        length = 1 + defender(Y, budget - 1)
-    record X as proven at X's counter with this length
+        budget must be 1 or more
+        if a move wins at once (the game ends in the attacker's win):
+            the win is (1, 99)
+        else if a check wins in two (below) within budget: the win it gives
+        else:
+            X's move is its only legal move, or else the next written index,
+            which must be below the number of X's legal moves
+            Y = X after its move
+            (length, holds) = defender(Y, budget - 1)
+            the win is (1 + length, through(Y, holds))
+    record the win
 
 defender(Y, budget):                  # the defender to move
-    if the attacker has won: length 0
+    if the attacker has won: (0, 99)
     Y must not be over otherwise, and its counter at most 99
-    if the tablebases lose Y: length 0
-    for each legal move of Y in square order, reaching X:
-        attacker(X, budget)
-    length = the most of these
-```
+    if the tablebases lose Y: (0, 0)
+    for each legal move of Y in square order, reaching Z:
+        (length, holds) = attacker(Z, budget)
+    the most of these lengths, and the least of 99 and every through(Z, holds)
 
-Along a line, every position walked must differ from every one before it
-(the repetition rule), but for the settled positions below, which end a
-line within two moves: a position can come back at most once inside one,
-and Lichess draws only a position met three times.
+through(P, holds):                    # as the position before P sees it
+    99 if P's counter is 0 (after a capture or a pawn's move), else holds - 1
+```
 
 **A check wins in two** when, taking the moves that give check in their
 order, the first one after which the position Y reached is not over, its
@@ -153,27 +173,43 @@ every defence reaches a position Z that is not over, its counter at most 99,
 and that the tablebases win, counting 0, or where a move wins at once,
 counting 1. The check's length is 1 plus the most its defences count. It
 counts only if that length is within the budget; if not, the next such
-check is tried.
+check is tried. The win holds up to through(Y, *h*), where *h* is the least of
+99 and through(Z, 99) for each Z where a move wins at once.
 
-A position proven at some counter is proven at any lower one: every line
-from it meets the same positions with counters no higher, and tablebase
-verdicts only count at a counter of 0, after a capture or pawn move, as
-before. The budget makes the walk end: a position's length only falls along
-its line, so no proof can lean on itself.
+`provari check` reports how far the root's win holds as `highest_counter`, at
+most 99 and none for Crazyhouse: the root is won within `moves` moves at any
+50-move counter up to that. The file is a proof for the counter in its root
+alone, as at another one the walk can need other moves written.
 
-**Counter**: the 50-move counter up to which the root's proof holds, which
-`provari check` reports, none for Crazyhouse. Only the positions before a
-line's first capture or pawn move take their counters from the root's, and
-none of them can equal a position after one, so with the root at any
-counter from its own up to that one, the walk reads the same moves and
-settles the same positions the same way. An attacker position the attacker
-has won allows 99, one won by the tablebases 0, one with a move that wins
-at once 99, and any other what its move or its check that wins in two
-allows; a defender position the attacker has won allows 99, one lost by the
-tablebases 0, and any other the least that its moves allow. A capture or
-pawn move allows 99, and any other move one less than the position it
-reaches. A position proven earlier
-keeps what it was proven with.
+## Why a proof is a forced win
+
+After the walk, give each attacker position at each 50-move counter a **value**:
+0 where the attacker has won or the tablebases win it, 1 where a move wins at
+once, and otherwise the length of the shortest win recorded for an image of it
+that holds at that counter or further. The attacker plays that win's move, turned
+as the position is. The win was counted from shorter ones of all the positions
+that the replies reach, which hold at least at the counters there. So the value
+falls with every move of the attacker, no position passes the 50-move limit, and
+every line ends in the win within `moves` attacker moves.
+
+Nor does a position come back. A capture or a pawn's move cannot be undone, and
+between two of them the counter only rises, while a value is never lower at a
+higher counter. So an attacker position met again would have at least the value
+that it had before, yet it must have a lower one. The same goes for a defender
+position, by the highest value among the positions that its replies reach. In
+Crazyhouse, where captures can be undone, a position has one value, as every
+counter counts as 0.
+
+Where a line ends at a tablebase win, the tables play on from a counter of 0.
+
+## Version 2
+
+Version 2 has the same rules, moves and layout, with `"provari":2`. Its walk
+records an attacker position's win for the position alone, not for its images,
+and takes it again only up to the counter at which the position was met, even
+where the win holds further. Of several as short it takes the first recorded.
+Releases before 0.10.0 also rejected a proof whose
+walk repeats a position along a line.
 
 ## Checking
 

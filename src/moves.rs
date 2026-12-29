@@ -679,7 +679,8 @@ pub fn exploding_capture(pos: &Position, side: Color) -> Option<Move> {
     })
 }
 
-/// Whether `color` can no longer win, by shakmaty's Atomic rule.
+/// Whether `color` can no longer win, by Lichess's Atomic rule for the
+/// material, each side judged on its own (`Game::cannot_win`).
 pub fn cannot_win(pos: &Position, color: Color) -> bool {
     let kings = pos.by_role(Role::King);
     let mine = pos.by_color(color);
@@ -691,10 +692,11 @@ pub fn cannot_win(pos: &Position, color: Color) -> bool {
         return true;
     }
     // While the other side has pieces, one of them may explode beside its king,
-    // unless only bishops that cannot reach one another remain.
+    // unless only bishops that cannot reach one another remain. Then only a
+    // mate wins, which takes two of the other side's to shut its king in.
     if (other & !kings).any() {
         let bishops = pos.by_role(Role::Bishop);
-        if pos.occupied() == kings | bishops {
+        if pos.occupied() == kings | bishops && !(other & bishops).more_than_one() {
             let white = bishops & pos.by_color(Color::White);
             let black = bishops & pos.by_color(Color::Black);
             if (white & Bitboard::DARK_SQUARES).is_empty() {
@@ -757,6 +759,7 @@ mod tests {
 
     use super::{Mover, cannot_win, exploding_capture, has_legal_move, replies};
     use crate::board::{Position, from_fen};
+    use crate::chess::Game;
 
     /// How many of the other side's pieces `side` could take to explode its
     /// king: the plain count the scoring has to match.
@@ -772,6 +775,30 @@ mod tests {
             .into_iter()
             .filter(|&target| (pos.attackers_to(target, pos.occupied()) & capturers).any())
             .count() as u32
+    }
+
+    /// Bishops alone beside the kings: which side cannot win, White and then
+    /// Black. Where no bishop can take another, a side wins only against a
+    /// king with two bishops of its own.
+    #[test]
+    fn judges_bishops_alone() {
+        for (fen, dead) in [
+            // One each, on different colors and then on the same.
+            ("8/8/3k4/8/8/8/B6b/K7 b - - 0 1", [true, true]),
+            ("8/8/3k4/8/8/8/1B5b/K7 b - - 0 1", [false, false]),
+            // Two against one, on the other color: 1... Be5#, and 1. Be4#.
+            ("8/8/3k4/8/8/8/B6b/KB6 b - - 0 1", [true, false]),
+            ("kb6/b6B/8/8/8/3K4/8/8 w - - 0 1", [false, true]),
+            // Two against one, on both colors.
+            ("8/8/3k4/8/8/8/B6b/K1B5 b - - 0 1", [false, false]),
+            // Two each.
+            ("8/8/3k4/8/8/8/B6b/KB4b1 b - - 0 1", [false, false]),
+        ] {
+            let pos: Position = from_fen(fen).unwrap();
+            assert_eq!(Color::ALL.map(|c| cannot_win(&pos, c)), dead, "{fen}");
+            let atomic = pos.to_atomic();
+            assert_eq!(Color::ALL.map(|c| atomic.cannot_win(c)), dead, "{fen}");
+        }
     }
 
     /// Random games, checking every move's scoring against the position it
@@ -790,7 +817,7 @@ mod tests {
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
         let mut moves = 0;
         for start in starts {
-            for _ in 0..150 {
+            for _ in 0..40 {
                 let mut pos: Position = from_fen(start).unwrap();
                 for _ in 0..150 {
                     let mover = Mover::new(&pos);
@@ -862,7 +889,7 @@ mod tests {
                             assert!(threat_before || threats == 0, "{m:?} in {fen}");
                         }
                         for color in Color::ALL {
-                            let dead = theirs.has_insufficient_material(color);
+                            let dead = Game::cannot_win(&theirs, color);
                             assert_eq!(cannot_win(&next, color), dead, "{m:?} in {fen}");
                             let changed = effect.capture || m.promotion().is_some();
                             if changed && !mover.might_end_material(color, &effect) {

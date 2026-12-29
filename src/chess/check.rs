@@ -9,17 +9,19 @@
 //! it, `run` and `check_proof`. Keep it that way: a helper both sides need is
 //! written twice.
 //!
-//! Proofs come in the format of `FORMAT.md`, version 2: a header line of
+//! Proofs come in the format of `FORMAT.md`, version 3 or 2: a header line of
 //! JSON and the attacker's moves in one zstd frame, walked as it describes
 //! (`Walker`). From the root, with the header's `moves` attacker moves to
 //! spend, the attacker plays the proof's move in each of its positions and
 //! every legal defence is followed. Every line must end in the attacker's
 //! win: by mate, in Three-check by its third check too, in Atomic by the
 //! defender's king exploded, in Antichess by the attacker having no piece or
-//! move left, or by a Syzygy win where the proof header and rules allow it.
-//! The 50-move limit, a draw, a repetition or a line with no attacker move
-//! left makes the proof invalid. Where the attacker wins at once, with a
-//! check that wins in two, or has one legal move, nothing is written.
+//! move left, or by a Syzygy win where the proof header and rules allow it;
+//! or in a position proven before, or in version 3 in an image of one. The
+//! 50-move limit, a draw or a line with no attacker move left makes the proof
+//! invalid; why none of the wins repeats a position, the format tells. Where
+//! the attacker wins at once, with a check that wins in two, or has one legal
+//! move, nothing is written.
 //!
 //! `provari check PROOF... [--variant V] [--tablebases DIR] [--workers N]
 //! [--seconds S] [--memory MB]` prints a JSON line for each proof, in order,
@@ -33,8 +35,9 @@
 //! positions walked and moves written, or `PLACES_PER_MB` for each MB of
 //! `--memory MB`, which the workers share).
 
+use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -44,17 +47,20 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use shakmaty::{
-    CastlingMode, Chess, Color, EnPassantMode, FromSetup, KnownOutcome, Move, MoveList, Outcome,
-    Position, PositionError, Role, Setup, Square,
+    Bitboard, CastlingMode, Chess, Color, EnPassantMode, FromSetup, KnownOutcome, Move, MoveList,
+    Outcome, Position, PositionError, Role, Setup, Square,
     fen::Fen,
-    variant::{Antichess, Atomic, Crazyhouse, ThreeCheck},
+    packed::PackedSetup,
+    variant::{Antichess, Atomic, Crazyhouse, ThreeCheck, Variant},
 };
 use shakmaty_syzygy::{Tablebase, Wdl};
 
 /// The stack of a checking thread, for proofs with long lines.
 const STACK: usize = 256 << 20;
-/// The format's version.
-const VERSION: u64 = 2;
+/// The format's versions that are checked: those from `IMAGES` on know a
+/// position by its images too.
+const VERSIONS: [u64; 2] = [2, IMAGES];
+const IMAGES: u64 = 3;
 /// The header's fields, all required, and `attacker` besides where the
 /// attacker is not the side to move.
 const FIELDS: [&str; 6] = [
@@ -72,9 +78,11 @@ const MOST_HEADER: usize = 4096;
 const MOST_MOVES: u32 = 10_000;
 /// The positions a check may walk, and the moves a proof may write, unless
 /// `--memory` sets them.
-const MOST_PLACES: usize = 20_000_000;
-/// The positions a check may walk for each MB of `--memory`.
-const PLACES_PER_MB: usize = 2_000;
+const MOST_PLACES: usize = 50_000_000;
+/// The positions a check may walk for each MB of `--memory`: a position takes
+/// up to 170 bytes, while the table of those proven doubles, and its move 12.
+const PLACES_PER_MB: usize = 5_000;
+const _: () = assert!(size_of::<(Place, Proven)>() <= 48);
 /// The highest 50-move counter at which a game that has not ended goes on.
 const LAST_COUNTER: u32 = 99;
 
@@ -332,6 +340,7 @@ fn check_file(path: &Path, tables: Option<&CheckTables>, limits: Limits) -> Resu
 
 /// A proof's header.
 struct Header {
+    version: u64,
     variant: String,
     root: String,
     attacker: Color,
@@ -469,9 +478,10 @@ fn decode(bytes: &[u8], most: usize) -> Result<(Header, Vec<u32>), String> {
     if !fields.contains_key("provari") {
         return Err("not a proof: a header without provari".into());
     }
-    if head["provari"] != json!(VERSION) {
-        return Err(format!("not a proof this version reads: {head}"));
-    }
+    let version = VERSIONS
+        .into_iter()
+        .find(|&version| head["provari"] == json!(version))
+        .ok_or_else(|| format!("not a proof this version reads: {head}"))?;
     let named = usize::from(fields.contains_key("attacker"));
     if fields.len() != FIELDS.len() + named
         || !FIELDS.iter().all(|&field| fields.contains_key(field))
@@ -499,6 +509,7 @@ fn decode(bytes: &[u8], most: usize) -> Result<(Header, Vec<u32>), String> {
         return Err("not a proof: the header names the side to move as the attacker".into());
     }
     let header = Header {
+        version,
         variant: text("variant")?.to_owned(),
         root: root.to_owned(),
         attacker,
@@ -664,28 +675,107 @@ fn may_reach_locked<P: Position>(pos: &P) -> bool {
     true
 }
 
-/// A position without its move counters, which is what repeats: the en
-/// passant square counts only when taking there is legal. Its hash is
-/// taken once, for the walk's tables, and compared first.
-#[derive(Clone, PartialEq, Eq)]
-struct Place {
-    hash: u64,
-    setup: Setup,
-}
-
-impl std::hash::Hash for Place {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash);
-    }
-}
-
-fn place<P: Position>(pos: &P) -> Place {
+/// A position without its move counters: the en passant square counts only when
+/// taking there is legal.
+fn uncounted<P: Position>(pos: &P) -> Setup {
     let mut setup = pos.to_setup(EnPassantMode::Legal);
     setup.halfmoves = 0;
     setup.fullmoves = std::num::NonZeroU32::MIN;
-    let hash =
-        std::hash::BuildHasher::hash_one(&std::hash::BuildHasherDefault::<Mix>::default(), &setup);
-    Place { hash, setup }
+    setup
+}
+
+/// The one of a position's images that stands for all of them: the board as it is
+/// while a side may castle; as it is or mirrored left to right with a pawn on it,
+/// or one to come from a pocket; and any of the eight ways without one.
+fn image(mut setup: Setup) -> Setup {
+    let held = setup.pockets.unwrap_or_default();
+    // A promoted piece goes to a pocket as a pawn.
+    let pawns = setup.board.pawns() | setup.promoted;
+    let ways = if setup.castling_rights.any() {
+        1
+    } else if pawns.any() || held.white.pawn > 0 || held.black.pawn > 0 {
+        2
+    } else {
+        8
+    };
+    let (role, color) = setup.board.clone().into_bitboards();
+    let parts = [
+        role.pawn,
+        role.knight,
+        role.bishop,
+        role.rook,
+        role.queen,
+        role.king,
+        color.white,
+        setup.promoted,
+        setup.ep_square.map_or(Bitboard::EMPTY, Bitboard::from),
+    ];
+    let way = (0..ways)
+        .min_by_key(|&way| parts.map(|squares| turned(squares, way)))
+        .unwrap_or(0);
+    if way & 1 != 0 {
+        setup.board.flip_horizontal();
+    }
+    if way & 2 != 0 {
+        setup.board.flip_vertical();
+    }
+    if way & 4 != 0 {
+        setup.board.flip_diagonal();
+    }
+    setup.promoted = turned(setup.promoted, way);
+    // Only the mirror image is left with an en passant square.
+    if way == 1 {
+        setup.ep_square = setup.ep_square.map(Square::flip_horizontal);
+    }
+    setup
+}
+
+/// Squares on the board mirrored left to right, then up and down, then along
+/// the diagonal, each as `way` says.
+fn turned(mut squares: Bitboard, way: u8) -> Bitboard {
+    if way & 1 != 0 {
+        squares = squares.flip_horizontal();
+    }
+    if way & 2 != 0 {
+        squares = squares.flip_vertical();
+    }
+    if way & 4 != 0 {
+        squares = squares.flip_diagonal();
+    }
+    squares
+}
+
+/// A position as the walk's table keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Place {
+    /// shakmaty's packed form, which tells all positions of a game apart: 26
+    /// bytes at most with 32 pieces, and in Crazyhouse 40.
+    Packed([u8; PACKED]),
+    /// A position whose packed form takes more, or that has none, such as one
+    /// with 16 pawns in a pocket.
+    Whole(Box<Setup>),
+}
+
+/// The bytes of a packed position, with which a `Place` takes 32.
+const PACKED: usize = 31;
+
+fn place(setup: Setup) -> Place {
+    let packed = if setup.pockets.is_some() {
+        PackedSetup::pack_variant(&setup, Variant::Crazyhouse)
+    } else if setup.remaining_checks.is_some() {
+        PackedSetup::pack_variant(&setup, Variant::ThreeCheck)
+    } else {
+        PackedSetup::pack_standard(&setup)
+    };
+    // The bytes left out are zeros, as the packed form has them too.
+    if let Ok(packed) = &packed
+        && let Some(rest) = PACKED.checked_sub(packed.as_bytes().len())
+    {
+        let mut bytes = [0; PACKED];
+        bytes[..PACKED - rest].copy_from_slice(packed.as_bytes());
+        return Place::Packed(bytes);
+    }
+    Place::Whole(Box::new(setup))
 }
 
 fn show<P: Position>(pos: &P) -> String {
@@ -766,25 +856,7 @@ impl std::hash::Hasher for Mix {
     }
 }
 
-/// The walk's tables take a place's hash as it is.
-#[derive(Default)]
-struct Same(u64);
-
-impl std::hash::Hasher for Same {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, _: &[u8]) {
-        unreachable!("a place is hashed by its own hash alone");
-    }
-
-    fn write_u64(&mut self, value: u64) {
-        self.0 = value;
-    }
-}
-
-type Fast = std::hash::BuildHasherDefault<Same>;
+type Fast = std::hash::BuildHasherDefault<Mix>;
 
 /// Reads a tablebase verdict for the side to move, or why none is given.
 type Probe<'a, P> = &'a dyn Fn(&P) -> Option<Result<Wdl, String>>;
@@ -832,10 +904,10 @@ impl Walk<'_> {
             antichess,
             probe,
             pieces: self.header.tablebases,
+            images: self.header.version >= IMAGES,
             indices: self.indices,
             read: 0,
             proven: HashMap::default(),
-            line: HashSet::default(),
             won: 0,
             deadline: self.deadline,
             most: self.most,
@@ -858,7 +930,7 @@ impl Walk<'_> {
                 self.header.moves
             ));
         }
-        Ok((walker.won, fifty.then_some(holds)))
+        Ok((walker.won, fifty.then_some(holds.min(LAST_COUNTER))))
     }
 }
 
@@ -866,9 +938,16 @@ impl Walk<'_> {
 /// holds.
 type Found = (u32, u32);
 
-/// The 50-move counters a position was proven at, each with what it found
-/// there: the first apart, as most positions are proven once.
-type Proven = ((u32, Found), Vec<(u32, Found)>);
+/// A win of a position, and then its others, in the order proven. Most
+/// positions are proven once. Neither counter is past `LAST_COUNTER`.
+struct Proven {
+    /// The 50-move counter up to which the walk takes it: up to which it holds,
+    /// and in version 2 the one it was proven at.
+    up_to: u8,
+    holds: u8,
+    length: u32,
+    more: Option<Box<Proven>>,
+}
 
 struct Walker<'a, P> {
     attacker: Color,
@@ -880,14 +959,13 @@ struct Walker<'a, P> {
     /// pieces it lets them decide.
     probe: Option<Probe<'a, P>>,
     pieces: usize,
+    /// Whether a position is proven with its images.
+    images: bool,
     indices: &'a [u32],
     /// The written moves read so far.
     read: usize,
-    /// Each attacker position proven: the 50-move counters it was proven at,
-    /// with the length and the counter up to which the proof holds.
+    /// The wins of each attacker position proven.
     proven: HashMap<Place, Proven, Fast>,
-    /// The positions of the line being walked.
-    line: HashSet<Place, Fast>,
     /// The attacker positions proved.
     won: u64,
     deadline: Option<Instant>,
@@ -972,7 +1050,8 @@ impl<P: Position + Clone> Walker<'_, P> {
     fn attacks(&mut self, pos: &P, budget: u32) -> Result<Found, String> {
         let legal = pos.legal_moves();
         match self.stands(pos, legal.len()) {
-            Game::Won(winner) if winner == self.attacker => return Ok((0, LAST_COUNTER)),
+            // Won even if this reply took the counter past the last one.
+            Game::Won(winner) if winner == self.attacker => return Ok((0, LAST_COUNTER + 1)),
             Game::Open => {}
             _ => return Err(format!("{}: the game ends before the win", show(pos))),
         }
@@ -980,16 +1059,15 @@ impl<P: Position + Clone> Walker<'_, P> {
         if counter > LAST_COUNTER {
             return Err(format!("{}: past the 50-move limit", show(pos)));
         }
-        let place = place(pos);
-        let known = self.proven.get(&place).and_then(|(first, more)| {
-            std::iter::once(first)
-                .chain(more)
-                .filter(|&&(at, (length, _))| at >= counter && length <= budget)
-                .min_by_key(|&&(_, (length, _))| length)
-                .map(|&(_, found)| found)
-        });
-        if let Some(found) = known {
-            return Ok(found);
+        let setup = uncounted(pos);
+        let place = place(if self.images { image(setup) } else { setup });
+        // The shortest win, and of those as short the one that holds furthest, in
+        // version 2 the first.
+        let known = std::iter::successors(self.proven.get(&place), |proven| proven.more.as_deref())
+            .filter(|proven| u32::from(proven.up_to) >= counter && proven.length <= budget)
+            .min_by_key(|proven| (proven.length, self.images.then_some(Reverse(proven.holds))));
+        if let Some(proven) = known {
+            return Ok((proven.length, proven.holds.into()));
         }
         if self.won.is_multiple_of(1024)
             && self
@@ -1001,16 +1079,25 @@ impl<P: Position + Clone> Walker<'_, P> {
         if self.won >= self.most as u64 {
             return Err(format!("cannot check: more than {} positions", self.most));
         }
-        if !self.line.insert(place.clone()) {
-            return Err(format!("{}: a line repeats it", show(pos)));
-        }
         let found = self.proves(pos, legal, budget)?;
-        self.line.remove(&place);
         self.won += 1;
+        let (length, holds) = found;
+        let proven = Proven {
+            up_to: if self.images { holds } else { counter } as u8,
+            holds: holds as u8,
+            length,
+            more: None,
+        };
         match self.proven.entry(place) {
-            Entry::Occupied(mut proven) => proven.get_mut().1.push((counter, found)),
-            Entry::Vacant(proven) => {
-                proven.insert(((counter, found), Vec::new()));
+            Entry::Occupied(first) => {
+                let mut last = &mut first.into_mut().more;
+                while let Some(next) = last {
+                    last = &mut next.more;
+                }
+                *last = Some(Box::new(proven));
+            }
+            Entry::Vacant(first) => {
+                first.insert(proven);
             }
         }
         Ok(found)
@@ -1129,10 +1216,6 @@ impl<P: Position + Clone> Walker<'_, P> {
         if self.verdict(pos)? == Some(Wdl::Loss) {
             return Ok((0, 0));
         }
-        let place = place(pos);
-        if !self.line.insert(place.clone()) {
-            return Err(format!("{}: a line repeats it", show(pos)));
-        }
         let (mut longest, mut holds) = (0, LAST_COUNTER);
         for reply in replies {
             let next = after(pos, reply);
@@ -1140,7 +1223,6 @@ impl<P: Position + Clone> Walker<'_, P> {
             longest = longest.max(length);
             holds = holds.min(self.through(&next, after));
         }
-        self.line.remove(&place);
         Ok((longest, holds))
     }
 }
@@ -1150,28 +1232,37 @@ mod tests {
     use shakmaty::{Chess, Color, Position};
 
     use super::check_proof;
-    use crate::chess::format::{Written, attacking, ordered, write};
-    use crate::chess::{parse_fen, parse_uci};
+    use crate::board::{self, Atom};
+    use crate::chess::format::{Walked, Written, ordered, write};
+    use crate::chess::position::{Anti, Crazy, Position as Board, Standard, ThreeChecks};
+    use crate::chess::{packed, parse_fen, parse_uci};
 
     /// A proof of `root` that plays `line`'s move in each attacker position
     /// it names, by the position's FEN without its counters.
     fn proof(root: &str, attacker: Color, most: u32, line: &[(&str, &str)]) -> Written {
         let root: Chess = parse_fen(root).unwrap();
-        write(
-            "chess",
-            &root,
-            attacker,
-            most,
-            None,
-            |pos, _, _, ordered| {
-                let fen = crate::chess::fen(pos);
-                let short: Vec<&str> = fen.split(' ').take(4).collect();
-                let (_, m) = line.iter().find(|(at, _)| *at == short.join(" "))?;
-                let m = parse_uci(pos, m).ok()?;
-                ordered.contains(&m).then_some(m)
-            },
-        )
+        write::<Standard>(&root, attacker, most, None, |pos, _, _| {
+            let fen = pos.fen();
+            let short: Vec<&str> = fen.split(' ').take(4).collect();
+            let (_, m) = line.iter().find(|(at, _)| *at == short.join(" "))?;
+            named(pos, m)
+        })
         .unwrap()
+    }
+
+    /// A position's move by its name in UCI.
+    fn named<K: Walked>(pos: &Board<K>, uci: &str) -> Option<board::Move> {
+        parse_uci(&pos.to_game()?, uci).ok().map(packed)
+    }
+
+    /// An attacker position's moves in a proof's order: the checks, then the
+    /// others, each in square order.
+    fn attacking<P: Position + Clone>(pos: &P) -> Vec<shakmaty::Move> {
+        let checks = |&m: &shakmaty::Move| super::after(pos, m).is_check();
+        let (mut first, mut rest): (Vec<_>, Vec<_>) =
+            ordered(&pos.legal_moves()).into_iter().partition(checks);
+        first.append(&mut rest);
+        first
     }
 
     fn checked(bytes: &[u8]) -> serde_json::Value {
@@ -1256,15 +1347,7 @@ mod tests {
         assert_eq!(chess["valid"], serde_json::Value::Null, "{chess}");
         let three_check: shakmaty::variant::ThreeCheck =
             parse_fen("4k3/8/8/8/8/8/8/R3K3 w - - 2+3 0 1").unwrap();
-        let tc = write(
-            "3check",
-            &three_check,
-            Color::White,
-            2,
-            None,
-            |_, _, _, _| None,
-        )
-        .unwrap();
+        let tc = write::<ThreeChecks>(&three_check, Color::White, 2, None, |_, _, _| None).unwrap();
         let (_, tc_idx) = decode(&tc.bytes).unwrap();
         let tc_tb = checked(&rewritten(&tc.bytes, &tc_idx, |header| {
             header["tablebases"] = 3.into()
@@ -1273,7 +1356,7 @@ mod tests {
         // Rxe7 blows up the black king.
         let root: shakmaty::variant::Atomic =
             parse_fen("4k3/4q3/8/8/8/8/8/4RK2 w - - 0 1").unwrap();
-        let atomic = write("atomic", &root, Color::White, 1, None, |_, _, _, _| None).unwrap();
+        let atomic = write::<Atom>(&root, Color::White, 1, None, |_, _, _| None).unwrap();
         assert_eq!((atomic.header.moves, atomic.header.positions), (1, 0));
         assert_eq!(checked(&atomic.bytes)["valid"], true);
         let tables = checked(&rewritten(&atomic.bytes, &[], |header| {
@@ -1307,7 +1390,7 @@ mod tests {
         let bytes = &written.bytes;
         let (_, indices) = decode(bytes).ok().unwrap();
         let root: Chess = parse_fen(TWO).unwrap();
-        let moves = attacking(&root, &root.legal_moves());
+        let moves = attacking(&root);
         let index = |uci: &str| {
             let m = parse_uci(&root, uci).unwrap();
             moves.iter().position(|&legal| legal == m).unwrap() as u32
@@ -1399,39 +1482,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_line_may_not_repeat_a_position() {
-        // Black's king has one move, between a8 and a7, so a knight that
-        // goes to g3 and back repeats the root.
-        let shuffle = "k7/2K5/8/1P6/8/8/8/7N w - - 0 1";
-        let root: Chess = parse_fen(shuffle).unwrap();
-        let index = |pos: &Chess, uci: &str| {
-            let m = parse_uci(pos, uci).unwrap();
-            let moves = attacking(pos, &pos.legal_moves());
-            moves.iter().position(|&legal| legal == m).unwrap() as u32
-        };
-        let mut pos = root.clone();
-        let mut indices = Vec::new();
-        for (ours, theirs) in [("h1g3", "a8a7"), ("g3h1", "a7a8")] {
-            indices.push(index(&pos, ours));
-            pos.play_unchecked(parse_uci(&pos, ours).unwrap());
-            assert_eq!(pos.legal_moves().len(), 1);
-            pos.play_unchecked(parse_uci(&pos, theirs).unwrap());
-        }
-        let header = serde_json::json!({
-            "provari": 2, "variant": "chess", "root": shuffle, "tablebases": 0,
-            "moves": 5, "positions": 2,
-        });
-        let mut file = header.to_string().into_bytes();
-        file.push(b'\n');
-        let line = checked(&rewritten(&file, &indices, |_| {}));
-        assert_eq!(line["valid"], false, "{line}");
-        assert!(
-            line["error"].as_str().unwrap().contains("a line repeats"),
-            "{line}"
-        );
-    }
-
     /// Three-check's proofs: the third check wins without a mate, which is
     /// no win of chess, and the checks left at the root count.
     #[test]
@@ -1441,18 +1491,8 @@ mod tests {
         // Ra8 is a check that wins in two and nothing is written.
         let fen = "4k3/8/8/8/8/8/8/R3K3 w - - 2+3 0 1";
         let root: ThreeCheck = parse_fen(fen).unwrap();
-        let written = write(
-            "3check",
-            &root,
-            Color::White,
-            2,
-            None,
-            |pos, _, _, ordered| {
-                let m = parse_uci(pos, "a1a8").ok()?;
-                ordered.contains(&m).then_some(m)
-            },
-        )
-        .unwrap();
+        let first = |pos: &Board<_>, _, _: &[_]| named(pos, "a1a8");
+        let written = write::<ThreeChecks>(&root, Color::White, 2, None, first).unwrap();
         assert_eq!((written.header.moves, written.header.positions), (2, 0));
         let line = checked(&written.bytes);
         assert_eq!(line["valid"], true, "{line}");
@@ -1522,24 +1562,8 @@ mod tests {
                 (&shakmaty::Role::Rook, &shakmaty::Role::Queen, same)
             );
         }
-        let written = write(
-            "crazyhouse",
-            &root,
-            Color::White,
-            3,
-            None,
-            |pos, _, _, ordered| {
-                // The last move in order that keeps the win as short.
-                let length = crate::chess::exhaustive::fewest(pos, Color::White, 3)?;
-                ordered.iter().rev().copied().find(|&m| {
-                    let mut after = pos.clone();
-                    after.play_unchecked(m);
-                    crate::chess::exhaustive::fewest(&after, Color::White, length - 1).is_some()
-                })
-            },
-        )
-        .unwrap();
         // A drop that checks wins in two: nothing is written.
+        let written = write::<Crazy>(&root, Color::White, 3, None, |_, _, _| None).unwrap();
         assert_eq!(
             (written.header.moves, written.header.positions),
             (2, 0),
@@ -1580,17 +1604,6 @@ mod tests {
                     break;
                 }
                 assert_eq!(&super::in_order(&pos)[..], &ordered(&legal)[..]);
-                // An attacker's order: the checks, then the others, each in
-                // square order.
-                let checks = |m: &shakmaty::Move| {
-                    let mut after = pos.clone();
-                    after.play_unchecked(*m);
-                    after.is_check()
-                };
-                let (mut first, mut rest): (Vec<_>, Vec<_>) =
-                    ordered(&legal).into_iter().partition(checks);
-                first.append(&mut rest);
-                assert_eq!(attacking(&pos, &legal), first);
                 seen += legal
                     .iter()
                     .filter(|m| matches!(m, shakmaty::Move::Put { .. }))
@@ -1640,14 +1653,13 @@ mod tests {
         // Any rook move that the black rook must answer by taking wins.
         let fen = "8/8/8/8/8/8/1r6/R7 w - - 0 1";
         let root: Antichess = parse_fen(fen).unwrap();
-        let give = |pos: &Antichess, _: u64, _: u32, ordered: &[shakmaty::Move]| {
+        let give = |pos: &Board<Anti>, _: u32, ordered: &[board::Move]| {
             ordered.iter().rev().copied().find(|&m| {
-                let mut after = pos.clone();
-                after.play_unchecked(m);
+                let after = pos.play(m).to_game().unwrap();
                 crate::chess::exhaustive::fewest(&after, Color::White, 0).is_some()
             })
         };
-        let written = write("antichess", &root, Color::White, 3, None, give).unwrap();
+        let written = write::<Anti>(&root, Color::White, 3, None, give).unwrap();
         assert_eq!((written.header.moves, written.header.positions), (1, 1));
         let line = checked(&written.bytes);
         assert_eq!(line["valid"], true, "{line}");
@@ -1671,7 +1683,7 @@ mod tests {
         }));
         // Black to move must take: White has won with no move to spend.
         let forced: Antichess = parse_fen("8/8/8/8/8/8/r7/R7 b - - 0 1").unwrap();
-        let none = write("antichess", &forced, Color::White, 0, None, give).unwrap();
+        let none = write::<Anti>(&forced, Color::White, 0, None, give).unwrap();
         assert_eq!((none.header.moves, none.header.positions), (0, 0));
         assert_eq!(checked(&none.bytes)["valid"], true);
         // A pawn's promotions in order: knight, bishop, rook, queen, king.
@@ -1695,9 +1707,8 @@ mod tests {
         let locking = "8/8/5b2/4p3/8/3BP3/8/8 w - - 0 1";
         let before: Antichess = parse_fen(locking).unwrap();
         let push = parse_uci(&before, "e3e4").unwrap();
-        let refused = write("antichess", &before, Color::White, 2, None, |_, _, _, _| {
-            Some(push)
-        });
+        let pushed = |_: &Board<Anti>, _, _: &[_]| Some(packed(push));
+        let refused = write::<Anti>(&before, Color::White, 2, None, pushed);
         assert!(refused.is_err_and(|error| error.contains("ends without the win")));
         let index = ordered(&before.legal_moves())
             .iter()
@@ -1707,6 +1718,63 @@ mod tests {
             header["root"] = locking.into()
         }));
         assert!(through.contains("ends without the win"), "{through}");
+    }
+
+    /// A place gives back its position's setup without the counters, so that
+    /// no two positions share one, along random games of every kind.
+    #[test]
+    fn a_place_tells_positions_apart() {
+        use shakmaty::variant::{Antichess, Atomic, Crazyhouse, ThreeCheck};
+        use shakmaty::{fen::Fen, packed::PackedSetup};
+
+        use super::{Place, place, uncounted};
+
+        fn whole(pos: &impl Position) -> bool {
+            let (told, whole) = match place(uncounted(pos)) {
+                Place::Packed(bytes) => {
+                    let packed = PackedSetup::try_from_bytes(&bytes).unwrap();
+                    (packed.unpack_variant().unwrap().0, false)
+                }
+                Place::Whole(setup) => (*setup, true),
+            };
+            assert_eq!(told, uncounted(pos));
+            whole
+        }
+        /// How many positions of random games are kept whole.
+        fn along<P: Position + Clone>(root: &P) -> usize {
+            let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+            let mut kept = 0;
+            for _ in 0..100 {
+                let mut pos = root.clone();
+                for _ in 0..150 {
+                    kept += usize::from(whole(&pos));
+                    let legal = pos.legal_moves();
+                    if pos.outcome().is_known() || legal.is_empty() {
+                        break;
+                    }
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    pos.play_unchecked(legal[(state % legal.len() as u64) as usize]);
+                }
+            }
+            kept
+        }
+        assert_eq!(along(&Chess::default()), 0);
+        assert_eq!(along(&Antichess::default()), 0);
+        assert_eq!(along(&Atomic::default()), 0);
+        assert_eq!(along(&ThreeCheck::default()), 0);
+        // Its promoted pieces take eight bytes more.
+        assert!(along(&Crazyhouse::default()) > 0);
+
+        let crazyhouse = |fen: &str| -> Crazyhouse {
+            let fen: Fen = fen.parse().unwrap();
+            fen.into_position(shakmaty::CastlingMode::Standard).unwrap()
+        };
+        let sixteen = crazyhouse("4k3/8/8/8/8/8/8/4K3[PPPPPPPPPPPPPPPP] w - - 0 1");
+        assert!(whole(&sixteen));
+        let later = crazyhouse("4k3/8/8/8/8/8/8/4K3[PPPPPPPPPPPPPPPP] w - - 30 40");
+        assert_eq!(uncounted(&sixteen), uncounted(&later));
     }
 
     /// Antichess's outcome read from the count of legal moves is shakmaty's,
@@ -1856,7 +1924,7 @@ mod tests {
             let pos: Antichess = parse_fen(fen).unwrap();
             assert_eq!(
                 super::may_reach_locked(&pos),
-                crate::antichess::tablebases::may_reach_locked(pos.board()),
+                crate::antichess::syzygy::may_reach_locked(pos.board()),
                 "{fen}"
             );
         }

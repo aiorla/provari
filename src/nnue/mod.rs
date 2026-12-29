@@ -19,15 +19,5 @@ pub(crate) use sfnnv20::{
 #[cfg(test)]
 pub(crate) mod tests {
     pub(crate) use super::layer::tests::Random;
-    pub(crate) use super::sfnnv20::tests::{file_of, walks};
-
-    /// A network in varifish's format, of generated weights.
-    pub(crate) fn sfnnv20() -> super::Network {
-        super::Network::from_bytes(&super::sfnnv20::tests::pruned()).unwrap()
-    }
-
-    /// The same weights as a game's network, whole, as varifish writes it.
-    pub(crate) fn whole<K: super::Inputs>() -> super::Network<K, { super::WHOLE }> {
-        super::Network::from_bytes(&super::sfnnv20::tests::file_of::<K>()).unwrap()
-    }
+    pub(crate) use super::sfnnv20::tests::{Evaluations, file_of, network, start_of, walks, whole};
 }

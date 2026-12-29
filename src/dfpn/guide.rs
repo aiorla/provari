@@ -121,7 +121,8 @@ pub(super) fn scale(children: &mut [Child], attacking: bool, step: Option<GuideS
         return;
     };
     let (a, b) = (EF_A as f32, EF_B as f32);
-    let times = |number: u32, factor: f32| (round(number as f32 * factor) as u32).min(1 << 24);
+    // Never 0, which would settle a position.
+    let times = |number: u32, factor: f32| (round(number as f32 * factor) as u32).clamp(1, 1 << 24);
     match step {
         GuideStep::Band(step) => {
             if attacking {

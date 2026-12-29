@@ -2,7 +2,7 @@
 //! provari's commands for standard chess and for the variants on its board,
 //! the attacker's forced wins (`provari::chess`), each guided by varifish's
 //! network for the game where `--network` names one, and with `--tablebases`
-//! (and `--tablebase-memory` for tolius's tables) where the game has them.
+//! where the game has them.
 //! `--variant atomic-layer` is Atomic on that search and under these commands,
 //! with none of what Atomic's own search adds (`--variant atomic`, the
 //! program's default).
@@ -25,18 +25,15 @@
 //! `bench`, one `ID.pvr` a position. `check PROOF...` checks proofs of the
 //! variant named with none of the prover's code (`chess::check`).
 
-use std::path::Path;
-
-use shakmaty::Color;
-
+use provari::chess::format::Decides;
 use provari::chess::{Networks, Rules};
 use provari::dfpn::Dfpn;
-use provari::lines::{self, Verdicts};
+use provari::lines::Verdicts;
 use provari::nnue::{Evaluated, Network, WHOLE};
 use provari::tablebase::Syzygy;
 use provari::variant::{AtomicLayer, Chess, Chess960, Crazyhouse, ThreeCheck};
 
-use super::{Commanded, Options, Written};
+use super::{Commanded, Options};
 
 /// `--variant`'s name for Atomic under the commands the games on chess's
 /// board share, on the search they share and with none of what Atomic's own
@@ -83,39 +80,12 @@ macro_rules! chess_tabled {
                 }
             }
 
-            fn write(
+            fn verdicts<'a>(
                 search: &Dfpn<'_, Self>,
-                (_, tables): &Self::Inputs,
-                root: &Self::Pos,
-                _attacker: Color,
-                moves: u32,
-                path: Option<&Path>,
-                longest: bool,
-                _threads: usize,
-            ) -> Result<Written, String> {
-                let active = tables.as_ref().filter(|_| search.tablebase_wins());
-                let decides = |pos: &Self::Pos| active?.verdict(pos);
-                let tb_leaves: Option<provari::chess::format::Tables<'_, Self::Pos>> =
-                    active.is_some().then_some(&decides);
-                let proof =
-                    provari::chess::format::from_search_with_tables(search, root, moves, tb_leaves)?;
-                if let Some(path) = path {
-                    provari::chess::format::save(path, &proof.bytes)?;
-                }
-                let longest = match longest {
-                    true => {
-                        let (_, mut read) = lines::open::<Self::Pos>(&proof.bytes, &active)?;
-                        Some(read.longest_line(root, &active)?)
-                    }
-                    false => None,
-                };
-                Ok(Written {
-                    length: proof.header.moves,
-                    count: proof.header.positions as usize,
-                    tablebases: proof.header.tablebases > 0,
-                    longest,
-                    bytes: proof.bytes,
-                })
+                (_, tables): &'a Self::Inputs,
+            ) -> Option<Box<Decides<'a, Self::Kind>>> {
+                let tables = tables.as_ref().filter(|_| search.tablebase_wins())?;
+                Some(Box::new(|pos| tables.decides(pos)))
             }
 
             fn verdict((_, tables): &Self::Inputs, pos: &Self::Pos) -> Option<bool> {
@@ -165,86 +135,24 @@ networked!(ThreeCheck, Crazyhouse);
 
 /// Antichess is guided by varifish's network for the game (`--network FILE`;
 /// in a program with the `antichess` feature Fairy-Stockfish's too), settles
-/// positions of four pieces or fewer from tolius's depth-to-win tables (in a
-/// program with the `antichess-tablebases` feature, with
-/// `--tablebase-memory MB`), and probes Lichess's Syzygy WDL/DTZ tables
-/// (`.gtbw`/`.stbw`, `.gtbz`/`.stbz`), passed via `--tablebases DIR[:DIR]`.
+/// positions from varibases' tables of distances to a win (`.dtw.vbt`), and
+/// probes Lichess's Syzygy WDL/DTZ tables (`.gtbw`/`.stbw`, `.gtbz`/`.stbz`),
+/// both passed via `--tablebases DIR[:DIR]`.
 pub mod antichess {
-    use std::path::{Path, PathBuf};
-
     use serde_json::{Value, json};
-    use shakmaty::Color;
 
     use provari::antichess::aid::Guide as Network;
-    use provari::antichess::syzygy::{Syzygy, dir_has_files};
-    use provari::antichess::tablebases::{Tablebases, WHOLE_SET};
+    use provari::antichess::syzygy::Syzygy;
     use provari::chess::Rules;
+    use provari::chess::format::Decides;
+    use provari::chess::position::Anti;
     use provari::dfpn::Dfpn;
-    use provari::lines;
     use provari::variant::Antichess;
 
-    use super::{Commanded, Options, Written};
+    use super::{Commanded, Options};
+    use crate::cli_tables;
 
-    /// The command owns its Syzygy tables so UCI can release their caches
-    /// when the configured path or the cached game changes.
-    #[derive(Default)]
-    pub struct Opened {
-        pub dtw: Option<Tablebases>,
-        pub syzygy: Option<Syzygy>,
-    }
-
-    /// Opens Antichess's depth-to-win and/or Syzygy tables from a
-    /// `PATH`-separated list of directories.
-    pub fn open_tablebases(options: &Options) -> Result<Opened, String> {
-        let Some(spec) = &options.tablebases else {
-            if options.tablebase_memory.is_some() {
-                return Err("--tablebase-memory needs --tablebases".into());
-            }
-            return Ok(Opened::default());
-        };
-        let mut dtw: Option<Tablebases> = None;
-        let mut syzygy_dirs: Vec<PathBuf> = Vec::new();
-        for dir in std::env::split_paths(spec) {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
-            let has_syzygy = dir_has_files(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            if has_syzygy {
-                syzygy_dirs.push(dir);
-            } else {
-                if dtw.is_some() {
-                    return Err(format!(
-                        "{}: second Antichess depth-to-win tablebase directory",
-                        dir.display()
-                    ));
-                }
-                let tables = Tablebases::open(&dir)?;
-                if tables.count < WHOLE_SET {
-                    return Err(format!(
-                        "{} holds {} of the {WHOLE_SET} tablebases",
-                        dir.display(),
-                        tables.count
-                    ));
-                }
-                dtw = Some(tables);
-            }
-        }
-        if dtw.is_none() && syzygy_dirs.is_empty() {
-            return Err(format!("{}: no tablebase directories", spec.display()));
-        }
-        if let Some(mb) = options.tablebase_memory {
-            let Some(tables) = dtw else {
-                return Err("--tablebase-memory needs tolius's depth-to-win tablebases".into());
-            };
-            tables.keep(mb.saturating_mul(1 << 20));
-        }
-        let syzygy = if syzygy_dirs.is_empty() {
-            None
-        } else {
-            Some(Syzygy::open_dirs(&syzygy_dirs)?)
-        };
-        Ok(Opened { dtw, syzygy })
-    }
+    pub type Opened = cli_tables::Opened<Anti>;
 
     impl Commanded for Antichess {
         type Inputs = (Option<Network>, Opened);
@@ -252,7 +160,7 @@ pub mod antichess {
 
         fn open(options: &Options) -> Result<Self::Inputs, String> {
             let network = options.network.as_deref().map(Network::load).transpose()?;
-            let tables = open_tablebases(options)?;
+            let tables = Opened::open(options.tablebases.as_deref())?;
             Ok((network, tables))
         }
 
@@ -260,49 +168,20 @@ pub mod antichess {
             if let Some(network) = network {
                 search.aid().set_network(network);
             }
-            if let Some(dtw) = tables.dtw {
-                search.aid().set_tablebases(dtw);
+            if let Some(distances) = tables.distances {
+                search.aid().set_tablebases(distances);
             }
             if let Some(syzygy) = &tables.syzygy {
                 search.aid().set_syzygy(syzygy);
             }
         }
 
-        fn write(
+        fn verdicts<'a>(
             search: &Dfpn<'_, Self>,
-            (_, tables): &Self::Inputs,
-            root: &Self::Pos,
-            _attacker: Color,
-            moves: u32,
-            path: Option<&Path>,
-            longest: bool,
-            _threads: usize,
-        ) -> Result<Written, String> {
-            let active = tables.syzygy.as_ref().filter(|_| search.tablebase_wins());
-            let decides = |pos: &provari::chess::position::Position<
-                provari::chess::position::Anti,
-            >| { active?.proof_verdict_pos(pos) };
-            let tb_leaves: Option<provari::chess::format::AntiTables<'_>> =
-                active.is_some().then_some(&decides);
-            let proof =
-                provari::chess::format::from_search_antichess(search, root, moves, tb_leaves)?;
-            if let Some(path) = path {
-                provari::chess::format::save(path, &proof.bytes)?;
-            }
-            let longest = match longest {
-                true => {
-                    let (_, mut read) = lines::open::<Self::Pos>(&proof.bytes, &active)?;
-                    Some(read.longest_line(root, &active)?)
-                }
-                false => None,
-            };
-            Ok(Written {
-                length: proof.header.moves,
-                count: proof.header.positions as usize,
-                tablebases: proof.header.tablebases > 0,
-                longest,
-                bytes: proof.bytes,
-            })
+            (_, tables): &'a Self::Inputs,
+        ) -> Option<Box<Decides<'a, Anti>>> {
+            let syzygy = tables.syzygy.as_ref().filter(|_| search.tablebase_wins())?;
+            Some(Box::new(|pos| syzygy.proof_verdict_pos(pos)))
         }
 
         fn verdict((_, tables): &Self::Inputs, pos: &Self::Pos) -> Option<bool> {
@@ -324,20 +203,16 @@ pub mod antichess {
                 .map_or_else(|| Ok(String::new()), Syzygy::wdl_fingerprint)
         }
 
-        fn antichess_dtw((_, tables): &Self::Inputs) -> bool {
-            tables.dtw.is_some()
+        fn distance_tables((_, tables): &Self::Inputs) -> Vec<String> {
+            tables.names()
         }
 
-        /// With tables, the positions they settled for the search and the
-        /// megabytes of them the process keeps, over its searches so far.
+        /// With tables, the positions they settled for the search.
         fn told(search: &Dfpn<'_, Self>, result: &mut Value) {
             result["variant"] = json!(Self::NAME);
             let aid = search.aid_kept();
-            if aid.tablebases().is_some() || aid.syzygy().is_some() {
+            if aid.has_tables() {
                 result["tablebase_hits"] = json!(aid.hits);
-            }
-            if let Some(tables) = aid.tablebases() {
-                result["tablebase_memory_mb"] = json!(tables.kept() >> 20);
             }
         }
     }

@@ -25,17 +25,17 @@ use shakmaty::Color;
 use crate::chess::Rules;
 use crate::dfpn::Dfpn;
 use crate::proofs::{CAN_RESIZE_MIN, Proofs};
-use crate::table::Table;
+use crate::table::{LEAST_CLUSTERS, Table};
 
 /// Checkpoint wire schema version. Bump whenever serialized internals change.
-pub const SCHEMA: u64 = 1;
+pub const SCHEMA: u64 = 4;
 
 /// Fast streaming zstd compression level: skips zero/redundant bytes quickly
 /// with a small workspace (~2–4 MB) even for multi-gigabyte tables.
 const ZSTD_LEVEL: i32 = 1;
 
 /// Maximum JSON header line size in bytes.
-const HEADER_LIMIT: usize = 16 * 1024;
+const HEADER_LIMIT: usize = 1 << 20;
 
 /// Streaming buffer size for checkpoint disk I/O.
 const IO_BUFFER: usize = 1 << 20;
@@ -71,7 +71,8 @@ pub struct Header {
     pub tablebase_wins: bool,
     pub tablebase_pieces: u32,
     pub tablebase_wdl_sha256: String,
-    pub antichess_dtw: bool,
+    /// The endings whose tables of distances to a win there were.
+    pub distance_tables: Vec<String>,
     pub nodes: u64,
     pub elapsed_ms: u64,
     pub mates_kept: bool,
@@ -96,7 +97,7 @@ pub struct Compatibility<'a> {
     pub tablebase_wins: bool,
     pub tablebase_pieces: u32,
     pub tablebase_wdl_sha256: &'a str,
-    pub antichess_dtw: bool,
+    pub distance_tables: &'a [String],
 }
 
 /// Result of validating a checkpoint header against a resuming run.
@@ -117,7 +118,7 @@ pub struct Meta<'a> {
     pub most: Option<u32>,
     pub tablebase_pieces: u32,
     pub tablebase_wdl_sha256: String,
-    pub antichess_dtw: bool,
+    pub distance_tables: Vec<String>,
     pub elapsed_ms: u64,
     pub shorten_requested: bool,
     pub shorten: Option<ShortenState>,
@@ -173,11 +174,13 @@ impl Header {
                     .into(),
             );
         }
-        if self.antichess_dtw && !want.antichess_dtw {
-            return Err(
-                "checkpoint used Antichess depth-to-win tablebases: pass --tablebases to resume"
-                    .into(),
-            );
+        let mut used = self.distance_tables.iter();
+        if let Some(name) = used.find(|name| !want.distance_tables.contains(name)) {
+            return Err(format!(
+                "checkpoint used {} tables of distances to a win, {name} among them: pass \
+                 --tablebases with them to resume",
+                self.distance_tables.len()
+            ));
         }
         let saved_bounded = self.most.is_some() || self.shorten.is_some();
         let want_bounded = want.most.is_some() || self.shorten.is_some();
@@ -189,10 +192,10 @@ impl Header {
         })
     }
 
-    /// Nominal table megabytes matching `Table::new` (`0` for the 1-cluster
-    /// minimum created by `Table::new(0)`).
+    /// Nominal table megabytes matching `Table::new` (`0` for the minimum of
+    /// `LEAST_CLUSTERS` created by `Table::new(0)`).
     fn table_mb(table_clusters: usize) -> usize {
-        if table_clusters <= 1 {
+        if table_clusters <= LEAST_CLUSTERS {
             0
         } else {
             Table::bytes_for_clusters(table_clusters).div_ceil(1 << 20)
@@ -277,7 +280,7 @@ impl Header {
             "tablebase_wins": self.tablebase_wins,
             "tablebase_pieces": self.tablebase_pieces,
             "tablebase_wdl_sha256": self.tablebase_wdl_sha256,
-            "antichess_dtw": self.antichess_dtw,
+            "distance_tables": self.distance_tables,
             "nodes": self.nodes,
             "elapsed_ms": self.elapsed_ms,
             "mates_kept": self.mates_kept,
@@ -373,6 +376,14 @@ impl Header {
             }
             _ => return Err("damaged checkpoint header: bad shorten".into()),
         };
+        let names = |names: &Vec<Value>| {
+            let names = names.iter().map(|name| name.as_str().map(str::to_owned));
+            names.collect::<Option<_>>()
+        };
+        let distance_tables = value["distance_tables"]
+            .as_array()
+            .and_then(names)
+            .ok_or("damaged checkpoint header: bad distance_tables")?;
         let table_clusters = usize_field("table_clusters")?;
         let proofs_places = usize_field("proofs_places")?;
         let proofs_used = usize_field("proofs_used")?;
@@ -390,7 +401,7 @@ impl Header {
             tablebase_wins: bool_field("tablebase_wins")?,
             tablebase_pieces: u32_field("tablebase_pieces")?,
             tablebase_wdl_sha256: text("tablebase_wdl_sha256")?,
-            antichess_dtw: bool_field("antichess_dtw")?,
+            distance_tables,
             nodes: u64_field("nodes")?,
             elapsed_ms: u64_field("elapsed_ms")?,
             mates_kept: bool_field("mates_kept")?,
@@ -429,7 +440,7 @@ pub fn save<V: Rules>(path: &Path, search: &Dfpn<'_, V>, meta: Meta<'_>) -> Resu
         tablebase_wins: search.tablebase_wins(),
         tablebase_pieces: meta.tablebase_pieces,
         tablebase_wdl_sha256: meta.tablebase_wdl_sha256,
-        antichess_dtw: meta.antichess_dtw,
+        distance_tables: meta.distance_tables,
         nodes: search.nodes,
         elapsed_ms: meta.elapsed_ms,
         mates_kept: search.mates_kept_flag(),
@@ -648,7 +659,7 @@ mod tests {
 
     use shakmaty::Color;
 
-    use super::{Compatibility, Meta, ShortenState, load, peek, save};
+    use super::{Compatibility, LEAST_CLUSTERS, Meta, ShortenState, load, peek, save};
     use crate::board::{Position, from_fen};
     use crate::chess;
     use crate::dfpn::{Board as _, Dfpn, Guide};
@@ -702,7 +713,7 @@ mod tests {
                 most: None,
                 tablebase_pieces: 0,
                 tablebase_wdl_sha256: String::new(),
-                antichess_dtw: false,
+                distance_tables: Vec::new(),
                 elapsed_ms: 123,
                 shorten_requested: false,
                 shorten: None,
@@ -730,7 +741,7 @@ mod tests {
             tablebase_wins: false,
             tablebase_pieces: 0,
             tablebase_wdl_sha256: "",
-            antichess_dtw: false,
+            distance_tables: &[],
         };
         let (clusters, places) = header.target_geometry(None).unwrap();
 
@@ -760,11 +771,7 @@ mod tests {
                     resumed.nodes
                 );
             }
-            let written = crate::format::write(&root, Color::White, len, None, |pos| {
-                let b = Position::of(pos);
-                resumed.proof_move(&b).map(|m| b.to_shakmaty(m))
-            })
-            .unwrap();
+            let written = crate::format::from_search(&resumed, &root, len, None, 1).unwrap();
             let checked = crate::chess::check::check_proof("resumed", &written.bytes, None);
             assert_eq!(checked["valid"], true, "{checked}");
         }
@@ -802,7 +809,7 @@ mod tests {
                 most: None,
                 tablebase_pieces: 0,
                 tablebase_wdl_sha256: String::new(),
-                antichess_dtw: false,
+                distance_tables: Vec::new(),
                 elapsed_ms: 10,
                 shorten_requested: false,
                 shorten: None,
@@ -821,7 +828,7 @@ mod tests {
             tablebase_wins: false,
             tablebase_pieces: 0,
             tablebase_wdl_sha256: "",
-            antichess_dtw: false,
+            distance_tables: &[],
         };
         let (clusters, places) = header.target_geometry(None).unwrap();
         let mut resumed =
@@ -830,13 +837,70 @@ mod tests {
         load(&path, &mut resumed, &compat).unwrap();
         assert!(!resumed.mates_kept_flag());
         let len = resumed.solve(&root).unwrap();
-        let written = crate::format::write(&root, Color::White, len, None, |pos| {
-            let b = Position::of(pos);
-            resumed.proof_move(&b).map(|m| b.to_shakmaty(m))
-        })
-        .unwrap();
+        let written = crate::format::from_search(&resumed, &root, len, None, 1).unwrap();
         let checked = crate::chess::check::check_proof("resumed", &written.bytes, None);
         assert_eq!(checked["valid"], true, "{checked}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An Antichess search taken up from a checkpoint goes on node for node as
+    /// one taken up where it stopped: the checkpoint keeps all that it learned,
+    /// how far off its starting numbers were included.
+    #[test]
+    fn an_antichess_search_resumes_as_if_never_saved() {
+        let dir = temp_dir("antichess");
+        let path = dir.join("run.pvrc");
+        let root: shakmaty::variant::Antichess =
+            chess::parse_fen("rnbqkbnr/1ppppppp/p7/8/8/4P3/PPPP1PPP/RNBQKBNR w - - 0 2").unwrap();
+        let board = <variant::Antichess as crate::chess::Rules>::Board::of(&root);
+        let canon = chess::fen(&root);
+        let most = Some(25);
+
+        let mut kept = Dfpn::<variant::Antichess>::for_rules(Color::White, (2, 2), 1).unwrap();
+        kept.set_most(25);
+        kept.set_limit(1_000);
+        assert_eq!(kept.solve(&root), None);
+        let header = save(
+            &path,
+            &kept,
+            Meta {
+                variant: "antichess",
+                root: canon.clone(),
+                root_hash: board.hash(),
+                root_counter: board.halfmoves(),
+                most,
+                tablebase_pieces: 0,
+                tablebase_wdl_sha256: String::new(),
+                distance_tables: Vec::new(),
+                elapsed_ms: 5,
+                shorten_requested: false,
+                shorten: None,
+            },
+        )
+        .unwrap();
+        let compat = Compatibility {
+            variant: "antichess",
+            root: &canon,
+            root_hash: board.hash(),
+            root_counter: board.halfmoves(),
+            attacker: Color::White,
+            most,
+            tablebase_wins: false,
+            tablebase_pieces: 0,
+            tablebase_wdl_sha256: "",
+            distance_tables: &[],
+        };
+        let mut resumed = Dfpn::<variant::Antichess>::for_rules(Color::White, (2, 2), 1).unwrap();
+        resumed.set_most(25);
+        load(&path, &mut resumed, &compat).unwrap();
+        assert_eq!((header.nodes, resumed.nodes), (kept.nodes, kept.nodes));
+        let [kept, resumed] = [kept, resumed].map(|mut search| {
+            search.stopped = false;
+            search.set_limit(3_000);
+            assert_eq!(search.solve(&root), None);
+            (search.nodes, search.root_numbers)
+        });
+        assert_eq!(resumed, kept);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -851,6 +915,7 @@ mod tests {
             chess::parse_fen("rnbqkbnr/ppp1pppp/3p4/8/8/4P3/PPPP1PPP/RNBQKBNR w - - 0 2").unwrap();
         let board = <variant::Antichess as crate::chess::Rules>::Board::of(&root);
         let canon = chess::fen(&root);
+        let tables = ["KvK", "KvR", "RvR"].map(str::to_owned);
 
         let mut search = Dfpn::<variant::Antichess>::for_rules(Color::White, (2, 2), 1).unwrap();
         search.set_most(14);
@@ -868,7 +933,7 @@ mod tests {
                 most: Some(14),
                 tablebase_pieces: 0,
                 tablebase_wdl_sha256: String::new(),
-                antichess_dtw: true,
+                distance_tables: tables[..2].to_vec(),
                 elapsed_ms: 5,
                 shorten_requested: true,
                 shorten: Some(ShortenState {
@@ -894,7 +959,7 @@ mod tests {
             tablebase_wins: false,
             tablebase_pieces: 0,
             tablebase_wdl_sha256: "",
-            antichess_dtw: true,
+            distance_tables: &tables[..2],
         };
         // Compatibility mismatches must all be rejected cleanly.
         assert!(header.validate(&ok).is_ok());
@@ -930,14 +995,14 @@ mod tests {
                 })
                 .is_err()
         );
-        assert!(
-            header
-                .validate(&Compatibility {
-                    antichess_dtw: false,
-                    ..ok
-                })
-                .is_err()
-        );
+        // It goes on with more tables, never with fewer.
+        for (given, resumes) in [(&tables[..], true), (&tables[1..], false)] {
+            let want = Compatibility {
+                distance_tables: given,
+                ..ok
+            };
+            assert_eq!(header.validate(&want).is_ok(), resumes);
+        }
         let mut dropped = header.clone();
         dropped.most = None;
         dropped.shorten = None;
@@ -979,9 +1044,9 @@ mod tests {
                 })
                 .is_err()
         );
-        // Nominal 0 MB table (1 cluster) + 1 MB proofs must stay at 1 MB.
+        // Nominal 0 MB table + 1 MB proofs must stay at 1 MB.
         let mut one_mb = header.clone();
-        one_mb.table_clusters = 1;
+        one_mb.table_clusters = LEAST_CLUSTERS;
         one_mb.proofs_places = crate::proofs::Proofs::places_for_bytes(1 << 20);
         assert_eq!(
             super::Header::memory_mb_for(one_mb.table_clusters, one_mb.proofs_places),
@@ -1027,7 +1092,7 @@ mod tests {
         dst.set_most(14);
         let need = dst.solve(&root).unwrap();
         assert!(need <= 14);
-        let written = crate::chess::format::from_search(&dst, &root, need).unwrap();
+        let written = crate::chess::format::from_search(&dst, &root, need, None).unwrap();
         let checked = crate::chess::check::check_proof("anti", &written.bytes, None);
         assert_eq!(checked["valid"], true, "{checked}");
         fs::remove_dir_all(dir).unwrap();

@@ -39,8 +39,8 @@
 //! `--variant chess`, `chess960`, `3check`, `crazyhouse` and `antichess` have
 //! `prove`, `bench` and `check` do the same for those variants (`cli_chess`),
 //! and `--variant atomic-layer` for Atomic on the search those games share,
-//! without what Atomic's own adds; Antichess's own commands (`serve`,
-//! `unpack-tables`) stay in `cli_antichess` behind the `antichess` feature.
+//! without what Atomic's own adds; Antichess's own command (`serve`) stays in
+//! `cli_antichess` behind the `antichess` feature.
 //! `prove` and `bench` are one code for every game (`run`), which asks a game
 //! for what its commands have of their own (`Commanded`): so each game's
 //! results hold the same fields, a game's name (`variant`) but for Atomic's.
@@ -56,11 +56,12 @@ use shakmaty::{Color, Position as _, variant::Atomic};
 // `check` shares no code with the rest, in either direction: see its
 // documentation.
 use provari::chess::Rules;
+use provari::chess::format::{Decides, Proved, Walked, from_search, outline_search};
 use provari::{
-    STACK, board, checkpoint, dfpn, format, lines, model, nnue, position, search, tablebase,
-    variant, walk,
+    STACK, board, checkpoint, dfpn, format, lines, model, nnue, position, tablebase, variant, walk,
 };
 
+use cli_tables::Opened;
 use dfpn::{Board as _, Dfpn, Guide};
 use tablebase::Tablebase;
 
@@ -68,6 +69,7 @@ mod benchmark;
 #[cfg(feature = "antichess")]
 mod cli_antichess;
 mod cli_chess;
+mod cli_tables;
 mod signal;
 mod text;
 mod uci;
@@ -210,8 +212,6 @@ struct Options {
     /// Antichess `serve`: the MB of `--memory` for the table, the rest for
     /// proofs.
     table: Option<usize>,
-    /// Antichess: the most MB tolius's tables' unpacked blocks take.
-    tablebase_memory: Option<usize>,
     /// Antichess `serve`: keeps what earlier searches learned.
     share: bool,
 }
@@ -234,7 +234,7 @@ fn main() {
             Err(error) => Err(error),
         },
         "bench" => bench(rest),
-        "serve" | "unpack-tables" => antichess_only(command, rest),
+        "serve" => serve(rest),
         "eval" => evaluate(rest),
         "line" => line(rest),
         "refine" => refine(rest),
@@ -264,27 +264,21 @@ fn main() {
     }
 }
 
-/// The commands Antichess alone has: `serve` and `unpack-tables`
-/// (`cli_antichess`).
-fn antichess_only(command: &str, args: &[String]) -> Result<(), String> {
+/// `provari serve`, which Antichess alone has (`cli_antichess`).
+fn serve(args: &[String]) -> Result<(), String> {
     let (free, options) = parse(args)?;
     if options.checkpoint.is_some() {
         return Err("--checkpoint is for prove".into());
     }
     if options.variant != "antichess" {
-        return Err(format!("{command} is for --variant antichess"));
+        return Err("serve is for --variant antichess".into());
     }
     #[cfg(feature = "antichess")]
-    return match command {
-        "serve" => cli_antichess::serve(&free, &options),
-        _ => cli_antichess::unpack_tables(&free),
-    };
+    return cli_antichess::serve(&free, &options);
     #[cfg(not(feature = "antichess"))]
     {
         let _ = free;
-        Err(format!(
-            "{command} needs a provari built with --features antichess-tablebases"
-        ))
+        Err("serve needs a provari built with --features antichess".into())
     }
 }
 
@@ -331,7 +325,8 @@ Main options:
   --threads N              each search's threads, which share its memory
   --attacker white|black   whose win to prove (by default, the side to move's)
   --most N                 only wins in at most N attacker moves
-  --tablebases DIR[:DIR]   Syzygy tables (WDL/DTZ) for chess, atomic, antichess
+  --tablebases DIR[:DIR]   Syzygy tables (WDL/DTZ) for chess, atomic, antichess,
+                           and varibases' distances (.dtw.vbt) for the last two
   --tablebase-wins         stop proofs at tablebase wins instead of mating
   --tablebase-playout M    DTZ mate playout: auto, 0 (off), or max pieces
   --network FILE           the game's network from varifish, to guide the search
@@ -382,7 +377,6 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Options), String> {
         checkpoint: None,
         checkpoint_every: None,
         table: None,
-        tablebase_memory: None,
         share: false,
     };
     let mut free = Vec::new();
@@ -464,10 +458,6 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Options), String> {
                 _ => return Err("--checkpoint-every takes positive seconds".into()),
             },
             "--table" => options.table = Some(value()?.parse().map_err(|_| "bad --table")?),
-            "--tablebase-memory" => {
-                options.tablebase_memory =
-                    Some(value()?.parse().map_err(|_| "bad --tablebase-memory")?)
-            }
             "--share" => options.share = true,
             // A misspelled option would otherwise pass for a FEN's field, a
             // move or a file, and a run go on without it.
@@ -481,13 +471,8 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Options), String> {
         return Err("--checkpoint-every needs --checkpoint".into());
     }
     if options.variant != "antichess" {
-        let defer_tb_mem = options.checkpoint.is_some() && !options.variant_given;
         let antichess = [
             ("--table", options.table.is_some()),
-            (
-                "--tablebase-memory",
-                options.tablebase_memory.is_some() && !defer_tb_mem,
-            ),
             ("--share", options.share),
         ];
         if let Some((name, _)) = antichess.iter().find(|(_, given)| *given) {
@@ -708,8 +693,9 @@ fn warn(missing: &str) {
 }
 
 /// What every search shares: the tablebases, the network, and the model.
+#[derive(Default)]
 struct Inputs {
-    tablebase: Option<Tablebase>,
+    tables: Opened<board::Atom>,
     network: Option<nnue::Network>,
     model: Option<model::Model>,
 }
@@ -730,11 +716,7 @@ impl Inputs {
             .map(model::Model::load)
             .transpose()?;
         let inputs = Inputs {
-            tablebase: options
-                .tablebases
-                .as_deref()
-                .map(|dir| Tablebase::open(dir).map_err(|e| format!("tablebases: {e}")))
-                .transpose()?,
+            tables: Opened::open(options.tablebases.as_deref())?,
             network,
             model,
         };
@@ -776,12 +758,13 @@ impl Inputs {
     ) -> Result<Dfpn<'_>, std::collections::TryReserveError> {
         let mut search = Dfpn::try_with_threads(
             root,
-            self.tablebase.as_ref(),
+            self.tables.syzygy.as_ref(),
             self.guide(options),
             options.deadline(),
             options.memory(),
             options.threads,
         )?;
+        self.equip(&mut search);
         ready(&mut search, root, attacker, options);
         Ok(search)
     }
@@ -798,15 +781,23 @@ impl Inputs {
     ) -> Result<Dfpn<'_>, std::collections::TryReserveError> {
         let mut search = Dfpn::try_with_threads_exact(
             root,
-            self.tablebase.as_ref(),
+            self.tables.syzygy.as_ref(),
             self.guide(options),
             options.deadline(),
             table_clusters,
             proofs_places,
             options.threads,
         )?;
+        self.equip(&mut search);
         ready(&mut search, root, attacker, options);
         Ok(search)
+    }
+
+    /// Gives a new search the tables of distances to a win, if there are any.
+    fn equip(&self, search: &mut Dfpn<'_>) {
+        if let Some(distances) = self.tables.distances {
+            search.aid().set_distances(distances);
+        }
     }
 }
 
@@ -850,7 +841,7 @@ fn ready<G: Commanded>(
 /// search is made for it, and how its proofs are written. As with the
 /// search, what the games share is here, and a game names only what it has
 /// of its own: Atomic nearly all of it, until its board is the others'.
-trait Commanded: Rules {
+trait Commanded: Proved {
     /// What a command opens once for all its searches: the guide and the
     /// tables its options name.
     type Inputs: Sync + Send + 'static;
@@ -858,8 +849,7 @@ trait Commanded: Rules {
     const MODEL: Option<&'static str> = None;
     /// The extension of a proof's file in the game's format.
     const EXTENSION: &'static str = provari::chess::format::EXTENSION;
-    /// Whether `--network`, `--tablebases` and `--tablebase-memory` are for
-    /// the game.
+    /// Whether `--network` and `--tablebases` are for the game.
     const AIDED: bool = false;
     /// Whether `--network` is for the game, where the others are not.
     const NETWORKED: bool = false;
@@ -893,10 +883,6 @@ trait Commanded: Rules {
             (
                 "--tablebase-playout",
                 options.tablebase_playout.is_some() && !tabled,
-            ),
-            (
-                "--tablebase-memory",
-                options.tablebase_memory.is_some() && !aided,
             ),
             ("--objective", options.objective.is_some()),
             ("--pgn", options.pgn.is_some()),
@@ -967,10 +953,10 @@ trait Commanded: Rules {
         Ok(String::new())
     }
 
-    /// Whether Antichess depth-to-win (`.an0`) tablebases are loaded, which
-    /// omit <= 4-piece proofs from `Proofs` and recompute them on demand.
-    fn antichess_dtw(_: &Self::Inputs) -> bool {
-        false
+    /// The endings whose tables of distances to a win are loaded, whose
+    /// positions' proofs a search leaves out of what it keeps.
+    fn distance_tables(_: &Self::Inputs) -> Vec<String> {
+        Vec::new()
     }
 
     /// Gives a new search what the command opened for the game.
@@ -989,40 +975,43 @@ trait Commanded: Rules {
         }
     }
 
-    /// Reads the proof of `attacker`'s win in `moves` back from a search
-    /// and writes it into `path`, if given: in the format the games share
-    /// (`chess::format`), or the game's own, by `threads` threads where its
-    /// writer takes them and, with `longest`, with a longest line of it for
-    /// people.
-    #[allow(clippy::too_many_arguments)]
+    /// The verdicts that end lines of a search's proofs, where it lets the
+    /// tables end them.
+    fn verdicts<'a>(
+        _: &Dfpn<'_, Self>,
+        _: &'a Self::Inputs,
+    ) -> Option<Box<Decides<'a, Self::Kind>>> {
+        None
+    }
+
+    /// Reads the proof of a win in `moves` back from a search and writes it
+    /// into `path`, if given, by `threads` threads where the game's writer
+    /// takes them.
     fn write(
         search: &Dfpn<'_, Self>,
-        _: &Self::Inputs,
+        inputs: &Self::Inputs,
         root: &Self::Pos,
-        _attacker: Color,
         moves: u32,
         path: Option<&Path>,
-        longest: bool,
         _threads: usize,
     ) -> Result<Written, String> {
-        let proof = provari::chess::format::from_search(search, root, moves)?;
-        if let Some(path) = path {
-            provari::chess::format::save(path, &proof.bytes)?;
-        }
-        let longest = match longest {
-            true => {
-                let (_, mut read) = lines::open::<Self::Pos>(&proof.bytes, &())?;
-                Some(read.longest_line(root, &())?)
-            }
-            false => None,
-        };
-        Ok(Written {
-            length: proof.header.moves,
-            count: proof.header.positions as usize,
-            tablebases: false,
-            longest,
-            bytes: proof.bytes,
-        })
+        let verdicts = Self::verdicts(search, inputs);
+        let proof = from_search(search, root, moves, verdicts.as_deref())?;
+        Written::kept(proof, path)
+    }
+
+    /// What `write` tells of a win where nobody asks for the proof itself:
+    /// with tables of distances, a proof can take far longer to write than
+    /// its win took to find.
+    fn outline(
+        search: &Dfpn<'_, Self>,
+        inputs: &Self::Inputs,
+        root: &Self::Pos,
+        moves: u32,
+        _threads: usize,
+    ) -> Result<Written, String> {
+        let verdicts = Self::verdicts(search, inputs);
+        Ok(outline_search(search, root, moves, verdicts.as_deref())?.into())
     }
 
     /// What a search's result says for the game beyond what every game's
@@ -1051,12 +1040,11 @@ trait Commanded: Rules {
         search: &Dfpn<'_, Self>,
         inputs: &Self::Inputs,
         root: &Self::Pos,
-        attacker: Color,
+        _attacker: Color,
         length: u32,
     ) -> Result<(u32, bool, Vec<shakmaty::Move>), String> {
-        let written = Self::write(search, inputs, root, attacker, length, None, true, 1)?;
-        let (line, _) = written.longest.unwrap_or_default();
-        Ok((written.length, written.tablebases, line))
+        let written = Self::outline(search, inputs, root, length, 1)?;
+        Ok((written.length, written.tablebases, written.longest.0))
     }
 
     /// A result for people (`text::result`).
@@ -1067,7 +1055,7 @@ trait Commanded: Rules {
 
 /// Atomic's commands: the guide and the tablebases its options name, people
 /// shown a status line and a result in words, and
-/// proofs written from its search's moves (`write_proof`).
+/// proofs written from its search's moves (`format::write`).
 impl Commanded for variant::Atomic {
     type Inputs = Inputs;
     const MODEL: Option<&'static str> = Some("atomic-model");
@@ -1079,11 +1067,8 @@ impl Commanded for variant::Atomic {
     }
 
     /// Atomic's commands read every option but Antichess's, which `parse`
-    /// refuses unless deferred while resuming a checkpoint.
-    fn refuse(options: &Options) -> Result<(), String> {
-        if options.tablebase_memory.is_some() {
-            return Err("--tablebase-memory is for --variant antichess".into());
-        }
+    /// refuses.
+    fn refuse(_: &Options) -> Result<(), String> {
         Ok(())
     }
 
@@ -1122,55 +1107,66 @@ impl Commanded for variant::Atomic {
     }
 
     fn tablebase_pieces(inputs: &Inputs) -> u32 {
-        inputs.tablebase.as_ref().map_or(0, Tablebase::proof_pieces)
+        let syzygy = inputs.tables.syzygy.as_ref();
+        syzygy.map_or(0, Tablebase::proof_pieces)
     }
 
     fn tablebase_wdl_sha256(inputs: &Inputs) -> Result<String, String> {
-        inputs
-            .tablebase
-            .as_ref()
-            .map_or_else(|| Ok(String::new()), Tablebase::wdl_fingerprint)
+        let syzygy = inputs.tables.syzygy.as_ref();
+        syzygy.map_or_else(|| Ok(String::new()), Tablebase::wdl_fingerprint)
+    }
+
+    fn distance_tables(inputs: &Inputs) -> Vec<String> {
+        inputs.tables.names()
     }
 
     fn write(
         search: &Dfpn<'_>,
         inputs: &Inputs,
         root: &Atomic,
-        attacker: Color,
         moves: u32,
         path: Option<&Path>,
-        longest: bool,
         threads: usize,
     ) -> Result<Written, String> {
-        let tablebase = inputs
-            .tablebase
-            .as_ref()
-            .filter(|_| search.tablebase_wins());
-        search.with_moves_ahead(threads, |winning_move| {
-            write_proof(
-                root,
-                attacker,
-                moves,
-                tablebase,
-                path,
-                longest,
-                winning_move,
-            )
-        })
+        let syzygy = inputs.tables.syzygy.as_ref();
+        let tablebase = syzygy.filter(|_| search.tablebase_wins());
+        let proof = format::from_search(search, root, moves, tablebase, threads)?;
+        Written::kept(proof, path)
     }
 
-    fn told(_: &Dfpn<'_>, _: &mut Value) {}
+    /// Writes the proof all the same unless tables of distances tell its wins and
+    /// no line may end at Syzygy's.
+    fn outline(
+        search: &Dfpn<'_>,
+        inputs: &Inputs,
+        root: &Atomic,
+        moves: u32,
+        threads: usize,
+    ) -> Result<Written, String> {
+        if !search.aid_kept().has_distances() || search.ends_at_syzygy() {
+            return Self::write(search, inputs, root, moves, None, threads);
+        }
+        Ok(format::outline_search(search, root, moves, threads)?.into())
+    }
+
+    /// How many positions the tables of distances settled, where there are any.
+    fn told(search: &Dfpn<'_>, result: &mut Value) {
+        let aid = search.aid_kept();
+        if aid.has_distances() {
+            result["tablebase_hits"] = json!(aid.hits);
+        }
+    }
 
     fn verdict(inputs: &Inputs, pos: &Atomic) -> Option<bool> {
-        lines::Verdicts::verdict(&inputs.tablebase.as_ref(), pos)
+        lines::Verdicts::verdict(&inputs.tables.syzygy.as_ref(), pos)
     }
 
     fn tablebase_move(inputs: &Inputs, pos: &Atomic) -> Option<shakmaty::Move> {
-        inputs.tablebase.as_ref()?.best_winning_move(pos)
+        inputs.tables.syzygy.as_ref()?.best_winning_move(pos)
     }
 
-    /// Atomic's proof read back as written, whose tables end lines only when
-    /// `TablebaseWins` is enabled and not under `go mate`.
+    /// Its tables end lines only when `TablebaseWins` is enabled and not under
+    /// `go mate`.
     fn described(
         search: &Dfpn<'_>,
         inputs: &Inputs,
@@ -1178,25 +1174,18 @@ impl Commanded for variant::Atomic {
         attacker: Color,
         length: u32,
     ) -> Result<(u32, bool, Vec<shakmaty::Move>), String> {
-        let tables = inputs
-            .tablebase
-            .as_ref()
-            .filter(|_| search.tablebase_wins());
-        let proof = format::write(root, attacker, length, tables, |pos| {
-            let board = board::Position::of(pos);
-            search.proof_move(&board).map(|m| board.to_shakmaty(m))
-        })?;
-        let (_, mut read) = lines::open::<Atomic>(&proof.bytes, &tables)?;
-        let (mut line, _) = read.longest_line(root, &tables)?;
+        let written = Self::outline(search, inputs, root, length, 1)?;
+        let (mut line, _) = written.longest;
         if line.is_empty() && root.turn() == attacker {
             let pos = board::Position::of(root);
             line.extend(
                 search
-                    .winning_move(root, &(pos.hash(), pos.halfmoves()))
+                    .proof_move(&pos)
+                    .map(|m| pos.to_shakmaty(m))
                     .or_else(|| Self::tablebase_move(inputs, root)),
             );
         }
-        Ok((proof.header.moves, proof.header.tablebases > 0, line))
+        Ok((written.length, written.tablebases, line))
     }
 }
 
@@ -1264,7 +1253,7 @@ fn run_inner<G: Commanded>(
     } else {
         String::new()
     };
-    let antichess_dtw = G::antichess_dtw(inputs);
+    let distance_tables = G::distance_tables(inputs);
     let compat = checkpoint::Compatibility {
         variant: options.variant,
         root: &canon_fen,
@@ -1275,7 +1264,7 @@ fn run_inner<G: Commanded>(
         tablebase_wins: options.tablebase_wins,
         tablebase_pieces: tb_pieces,
         tablebase_wdl_sha256: &tb_wdl_sha256,
-        antichess_dtw,
+        distance_tables: &distance_tables,
     };
     if let Some(header) = resume
         && let Err(error) = header.validate(&compat)
@@ -1384,7 +1373,7 @@ fn run_inner<G: Commanded>(
                 most: options.most,
                 tablebase_pieces: tb_pieces,
                 tablebase_wdl_sha256: tb_wdl_sha256.clone(),
-                antichess_dtw,
+                distance_tables: distance_tables.clone(),
                 elapsed_ms,
                 shorten_requested: options.shorten,
                 shorten,
@@ -1430,7 +1419,7 @@ fn run_inner<G: Commanded>(
             let (deadline, may_continue) = next_slice(*remaining_secs, options.checkpoint_every);
             search.set_deadline(deadline);
             let prior_slice = *session_search;
-            let shortening = search.shorten(&root, best, |search, _| {
+            let shortening = search.shorten(&root, best, done.nodes, |search, _| {
                 done.ms =
                     prior_elapsed_ms + (prior_slice + slice_start.elapsed()).as_millis() as u64;
                 done.nodes = search.nodes;
@@ -1564,20 +1553,11 @@ fn run_inner<G: Commanded>(
             && save_error.is_none()
             && let Some(length) = moves
         {
-            // The first win as written, which can already be shorter than
-            // the search's own length, as the walk takes each position's
-            // shortest proof. Account for the walk against the search budget
-            // so shortening preserves the original deadline and `mate_ms`.
-            let walk_start = Instant::now();
-            let first = G::write(&search, inputs, &root, attacker, length, None, false, 1)
-                .map_or(length, |written| written.length);
-            let walk_elapsed = walk_start.elapsed();
-            session_search += walk_elapsed;
-            if let Some(rem) = &mut remaining_secs {
-                *rem = (*rem - walk_elapsed.as_secs_f64()).max(0.0);
-            }
+            // The proof as written can already be shorter, as each position's
+            // shortest proof goes into it. But writing it can take longer than
+            // the search did, and the next passes find as much within few nodes.
             let done = Shortened {
-                first,
+                first: length,
                 first_ms,
                 first_nodes: search.nodes,
                 passes: 0,
@@ -1587,7 +1567,7 @@ fn run_inner<G: Commanded>(
             };
             let (best, done, state) = run_shorten(
                 &mut search,
-                length.min(first),
+                length,
                 done,
                 &mut session_search,
                 &mut remaining_secs,
@@ -1599,17 +1579,12 @@ fn run_inner<G: Commanded>(
         }
     }
 
-    let written = moves.map(|moves| {
-        G::write(
-            &search,
-            inputs,
-            &root,
-            attacker,
-            moves,
-            proof,
-            longest,
-            options.threads,
-        )
+    let written = moves.map(|moves| match proof {
+        Some(path) => {
+            let (path, threads) = (Some(path), options.threads);
+            G::write(&search, inputs, &root, moves, path, threads)
+        }
+        None => G::outline(&search, inputs, &root, moves, options.threads),
     });
     let (full, dropped, short_drops) = (
         search.proofs_full(),
@@ -1740,7 +1715,8 @@ fn run_inner<G: Commanded>(
             }
             // For people: a longest line, and whether lines may end at
             // tablebase wins, which makes the length a bound.
-            if let Some((line, at_table)) = written.longest {
+            if longest {
+                let (line, at_table) = written.longest;
                 let line: Vec<String> = line
                     .into_iter()
                     .map(|m| provari::chess::move_to_uci(m, G::CHESS960))
@@ -1768,7 +1744,7 @@ fn run_inner<G: Commanded>(
     result
 }
 
-/// What `--shorten` did after the first win: its length as written, when and
+/// What `--shorten` did after the first win: its length as searched, when and
 /// after how many nodes it was found, the passes run, when and after how many
 /// nodes the best win was found, and whether the last pass settled that no
 /// shorter win exists.
@@ -1782,55 +1758,52 @@ struct Shortened {
     shortest: bool,
 }
 
-/// A proof read back: its length as written, the number of moves written,
-/// whether lines may end at tablebase wins, and a longest line, with whether
-/// it ends at one, if asked for.
+/// A proof written: its length, the number of moves written, whether lines may
+/// end at tablebase wins, and a longest line, with whether it ends at one.
 struct Written {
     length: u32,
     count: usize,
     tablebases: bool,
-    longest: Option<(Vec<shakmaty::Move>, bool)>,
-    /// The proof's file.
+    longest: (Vec<shakmaty::Move>, bool),
+    /// The proof's file, empty for an outline.
     bytes: Vec<u8>,
 }
 
-/// Reads the proof of `attacker`'s win from a root back from the search,
-/// with each position's shortest proof at its counter, and writes it into
-/// `path` if given, in the proof format every game shares (`format`).
-/// Returns its length as written and the moves it writes, with `longest` a
-/// longest line of it too (`lines`).
-#[allow(clippy::too_many_arguments)]
-fn write_proof(
-    root: &Atomic,
-    attacker: Color,
-    moves: u32,
-    tablebase: Option<&Tablebase>,
-    path: Option<&Path>,
-    longest: bool,
-    mut winning_move: impl FnMut(&Atomic, &search::Key) -> Option<shakmaty::Move>,
-) -> Result<Written, String> {
-    let proof = format::write(root, attacker, moves, tablebase, |pos| {
-        let board = provari::board::Position::of(pos);
-        winning_move(pos, &(board.hash(), board.halfmoves()))
-    })?;
-    if let Some(path) = path {
-        provari::chess::format::save(path, &proof.bytes)?;
-    }
-    let header = &proof.header;
-    let longest = match longest {
-        true => {
-            let (_, mut read) = lines::open::<Atomic>(&proof.bytes, &tablebase)?;
-            Some(read.longest_line(root, &tablebase)?)
+impl Written {
+    /// A proof, its file written into `path`, if given.
+    fn kept(
+        proof: provari::chess::format::Written,
+        path: Option<&Path>,
+    ) -> Result<Written, String> {
+        if let Some(path) = path {
+            provari::chess::format::save(path, &proof.bytes)?;
         }
-        false => None,
-    };
-    Ok(Written {
-        length: header.moves,
-        count: header.positions as usize,
-        tablebases: header.tablebases > 0,
-        longest,
-        bytes: proof.bytes,
-    })
+        Ok(proof.into())
+    }
+}
+
+impl From<provari::chess::format::Written> for Written {
+    fn from(proof: provari::chess::format::Written) -> Written {
+        Written {
+            length: proof.header.moves,
+            count: proof.header.positions as usize,
+            tablebases: proof.header.tablebases > 0,
+            longest: proof.longest,
+            bytes: proof.bytes,
+        }
+    }
+}
+
+impl From<provari::chess::format::Outline> for Written {
+    fn from(outline: provari::chess::format::Outline) -> Written {
+        Written {
+            length: outline.moves,
+            count: 0,
+            tablebases: outline.tablebases > 0,
+            longest: outline.longest,
+            bytes: Vec::new(),
+        }
+    }
 }
 
 /// `provari refine PROOF --out REFINED.pvr`: makes a proof of any game, from
@@ -1884,12 +1857,13 @@ fn refine_as<G: Commanded>(
     };
     let inputs = G::open(options)?;
     let use_tb_leaves = header.tablebases > 0 || options.tablebase_wins;
+    let told = !G::distance_tables(&inputs).is_empty();
     let result = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(STACK)
             .spawn_scoped(scope, || {
                 let tables = Verdicts::<G>(&inputs, use_tb_leaves);
-                let (root, attacker, moves) = walk::strategy::<G::Pos>(header, indices, &tables)?;
+                let (root, attacker, moves) = walk::strategy::<G::Kind>(header, indices, &tables)?;
                 let settings = provari::refine::Settings {
                     objective,
                     nodes: options.nodes,
@@ -1924,10 +1898,13 @@ fn refine_as<G: Commanded>(
                     let Some(length) = search.solve(next) else {
                         return Ok((search.nodes, None));
                     };
-                    let proof = G::write(search, &inputs, next, attacker, length, None, false, 1)?;
+                    let proof = G::write(search, &inputs, next, length, None, 1)?;
                     let (header, indices) = provari::chess::format::decode(&proof.bytes)?;
-                    let moves = walk::strategy::<G::Pos>(&header, &indices, &tables)?.2;
-                    Ok((search.nodes, Some(moves)))
+                    let moves = walk::strategy::<G::Kind>(&header, &indices, &tables)?.2;
+                    // A win that the tables of distances tell takes no nodes to
+                    // find, but its positions take time to write.
+                    let written = if told { header.positions } else { 0 };
+                    Ok((search.nodes.max(written), Some(moves)))
                 };
                 let (moves, result) = provari::refine::refine(
                     &root,
@@ -1937,7 +1914,7 @@ fn refine_as<G: Commanded>(
                     &settings,
                     &mut search,
                 )?;
-                provari::refine::write(G::NAME, &root, attacker, &tables, &out, &moves)?;
+                provari::refine::write::<G::Kind>(&root, attacker, &tables, &out, &moves)?;
                 Ok::<_, String>(result)
             })
             .expect("cannot start the refinement")
@@ -2323,7 +2300,9 @@ fn line(args: &[String]) -> Result<(), String> {
         .ok_or("usage: provari line PROOF [MOVES]")?;
     let bytes = fs::read(input).map_err(|error| format!("{input}: {error}"))?;
     let (header, indices) = provari::chess::format::decode(&bytes)?;
-    use shakmaty::variant::{Antichess, Crazyhouse, ThreeCheck};
+    use provari::board::Atom;
+    use provari::chess::position::{Anti, Chess960, Crazy, Standard, ThreeChecks};
+    use shakmaty::variant::Antichess;
     enum LineTables {
         None,
         Atomic(Tablebase),
@@ -2356,27 +2335,29 @@ fn line(args: &[String]) -> Result<(), String> {
                 let (played, until) = (played.as_str(), options.until);
                 match (header.variant, &tables) {
                     ("atomic", LineTables::Atomic(tb)) => {
-                        show_line::<Atomic>(header, indices, &Some(tb), played, pgn, until)
+                        show_line::<Atom>(header, indices, &Some(tb), played, pgn, until)
                     }
-                    ("atomic", _) => show_line::<Atomic>(header, indices, &(), played, pgn, until),
-                    ("chess" | "chess960", LineTables::Chess(tb)) => {
-                        show_line::<shakmaty::Chess>(header, indices, &Some(tb), played, pgn, until)
+                    ("atomic", _) => show_line::<Atom>(header, indices, &(), played, pgn, until),
+                    ("chess", LineTables::Chess(tb)) => {
+                        show_line::<Standard>(header, indices, &Some(tb), played, pgn, until)
                     }
-                    ("chess" | "chess960", _) => {
-                        show_line::<shakmaty::Chess>(header, indices, &(), played, pgn, until)
+                    ("chess", _) => show_line::<Standard>(header, indices, &(), played, pgn, until),
+                    ("chess960", LineTables::Chess(tb)) => {
+                        show_line::<Chess960>(header, indices, &Some(tb), played, pgn, until)
+                    }
+                    ("chess960", _) => {
+                        show_line::<Chess960>(header, indices, &(), played, pgn, until)
                     }
                     ("3check", _) => {
-                        show_line::<ThreeCheck>(header, indices, &(), played, pgn, until)
+                        show_line::<ThreeChecks>(header, indices, &(), played, pgn, until)
                     }
                     ("crazyhouse", _) => {
-                        show_line::<Crazyhouse>(header, indices, &(), played, pgn, until)
+                        show_line::<Crazy>(header, indices, &(), played, pgn, until)
                     }
                     ("antichess", LineTables::Antichess(tb)) => {
-                        show_line::<Antichess>(header, indices, &Some(tb), played, pgn, until)
+                        show_line::<Anti>(header, indices, &Some(tb), played, pgn, until)
                     }
-                    ("antichess", _) => {
-                        show_line::<Antichess>(header, indices, &(), played, pgn, until)
-                    }
+                    ("antichess", _) => show_line::<Anti>(header, indices, &(), played, pgn, until),
                     (other, _) => Err(format!("a proof of {other}, which provari does not read")),
                 }
             })
@@ -2390,15 +2371,15 @@ fn line(args: &[String]) -> Result<(), String> {
 
 /// Shows a proof's lines in its game, as `line` prints them, and writes its
 /// tree where `pgn` names a file.
-fn show_line<P: provari::chess::Game>(
+fn show_line<K: Walked>(
     header: &provari::chess::format::Header,
     indices: &[u32],
-    tables: &impl lines::Verdicts<P>,
+    tables: &impl lines::Verdicts<K::Shakmaty>,
     played: &str,
     pgn: Option<&Path>,
     until: Option<u32>,
 ) -> Result<Value, String> {
-    let (root, mut proof) = lines::of::<P>(header, indices, tables)?;
+    let (root, mut proof) = lines::of::<K>(header, indices, tables)?;
     let (result, text) = lines::show(root, &mut proof, tables, played, pgn.is_some(), until)?;
     if let (Some(path), Some(text)) = (pgn, text) {
         fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -2411,7 +2392,7 @@ mod tests {
     use std::path::Path;
 
     use serde_json::{Value, json};
-    use shakmaty::{Color, Position as _, uci::UciMove, variant::Atomic};
+    use shakmaty::Color;
 
     use super::{Inputs, Options, parse};
 
@@ -2430,11 +2411,7 @@ mod tests {
     #[test]
     fn says_how_a_game_ended() {
         let (_, options) = parse(&[]).unwrap();
-        let inputs = Inputs {
-            tablebase: None,
-            network: None,
-            model: None,
-        };
+        let inputs = Inputs::default();
         let exploded = "rnbq1bnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQ - 0 1";
         let result = run(exploded, None, &options, &inputs, None);
         assert_eq!(result["found"], false);
@@ -2458,11 +2435,7 @@ mod tests {
     fn proves_a_win_for_either_side() {
         let args =
             |args: &[&str]| -> Vec<String> { args.iter().map(|arg| (*arg).to_owned()).collect() };
-        let inputs = Inputs {
-            tablebase: None,
-            network: None,
-            model: None,
-        };
+        let inputs = Inputs::default();
         // White's bishop has just checked; both king moves let it explode
         // the king.
         let fen = "rnbq1b1r/pp1pk2p/2pBppp1/8/3PP3/2N5/PPP2P1P/R2QKB1R b KQ - 1 1";
@@ -2490,11 +2463,7 @@ mod tests {
     fn searches_with_threads() {
         let args =
             |args: &[&str]| -> Vec<String> { args.iter().map(|arg| (*arg).to_owned()).collect() };
-        let inputs = Inputs {
-            tablebase: None,
-            network: None,
-            model: None,
-        };
+        let inputs = Inputs::default();
         let fen = "r1b1kb1r/pp1p1qp1/2n1p3/1B3P1p/3PP3/2P5/PP4PP/R2QK2R w KQkq - 0 1";
         let given = ["--nodes", "1000000", "--memory", "16", "--threads", "3"];
         let (_, options) = parse(&args(&given)).unwrap();
@@ -2969,63 +2938,6 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
-    /// A win whose positions have two moves at two counters is written as
-    /// the search gives its moves: White's rook positions A (rook c7, king
-    /// e8) and B (rook f7, king d8) each reach the other by a rook move and
-    /// the king's only reply, and each win by a check and a mate; Black's
-    /// pawn reaches h5 at once or a move later, so White meets A and B at
-    /// the counters 2 and 4 and, after its rook has gone round, at 10 and 8.
-    /// Below the counter 6 A goes to B and B checks, and from 6 on, or asked
-    /// for the moves that hold furthest, B goes to A and A checks. No line
-    /// repeats a position either way, so the checker accepts both.
-    #[test]
-    fn writes_two_moves_a_position_at_two_counters() {
-        let fen = "2Nk1N2/2R4p/3PP3/8/7P/8/8/6K1 w - - 0 1";
-        let root = provari::position(fen).unwrap();
-        let script = |pos: &Atomic, furthest: bool| {
-            let high = furthest || pos.halfmoves() >= 6;
-            let board = pos.board().to_string();
-            let uci = match (board.as_str(), high) {
-                ("2Nk1N2/2R4p/3PP3/8/7P/8/8/6K1", _) => "g1h1",
-                ("2N1kN2/2R4p/3PP3/8/7P/8/8/7K" | "2N1kN2/2R5/3PP2p/8/7P/8/7K/8", _) => "c7e7",
-                ("2Nk1N2/2R5/3PP2p/8/7P/8/8/7K" | "2Nk1N2/2R5/3PP3/7p/7P/8/8/7K", _) => "h1h2",
-                ("2N1kN2/2R5/3PP3/7p/7P/8/7K/8", true) => "c7e7",
-                ("2N1kN2/2R5/3PP3/7p/7P/8/7K/8", false) => "c7f7",
-                ("2Nk1N2/5R2/3PP3/7p/7P/8/7K/8", true) => "f7c7",
-                ("2Nk1N2/5R2/3PP3/7p/7P/8/7K/8", false) => "f7d7",
-                ("2Nk1N2/2R5/3PP3/7p/7P/8/7K/8", _) => "c7b7",
-                ("2N1kN2/1R6/3PP3/7p/7P/8/7K/8", _) => "b7a7",
-                ("2Nk1N2/R7/3PP3/7p/7P/8/7K/8", _) => "a7g7",
-                ("2N1kN2/6R1/3PP3/7p/7P/8/7K/8", _) => "g7f7",
-                (board, _) if board.starts_with("2Nk1N2/4R") => "e7e8",
-                (board, _) if board.starts_with("2N1kN2/3R") => "d7d8",
-                _ => return None,
-            };
-            uci.parse::<UciMove>().ok()?.to_move(pos).ok()
-        };
-        let base = std::env::temp_dir().join(format!("provari-circle-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        for furthest in [false, true] {
-            let path = base.join("win.pvr");
-            let written = super::write_proof(
-                &root,
-                Color::White,
-                9,
-                None,
-                Some(&path),
-                false,
-                |pos, _| script(pos, furthest),
-            )
-            .unwrap();
-            let bytes = std::fs::read(&path).unwrap();
-            let checked = provari::chess::check::check_proof("win", &bytes, None);
-            assert_eq!(checked["valid"], true, "{checked}");
-            assert_eq!(checked["moves"], written.length, "{checked}");
-        }
-        std::fs::remove_dir_all(base).unwrap();
-    }
-
     #[test]
     fn checkpoint_paths_follow_platform_case_rules() {
         let dir = std::env::temp_dir().join(format!("provari-paths-{}", std::process::id()));
@@ -3076,11 +2988,7 @@ mod tests {
     fn tells_the_line_a_search_stopped_on() {
         let args =
             |args: &[&str]| -> Vec<String> { args.iter().map(|arg| (*arg).to_owned()).collect() };
-        let inputs = Inputs {
-            tablebase: None,
-            network: None,
-            model: None,
-        };
+        let inputs = Inputs::default();
         let people = Some(super::text::Status {
             every: None,
             terminal: false,
@@ -3446,11 +3354,7 @@ mod tests {
         }
 
         // 3. Mid-`--shorten` pause and resume via `run_inner` to inspect JSON directly.
-        let inputs = Inputs {
-            tablebase: None,
-            network: None,
-            model: None,
-        };
+        let inputs = Inputs::default();
         let chess_inputs: <provari::variant::Chess as super::Commanded>::Inputs = (None, None);
         let shorten_fen = "4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1";
         let shorten_ckpt = base.join("shorten.ckpt");
