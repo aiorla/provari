@@ -17,9 +17,9 @@
 //!
 //! A position is played on a copy, as the search keeps the positions of its
 //! line. Its key is shakmaty's (`chess::key`), kept up to date by each move,
-//! and its moves come in shakmaty's order, so that the search is the same
-//! search on either board, node for node: the tests check both against
-//! shakmaty's rules. Castling is standard, the kings on the e-file and the
+//! and its moves come in the order of `chess::listed`, so that the search is
+//! the same search on shakmaty's board, node for node: the tests check both
+//! against shakmaty's rules. Castling is standard, the kings on the e-file and the
 //! rooks in the corners, but in Chess960 (`Chess960`), which castles from
 //! wherever the king and its rook stand on their first rank
 //! (`Kind::CHESS960`); the other games pay nothing for it. Antichess has no
@@ -223,6 +223,34 @@ pub(crate) fn piece_hash(square: Square, piece: Piece) -> u64 {
 pub struct Placement {
     pub squares: u64,
     pub material: u64,
+}
+
+/// How the defender stands, as far as the search tells its positions apart by
+/// it to learn (`dfpn::learned`): each part one key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Siege {
+    /// The move that led there: its piece, its square and whether it took one.
+    /// 0 at a root.
+    pub last: u64,
+    /// The defender's king and every piece next to it, of either side.
+    pub around: u64,
+    /// The defender's pieces but its pawns.
+    pub pieces: u64,
+}
+
+/// The part of a siege's keys of a piece, by its code, on a square.
+#[inline(always)]
+fn part(code: u8, square: Square) -> u64 {
+    let place = u64::from(code) << 6 | square as u64;
+    let mixed = place.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed ^ mixed >> 32).wrapping_mul(0xD6E8_FEB8_6659_FD93)
+}
+
+/// The square of a king and those next to it.
+fn next_to(king: Option<Square>) -> Bitboard {
+    king.map_or(Bitboard::EMPTY, |king| {
+        attacks::king_attacks(king).with(king)
+    })
 }
 
 /// A piece's part of its side's material.
@@ -795,7 +823,8 @@ pub trait Kind: Clone + Send + Sync + Sized + 'static {
     const CHESS960: bool = false;
     /// Fewest pieces on the board at which delayed quiet-move grouping and
     /// network guidance activate (`0` disables the endgame cutoff, e.g. for
-    /// variants with pieces in hand or check counters).
+    /// variants with pieces in hand or check counters). A standard chess search
+    /// without a bound needs one more for its network.
     const MIN_ENDGAME_PIECES: u32 = 0;
     /// Whether the game accepts standard chess Syzygy tables (`.rtbw`/`.rtbz`).
     const SYZYGY: bool = false;
@@ -884,6 +913,21 @@ pub trait Kind: Clone + Send + Sync + Sized + 'static {
     #[inline(always)]
     fn loses(_: &Self::Mover<'_>, _: Move) -> bool {
         false
+    }
+
+    /// The squares that a legal move but castling empties, and whether it takes
+    /// a piece.
+    fn emptied(pos: &Position<Self>, m: Move) -> (Bitboard, bool) {
+        if Position::<Self>::dropped(m).is_some() {
+            return (Bitboard::EMPTY, false);
+        }
+        let (from, to) = (m.from(), m.to());
+        let taken = if m.is_en_passant() {
+            Bitboard::from_square(Square::from_coords(to.file(), from.rank()))
+        } else {
+            pos.occupied & Bitboard::from_square(to)
+        };
+        (taken.with(from), taken.any())
     }
 
     /// How many legal moves a position has.
@@ -1826,7 +1870,7 @@ impl<K: Kind> Position<K> {
                 .any(|from| self.passes_safely(from, passed))
     }
 
-    /// The legal moves, in shakmaty's order.
+    /// The legal moves, in the order of `chess::listed`.
     pub fn moves(&self) -> Moves {
         let mut moves = Moves::new();
         self.generate(&mut moves);
@@ -2015,7 +2059,7 @@ impl<K: Kind> Position<K> {
         false
     }
 
-    /// The legal moves in shakmaty's order: taking en passant; then, out of
+    /// The legal moves in their order: taking en passant; then, out of
     /// check, the pawns', the knights', the bishops', the rooks', the
     /// queens' and the king's, and castling to the king's side and to the
     /// queen's; in check, the king's first and then the others' that take
@@ -2089,7 +2133,7 @@ impl<K: Kind> Position<K> {
         }
     }
 
-    /// Antichess's moves in shakmaty's order: the captures if there is one,
+    /// Antichess's moves in their order: the captures if there is one,
     /// those in passing first, and else the moves to empty squares.
     fn takes_or_moves<S: Sink>(&self, sink: &mut S) {
         let us = self.turn;
@@ -2466,6 +2510,100 @@ impl<K: Kind> Position<K> {
         sides
     }
 
+    /// How `defender` stands, the move that led here not known.
+    pub fn siege(&self, defender: Color) -> Siege {
+        Siege {
+            last: 0,
+            around: self.parts(self.occupied & next_to(self.king_of(defender))),
+            pieces: self.parts(self.but_pawns(defender)),
+        }
+    }
+
+    fn king_of(&self, color: Color) -> Option<Square> {
+        self.by(color, Role::King).first()
+    }
+
+    fn but_pawns(&self, color: Color) -> Bitboard {
+        self.colors[side(color)] & !self.roles[PAWN as usize]
+    }
+
+    /// The key of the pieces on these squares, none of them empty.
+    fn parts(&self, squares: Bitboard) -> u64 {
+        squares.into_iter().fold(0, |key, square| {
+            key ^ part(self.squares[square as usize], square)
+        })
+    }
+
+    /// How `defender` stands after each legal move that leaves it its king,
+    /// from how it stands now.
+    #[inline(always)]
+    pub fn siege_after(&self, defender: Color, before: Siege) -> impl Fn(Move) -> Siege {
+        let king = self.king_of(defender);
+        let (near, own) = (next_to(king), self.but_pawns(defender));
+        move |m| {
+            let (from, to) = (m.from(), m.to());
+            if !m.is_normal() || self.occupied.contains(to) || king == Some(from) {
+                return self.siege_after_other(defender, &before, m);
+            }
+            // Only one piece moves.
+            let moved = self.squares[from as usize];
+            let (leaves, arrives) = (part(moved, from), part(moved, to));
+            let among = |squares: Bitboard, square, part| {
+                if squares.contains(square) { part } else { 0 }
+            };
+            Siege {
+                last: arrives.rotate_left(32),
+                around: before.around ^ among(near, from, leaves) ^ among(near, to, arrives),
+                pieces: before.pieces ^ among(own, from, leaves ^ arrives),
+            }
+        }
+    }
+
+    /// The same after a move that takes, castles, promotes or drops a piece, or
+    /// of the king.
+    #[inline(never)]
+    fn siege_after_other(&self, defender: Color, before: &Siege, m: Move) -> Siege {
+        let king = self.king_of(defender);
+        let (near, own) = (next_to(king), self.but_pawns(defender));
+        let (to, dropped) = (m.to(), Self::dropped(m));
+        let placed = match dropped.or(m.promotion()) {
+            Some(role) => code(role.of(self.turn)),
+            None => self.squares[m.from() as usize],
+        };
+        let arrives = |takes| part(placed | u8::from(takes) << 4, to);
+        if dropped.is_none() && Self::castles(m) {
+            let siege = self.play(m).siege(defender);
+            return Siege {
+                last: arrives(false).rotate_left(32),
+                ..siege
+            };
+        }
+        let (emptied, takes) = K::emptied(self, m);
+        let (mut around, mut pieces) = (before.around, before.pieces);
+        for square in emptied & (near | own) {
+            let gone = part(self.squares[square as usize], square);
+            around ^= if near.contains(square) { gone } else { 0 };
+            pieces ^= if own.contains(square) { gone } else { 0 };
+        }
+        // What takes a piece in Atomic is gone itself.
+        if !(K::OWN_MOVES && takes) {
+            let stands = arrives(false);
+            around ^= if near.contains(to) { stands } else { 0 };
+            if self.turn == defender && placed & 7 != PAWN {
+                pieces ^= stands;
+            }
+            if king == Some(m.from()) && dropped.is_none() {
+                let left = self.occupied & !emptied & !Bitboard::from_square(to);
+                around = stands ^ self.parts(left & next_to(Some(to)));
+            }
+        }
+        Siege {
+            last: arrives(takes).rotate_left(32),
+            around,
+            pieces,
+        }
+    }
+
     /// The square a pawn passes over in a legal move of two squares, where a
     /// pawn stands to take it.
     #[inline(always)]
@@ -2591,7 +2729,7 @@ impl<K: Kind> Position<K> {
         self.key_after(m, &self.aim())
     }
 
-    /// Each legal move in shakmaty's order, with the key of the position
+    /// Each legal move in the order of `moves`, with the key of the position
     /// after it and whether it starts the 50-move counter again.
     pub fn each_child(&self, mut each: impl FnMut(Move, u64, bool)) {
         let mover = K::Mover::of(self);
@@ -3540,7 +3678,7 @@ pub(crate) mod tests {
     };
 
     use super::{Anti, Chess960, Crazy, Kind, Movers, Pins as _, Position, Standard, ThreeChecks};
-    use crate::chess::{Ending, Game, ending, fen, key, packed, parse_fen, parse_fen_as};
+    use crate::chess::{Ending, Game, ending, fen, key, listed, packed, parse_fen, parse_fen_as};
 
     const START: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
     /// Perft's usual positions; others with castling either way, pins,
@@ -3579,7 +3717,7 @@ pub(crate) mod tests {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         for _ in 0..plies {
             visit(&pos);
-            let legal = pos.legal_moves();
+            let legal = listed(&pos);
             if legal.is_empty() {
                 break;
             }
@@ -3655,13 +3793,14 @@ pub(crate) mod tests {
     }
 
     /// Along random games from these starts, the position of a game against
-    /// shakmaty's: its moves in shakmaty's order, their count without the
+    /// shakmaty's: its moves in their order (`listed`), their count without the
     /// list, where the search's history counts each, its keys before and
     /// after each move, its checks, counters, endings and material. Returns
     /// how often it met castling, en passant, promotions, a pawn to take in
     /// passing, checks, finished games, material that cannot win, castling
     /// rights lost, and drops.
     fn plays_as<K: Kind>(starts: &[&str]) -> [u32; 9] {
+        use super::Siege;
         use crate::dfpn::Board as _;
 
         let mut seen = [0u32; 9];
@@ -3680,10 +3819,10 @@ pub(crate) mod tests {
                         assert_eq!(own.halfmoves(), pos.halfmoves(), "{at}");
                         assert_eq!(own.turn(), pos.turn(), "{at}");
                         assert_eq!(own.pieces() as usize, pos.board().occupied().count());
-                        let legal = pos.legal_moves();
-                        let listed = own.moves();
+                        let legal = listed(pos);
+                        let moves = own.moves();
                         let packed: Vec<_> = legal.iter().map(|&m| packed(m)).collect();
-                        assert_eq!(listed.as_slice(), &packed[..], "{at}");
+                        assert_eq!(moves.as_slice(), &packed[..], "{at}");
                         assert_eq!(own.count(), legal.len(), "{at}");
                         assert_eq!(own.has_legal_move(), !legal.is_empty(), "{at}");
                         assert_eq!(own.ending(legal.len()), ending(pos, legal.len()), "{at}");
@@ -3695,8 +3834,8 @@ pub(crate) mod tests {
                         let mut children = Vec::new();
                         own.each_child(|m, key, zeroes| children.push((m, key, zeroes)));
                         assert_eq!(children.len(), legal.len(), "{at}");
-                        for ((&m, &short), listed) in
-                            legal.iter().zip(listed.as_slice()).zip(children)
+                        for ((&m, &short), child) in
+                            legal.iter().zip(moves.as_slice()).zip(children)
                         {
                             assert_eq!(own.to_shakmaty(short), m, "{at}");
                             let place = m.role() as usize * 64 + short.to() as usize;
@@ -3704,7 +3843,7 @@ pub(crate) mod tests {
                             let mut after = pos.clone();
                             after.play_unchecked(m);
                             let after_key = key(&after);
-                            assert_eq!(listed, (short, after_key, m.is_zeroing()), "{at} {m:?}");
+                            assert_eq!(child, (short, after_key, m.is_zeroing()), "{at} {m:?}");
                             let child = own.play(short);
                             // Played to its known key, it is the same position.
                             let keyed = own.play_to(short, after_key);
@@ -3724,6 +3863,15 @@ pub(crate) mod tests {
                             assert_eq!(child.is_check(), after.is_check(), "{at} {m:?}");
                             let placements = own.placements_after(&own.placements(), short);
                             assert_eq!(placements, child.placements(), "{at} {m:?}");
+                            for defender in Color::ALL {
+                                // Antichess has none, one or several kings.
+                                if K::ANTI || child.by(defender, Role::King).is_empty() {
+                                    continue;
+                                }
+                                let siege = own.siege_after(defender, own.siege(defender))(short);
+                                let stands = Siege { last: 0, ..siege };
+                                assert_eq!(stands, child.siege(defender), "{at} {m:?}");
+                            }
                             // The child played is the child read afresh.
                             let afresh: Position<K> = Position::of(&after);
                             assert_eq!(child.count(), afresh.count(), "{at} {m:?}");
@@ -3844,7 +3992,7 @@ pub(crate) mod tests {
     }
 
     /// Atomic, from the same starts: a game with moves of its own
-    /// (`crate::board::Atom`) lists them in shakmaty's order, with
+    /// (`crate::board::Atom`) lists them in the same order, with
     /// shakmaty's keys, and ends where shakmaty's rules end it.
     #[test]
     fn atomic_plays_as_shakmaty() {
@@ -3886,7 +4034,7 @@ pub(crate) mod tests {
 
     /// Crazyhouse, from the same starts and from starts with pieces in hand
     /// and promoted pieces on the board, the last in a check that only a
-    /// pawn put in its way ends: drops in shakmaty's order, in check
+    /// pawn put in its way ends: drops in their order, in check
     /// only in a single checker's way, the hands and the promoted pieces in
     /// the keys, and a promoted piece taken as a pawn.
     #[test]
@@ -4013,7 +4161,7 @@ pub(crate) mod tests {
         ] {
             let queens: Chess = parse_fen(fen).unwrap();
             let own: Position = Position::of(&queens);
-            let moves: Vec<_> = queens.legal_moves().into_iter().map(packed).collect();
+            let moves: Vec<_> = listed(&queens).into_iter().map(packed).collect();
             assert_eq!(own.moves().as_slice(), &moves[..], "{fen}");
             assert_eq!((own.count(), moves.len()), (count, count), "{fen}");
         }
@@ -4058,7 +4206,7 @@ pub(crate) mod tests {
                     for _ in 0..80 {
                         let own = Position::<K>::of(&pos);
                         let mover = K::Mover::of_for(&own, true, true);
-                        let legal = pos.legal_moves();
+                        let legal = listed(&pos);
                         if legal.is_empty() {
                             break;
                         }

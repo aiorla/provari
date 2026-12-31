@@ -1,14 +1,14 @@
 [package]
 name = "provari"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 publish = false
 description = "A chess solver written in Rust that produces verifiable proofs of forced wins. Supports Atomic, Antichess, Chess960, Crazyhouse and Three-check."
 license = "GPL-3.0-or-later"
 
 [dependencies]
-shakmaty = { version = "=0.30.3", features = ["variant"] }
-shakmaty-syzygy = { version = "0.28.1", features = ["variant"] }
+shakmaty = { version = "=0.31.0", features = ["variant"] }
+shakmaty-syzygy = { version = "0.29.0", features = ["variant"] }
 serde_json = "1"
 sha2 = { version = "0.11.1", default-features = false }
 zstd = { version = "0.13.3", default-features = false }
@@ -18,11 +18,7 @@ zstd = { version = "0.13.3", default-features = false }
 memmap2 = "0.9"
 
 [target.'cfg(all(any(unix, windows), target_pointer_width = "64"))'.dependencies]
-shakmaty-syzygy = { version = "0.28.1", features = ["mmap"] }
-
-# Published 0.30.3 panics on Crazyhouse positions with over 450 legal moves.
-[patch.crates-io]
-shakmaty = { git = "https://github.com/niklasf/shakmaty", rev = "0eee17887bfc60085243d683cd41a71f87f1e18d" }
+shakmaty-syzygy = { version = "0.29.0", features = ["mmap"] }
 
 [features]
 # Antichess's own command (`serve`) and Fairy-Stockfish's network beside

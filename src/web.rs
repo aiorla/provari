@@ -37,12 +37,12 @@ use shakmaty::{Chess, Color, Position};
 
 use crate::chess::format::{Header, Proved};
 use crate::chess::search::over;
-use crate::chess::{Game, Networks, Rules, check, move_to_uci};
+use crate::chess::{Game, Networks, Rules, check, listed, move_to_uci};
 use crate::clock::Instant;
 use crate::dfpn::{self, Dfpn, Guide};
 use crate::lines::{self, Verdicts};
 use crate::model::Model;
-use crate::nnue::{Evaluated, Network, WHOLE};
+use crate::nnue::{Evaluated, Network};
 use crate::tablebase::{Memory, Tablebase, Verdict};
 use crate::variant;
 use crate::{format, position};
@@ -57,7 +57,7 @@ unsafe extern "C" {
 }
 
 /// Varifish's network for a game, read whole.
-type Whole<G> = Network<<<G as Networks>::Kind as Evaluated>::Net, WHOLE>;
+type Whole<G> = Network<<<G as Networks>::Kind as Evaluated>::Net>;
 
 /// What a worker loads once: Atomic's network, model and tables (apart for
 /// the checker), and the other games' networks (Chess and Chess960 share one).
@@ -199,8 +199,8 @@ fn game(request: &Value) -> Result<&str, String> {
     }
 }
 
-/// Loads a game's network from its file's bytes: Atomic's pruned for
-/// provari, the other games' varifish's, read whole (chess's for Chess960).
+/// Loads a game's network, varifish's, from its file's bytes (chess's for
+/// Chess960).
 ///
 /// # Safety
 ///
@@ -866,7 +866,7 @@ fn shown<G: Searched>(
     let (outcome, termination) = ending(pos);
     let mut moves = Vec::new();
     if outcome.is_none() {
-        for m in pos.legal_moves() {
+        for m in listed(pos) {
             let mut next = pos.clone();
             next.play_unchecked(m);
             moves.push(json!({

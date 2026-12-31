@@ -9,7 +9,7 @@ use std::time::Duration;
 use shakmaty::{Color, Position as _};
 
 use provari::chess::format::{self, Proved, Walked};
-use provari::chess::{Aid, Ending, Rules, ending, fen, key};
+use provari::chess::{Aid, Ending, Rules, ending, fen, key, listed};
 use provari::clock::Instant;
 use provari::dfpn::Dfpn;
 use provari::lines;
@@ -30,7 +30,7 @@ pub fn check_longest_line<G: Proved>(
     let told = format::outline_search(search, root, length, None).unwrap();
     let (_, mut proof) = lines::open::<G::Kind>(&written.bytes, &()).unwrap();
     let (line, _) = proof.longest_line(root, &()).unwrap();
-    assert_eq!((told.moves, told.tablebases), (moves, 0), "{at}");
+    assert_eq!((told.moves, told.tablebases), (moves, false), "{at}");
     for (found, at_table) in [&told.longest, &written.longest] {
         assert_eq!((found.len(), *at_table), (line.len(), false), "{at}");
         let mut pos = root.clone();
@@ -54,7 +54,7 @@ pub fn check_played_out<K: Walked>(
     for _ in 0..10 {
         let (mut pos, mut left, mut met) = (root.clone(), written.header.moves, HashSet::new());
         loop {
-            let (at, legal) = (fen(&pos), pos.legal_moves());
+            let (at, legal) = (fen(&pos), listed(&pos));
             let stands = ending(&pos, legal.len());
             if stands != Ending::Open {
                 assert_eq!(stands, Ending::Won(proof.attacker()), "{at}");

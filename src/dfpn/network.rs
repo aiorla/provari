@@ -18,7 +18,7 @@ use super::{Child, Dfpn, Value};
 use crate::board::Move;
 use crate::chess::position::Position;
 use crate::chess::{Aid, Rules, Start, Started};
-use crate::nnue::{Accumulator, Evaluated, Network, RefreshCache, Transformed, WHOLE};
+use crate::nnue::{Accumulator, Evaluated, Network, RefreshCache, Transformed};
 use crate::proofs::Proof;
 use crate::table::{Zeroed, large};
 use crate::tablebase::{Refutation, Syzygy, wdl_wins};
@@ -108,13 +108,13 @@ impl EvalCache {
     }
 }
 
-/// What a thread keeps of a network whose first layer has H values a side.
+/// What a thread keeps of a network.
 /// Stored in structure-of-arrays layout so per-ply invalidation touches a
 /// single L1 cache line (`computed`) rather than striding across accumulators.
-pub struct Frames<K: Evaluated, const H: usize> {
+pub struct Frames<K: Evaluated> {
     /// The first layer at each depth of the line, updated lazily ply-by-ply
     /// from the deepest computed ancestor when a position needs evaluation.
-    line: Vec<Accumulator<H>>,
+    line: Vec<Accumulator>,
     /// Whether `line[level]` holds the current position at `level` on the
     /// active search path.
     computed: Vec<bool>,
@@ -122,7 +122,7 @@ pub struct Frames<K: Evaluated, const H: usize> {
     /// `evals`, so deeper misses can materialize them one ply at a time.
     deferred: Vec<Option<Position<K>>>,
     /// The first layer at each king square, for the network's refreshes.
-    cache: Option<RefreshCache<H>>,
+    cache: Option<RefreshCache>,
     /// Shared lock-free direct-mapped cache of `(eval, extra)` keyed by
     /// position hash, avoiding repeated network evaluations across df-pn
     /// re-expansions, transpositions, and helper threads.
@@ -132,8 +132,8 @@ pub struct Frames<K: Evaluated, const H: usize> {
     transformed: Option<Box<Transformed>>,
 }
 
-impl<K: Evaluated, const H: usize> Default for Frames<K, H> {
-    fn default() -> Frames<K, H> {
+impl<K: Evaluated> Default for Frames<K> {
+    fn default() -> Frames<K> {
         Frames {
             line: Vec::new(),
             computed: Vec::new(),
@@ -145,9 +145,9 @@ impl<K: Evaluated, const H: usize> Default for Frames<K, H> {
     }
 }
 
-impl<K: Evaluated, const H: usize> Frames<K, H> {
+impl<K: Evaluated> Frames<K> {
     /// Creates thread frames attached to a shared evaluation cache.
-    pub(super) fn with_cache(evals: Option<Arc<EvalCache>>) -> Frames<K, H> {
+    pub(super) fn with_cache(evals: Option<Arc<EvalCache>>) -> Frames<K> {
         Frames {
             evals,
             ..Frames::default()
@@ -223,7 +223,7 @@ impl<K: Evaluated, const H: usize> Frames<K, H> {
     /// ancestor, kept out of line so the hot adjacent-ply path stays small.
     #[cold]
     #[inline(never)]
-    fn materialize_ancestors(&mut self, network: &Network<K::Net, H>, level: usize) {
+    fn materialize_ancestors(&mut self, network: &Network<K::Net>, level: usize) {
         if self.line.len() <= level {
             self.line.resize_with(level + 1, Accumulator::default);
         }
@@ -250,10 +250,10 @@ impl<K: Evaluated, const H: usize> Frames<K, H> {
     #[inline(always)]
     pub(super) fn ensure(
         &mut self,
-        network: &Network<K::Net, H>,
+        network: &Network<K::Net>,
         level: usize,
         pos: &Position<K>,
-    ) -> &Accumulator<H> {
+    ) -> &Accumulator {
         if self.computed.len() <= level {
             self.computed.resize(level + 1, false);
         }
@@ -281,7 +281,7 @@ impl<K: Evaluated, const H: usize> Frames<K, H> {
     #[inline(always)]
     pub(super) fn value_with(
         &mut self,
-        network: &Network<K::Net, H>,
+        network: &Network<K::Net>,
         level: usize,
         pos: &Position<K>,
         key: u64,
@@ -315,7 +315,7 @@ impl<K: Evaluated, const H: usize> Frames<K, H> {
     #[inline(always)]
     pub(super) fn value(
         &mut self,
-        network: &Network<K::Net, H>,
+        network: &Network<K::Net>,
         level: usize,
         pos: &Position<K>,
     ) -> i32 {
@@ -329,10 +329,16 @@ impl<K: Evaluated, const H: usize> Frames<K, H> {
 /// for move, allocating no frame buffers.
 pub struct Networked<K>(PhantomData<K>);
 
+/// The fewest pieces at the root for the network to guide a standard chess
+/// search without a bound on its moves. From seven down the search needs more
+/// nodes with it than without it. Bounded searches and Chess960 go by
+/// `Kind::MIN_ENDGAME_PIECES`.
+const GUIDED_FROM: u32 = 8;
+
 /// Shared network, evaluation cache, and optional Syzygy tablebases for a
 /// `Networked<K>` search.
 pub struct NetworkedShared<'a, K: Evaluated> {
-    pub network: Option<&'a Network<K::Net, WHOLE>>,
+    pub network: Option<&'a Network<K::Net>>,
     pub tablebase: Option<&'a Syzygy<Chess>>,
     evaluations: Option<Arc<EvalCache>>,
 }
@@ -360,9 +366,9 @@ impl<K: Evaluated> Default for NetworkedShared<'_, K> {
 /// What each thread of such a game's search keeps: the network, optional
 /// Syzygy tablebases (chess / Chess960), and its first layers along the line.
 pub struct Guided<'a, K: Evaluated> {
-    network: Option<&'a Network<K::Net, WHOLE>>,
+    network: Option<&'a Network<K::Net>>,
     tablebase: Option<&'a Syzygy<Chess>>,
-    frames: Frames<K, WHOLE>,
+    frames: Frames<K>,
     shortening: bool,
     /// Guide step at each ply of the active line, inherited across noisy
     /// in-check and single-move forced positions.
@@ -370,13 +376,13 @@ pub struct Guided<'a, K: Evaluated> {
     /// Root evaluation from the attacker's perspective, centering the logistic
     /// band so imbalanced roots do not saturate EF-PN's tails.
     root_eval: Option<i32>,
-    /// Piece count at the root, gating guidance off on tiny endgames.
-    root_pieces: u32,
+    /// Whether this search uses the loaded network, decided at the root.
+    active: bool,
 }
 
 impl<'a, K: Evaluated> Guided<'a, K> {
     /// Has the network guide the searches that follow.
-    pub fn set_network(&mut self, network: &'a Network<K::Net, WHOLE>) {
+    pub fn set_network(&mut self, network: &'a Network<K::Net>) {
         let same = self.network.is_some_and(|old| std::ptr::eq(old, network));
         if !same || self.frames.shared_cache().is_none() {
             self.frames.set_cache(Arc::new(EvalCache::new()));
@@ -419,7 +425,7 @@ impl<K: Evaluated, R: Rules<Board = Position<K>, Aid = Networked<K>>> Aid<R> for
             shortening: false,
             steps: GuideSteps::default(),
             root_eval: None,
-            root_pieces: 0,
+            active: false,
         }
     }
 
@@ -443,12 +449,12 @@ impl<K: Evaluated, R: Rules<Board = Position<K>, Aid = Networked<K>>> Aid<R> for
         state.frames.reset();
         state.steps.clear();
         state.root_eval = None;
-        state.root_pieces = 0;
+        state.active = false;
     }
 
     #[inline(always)]
     fn active(state: &Self::State<'_>) -> bool {
-        !state.shortening && state.network.is_some()
+        state.active
     }
 
     #[inline(always)]
@@ -542,7 +548,8 @@ impl<K: Evaluated, R: Rules<Board = Position<K>, Aid = Networked<K>>> Aid<R> for
         {
             return false;
         }
-        let Some(wdl) = tb.probe_wdl_cached(after, hash, false) else {
+        // `Play::after` leaves the squares out, and the probe plays captures on them.
+        let Some(wdl) = tb.probe_wdl_cached(&after.with_squares(), hash, false) else {
             return false;
         };
         if wdl_wins(wdl, attacking) {
@@ -573,22 +580,26 @@ impl<K: Evaluated, R: Rules<Board = Position<K>, Aid = Networked<K>>> Aid<R> for
     }
 
     #[inline(always)]
-    fn expands(state: &mut Self::State<'_>, pos: &Position<K>, level: usize, _: u32) {
+    fn expands(state: &mut Self::State<'_>, pos: &Position<K>, level: usize, remaining: u32) {
         if level == 0 {
-            state.root_pieces = pos.occupied().count() as u32;
+            let unbounded_chess = R::NAME == crate::variant::Chess::NAME && remaining == u32::MAX;
+            let least = if unbounded_chess {
+                GUIDED_FROM
+            } else {
+                K::MIN_ENDGAME_PIECES
+            };
+            state.root_eval = None;
+            state.active = state.network.is_some() && !state.shortening && pos.pieces() >= least;
         }
-        if state.network.is_some() && !state.shortening {
+        if state.active {
             state.frames.enter(level);
-            if level == 0 {
-                state.root_eval = None;
-            }
             state.steps.enter(level);
         }
     }
 
     #[inline(always)]
     fn defer(state: &mut Self::State<'_>, pos: &Position<K>, level: usize) {
-        if state.network.is_some() && !state.shortening {
+        if state.active {
             state.frames.defer(level, pos);
             state.steps.defer(level);
         }
@@ -606,7 +617,7 @@ impl<K: Evaluated, R: Rules<Board = Position<K>, Aid = Networked<K>>> Aid<R> for
         children: &[Child],
         held: u32,
     ) -> Option<GuideStep> {
-        if search.var.aid.shortening {
+        if !search.var.aid.active {
             return None;
         }
         // Bare-king endings without attacker pawns are already scored per-child
@@ -618,9 +629,6 @@ impl<K: Evaluated, R: Rules<Board = Position<K>, Aid = Networked<K>>> Aid<R> for
             return None;
         }
         let network = search.var.aid.network?;
-        if K::MIN_ENDGAME_PIECES > 0 && search.var.aid.root_pieces < K::MIN_ENDGAME_PIECES {
-            return None;
-        }
         let level = search.path.len();
         let inherit = level > 0
             && (pos.is_check()
@@ -772,7 +780,7 @@ fn bare_king_factors<K: Evaluated>(
 #[inline(never)]
 fn band<K: Evaluated, R: Rules<Board = Position<K>, Aid = Networked<K>>>(
     search: &mut Dfpn<'_, R>,
-    network: &Network<K::Net, WHOLE>,
+    network: &Network<K::Net>,
     pos: &Position<K>,
     attacking: bool,
 ) -> GuideStep {
@@ -803,10 +811,7 @@ fn band<K: Evaluated, R: Rules<Board = Position<K>, Aid = Networked<K>>>(
         2.0 / (1.0 + (-(adjusted as f32) / spread).exp()),
     );
     if K::SYZYGY {
-        GuideStep::Scale {
-            proof: 1.0 + 2.5 * (2.0 - step),
-            disproof: 1.0 + 2.5 * step,
-        }
+        GuideStep::Gentle(step)
     } else {
         GuideStep::Band(step)
     }
@@ -871,6 +876,38 @@ mod tests {
     }
 
     #[test]
+    fn chess_without_a_bound_uses_its_network_from_eight_pieces() {
+        let network = nnue::tests::whole::<crate::chess::position::Standard>();
+        let mut search = Dfpn::<variant::Chess>::for_rules(Color::White, (2, 2), 1).unwrap();
+        search.aid().set_network(network);
+        for (fen, bound, guided) in [
+            ("4k2r/5pp1/8/8/8/8/5PP1/4K2R w - - 0 1", None, true),
+            ("4k2r/5p2/8/8/8/8/5PP1/4K2R w - - 0 1", None, false),
+            ("4k2r/5p2/8/8/8/8/5PP1/4K2R w - - 0 1", Some(4), true),
+            ("4k3/5p2/8/8/8/8/5PP1/4K2R w - - 0 1", Some(4), false),
+            ("4k2r/5pp1/8/8/8/8/5PP1/4K2R b - - 0 1", None, true),
+        ] {
+            let root = parse_fen_as(fen, false).unwrap();
+            search.clear();
+            search.set_bound(bound);
+            search.set_limit(search.nodes + 64);
+            search.solve(&root);
+            assert_eq!(search.aid_kept().root_eval.is_some(), guided, "{fen}");
+        }
+    }
+
+    #[test]
+    fn chess960_keeps_its_guide_at_seven_pieces() {
+        let network = nnue::tests::whole::<crate::chess::position::Standard>();
+        let root = parse_fen_as("4k2r/5p2/8/8/8/8/5PP1/4K2R w - - 0 1", true).unwrap();
+        let mut search = Dfpn::<variant::Chess960>::for_rules(Color::White, (2, 2), 1).unwrap();
+        search.aid().set_network(network);
+        search.set_limit(64);
+        search.solve(&root);
+        assert!(search.aid_kept().root_eval.is_some());
+    }
+
+    #[test]
     fn a_network_guides_chess960_sharing_chess_network() {
         guides::<variant::Chess960>(&[
             (4, "2rkr3/2p1p3/8/8/8/8/8/RK6 w A - 0 1"),
@@ -932,7 +969,7 @@ mod tests {
             parse_fen_as("r5rk/5p1p/5R2/4B3/8/8/7P/7K w - - 0 1", false).unwrap();
         let mut chess_search = Dfpn::<variant::Chess>::for_rules(Color::White, (16, 8), 1).unwrap();
         let chess_step = super::band(&mut chess_search, chess_net, &Play::of(&chess_pos), true);
-        assert!(matches!(chess_step, GuideStep::Scale { .. }));
+        assert!(matches!(chess_step, GuideStep::Gentle(_)));
 
         let tc_net = nnue::tests::whole::<crate::chess::position::ThreeChecks>();
         let tc_pos: shakmaty::variant::ThreeCheck =
@@ -991,13 +1028,13 @@ mod tests {
     /// thread or into helper threads via the shared `EvalCache`.
     #[test]
     fn switching_networks_clears_refresh_cache_for_main_and_helpers() {
-        use super::{Frames, Position, WHOLE};
+        use super::{Frames, Position};
         use crate::chess::Play;
         use crate::chess::position::Standard;
 
         let first = nnue::tests::whole::<Standard>();
         let file = nnue::tests::file_of::<Standard>();
-        let mut second = nnue::Network::<Standard, WHOLE>::from_bytes(&file).unwrap();
+        let mut second = nnue::Network::<Standard>::from_bytes(&file).unwrap();
         second.shift_biases(16);
 
         let root_pos: shakmaty::Chess =
@@ -1028,7 +1065,7 @@ mod tests {
         let main_val = search.aid().frames.value(&second, 1, &child_board);
         assert_eq!(main_val, second_expected);
 
-        let mut helper = Frames::<Standard, WHOLE>::with_cache(search.aid().frames.shared_cache());
+        let mut helper = Frames::<Standard>::with_cache(search.aid().frames.shared_cache());
         helper.enter(0);
         assert_eq!(helper.value(&second, 0, &child_board), second_expected);
     }

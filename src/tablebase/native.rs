@@ -1688,13 +1688,20 @@ pub(crate) struct NativeStore {
     pub dtz_piece_mask: u8,
 }
 
-// Each side has a nonempty multiset of six roles (including kings).
-// For n pieces on one side there are C(n+5,5) multisets. Pair the sides
-// without regard to colour, counting equal-sized pairs just once.
-fn antichess_proof_limit(counts: [usize; MAX_PIECES + 1]) -> u32 {
-    const MATERIALS: [usize; 5] = [21, 126, 567, 1932, 5754];
+/// The most pieces up to which every ending has its table, by how many endings of
+/// each number of pieces have one: 0 where not even the smallest all do.
+fn whole(one_king: bool, counts: [usize; MAX_PIECES + 1]) -> u32 {
+    // In Antichess each side has a nonempty multiset of six roles (including kings):
+    // for n pieces there are C(n+5,5). Elsewhere it has a king and a multiset of the
+    // other five: for n of those C(n+4,4). Pair the sides without regard to colour,
+    // counting equal-sized pairs just once.
+    let (fewest, endings) = if one_king {
+        (3, [5, 30, 110, 365, 1001])
+    } else {
+        (2, [21, 126, 567, 1932, 5754])
+    };
     let mut limit = 0;
-    for (size, needed) in (2..=ANTICHESS_FORMAT.max_pieces).zip(MATERIALS) {
+    for (size, needed) in (fewest..).zip(endings) {
         if counts[size as usize] != needed {
             break;
         }
@@ -1704,26 +1711,33 @@ fn antichess_proof_limit(counts: [usize; MAX_PIECES + 1]) -> u32 {
 }
 
 #[test]
-fn proof_coverage_stops_at_the_first_gap() {
+fn a_set_is_whole_up_to_the_first_gap() {
     let mut counts = [0, 0, 21, 126, 567, 1932, 5754, 0];
-    assert_eq!(antichess_proof_limit(counts), 6);
+    assert_eq!(whole(false, counts), 6);
     counts[5] -= 1;
-    assert_eq!(antichess_proof_limit(counts), 4);
+    assert_eq!(whole(false, counts), 4);
     counts[2] -= 1;
-    assert_eq!(antichess_proof_limit(counts), 0);
+    assert_eq!(whole(false, counts), 0);
+
+    let mut counts = [0, 0, 0, 5, 30, 110, 365, 1001];
+    assert_eq!(whole(true, counts), 7);
+    counts[6] = 12;
+    assert_eq!(whole(true, counts), 5);
+    counts[3] -= 1;
+    assert_eq!(whole(true, counts), 0);
 }
 
 impl NativeStore {
-    /// A proof records a piece limit, not the individual files it consulted.
-    /// Count unique WDL materials, ignoring DTZ and duplicate directories.
-    pub(super) fn antichess_proof_limit(&self) -> u32 {
+    /// The most pieces up to which every ending has its WDL table, whatever other
+    /// tables there are. DTZ tables and duplicates do not count.
+    pub(super) fn whole(&self) -> u32 {
         let mut counts = [0; MAX_PIECES + 1];
         for slot in &self.wdl.slots {
             if slot.key != 0 {
                 counts[slot.pieces] += 1;
             }
         }
-        antichess_proof_limit(counts)
+        whole(self.format.one_king, counts)
     }
 
     /// Validates that every registered WDL table eligible for `--tablebase-wins`
@@ -1940,41 +1954,11 @@ impl NativeStore {
 /// filename such as `KBNvK.rtbw` or `BBBBvB.stbz`.
 pub(crate) fn parse_filename(format: Format, path: &Path) -> Option<(u32, u64, bool)> {
     let ext = path.extension()?.to_str()?;
-    let stem = path.file_stem()?.to_str()?;
-    let (left, right) = stem.split_once('v')?;
-    if left.is_empty() || right.is_empty() || right.contains('v') {
+    let (pieces, key) = parse_ending(path.file_stem()?.to_str()?)?;
+    if format.one_king && !one_king_each(key) {
         return None;
     }
-    let pieces = (left.len() + right.len()) as u32;
-    if !(2..8).contains(&pieces) {
-        return None;
-    }
-    let encode = |side: &str| -> Option<u32> {
-        let mut counts = [0u32; 6];
-        for b in side.bytes() {
-            let role = match b {
-                b'P' => 0,
-                b'N' => 1,
-                b'B' => 2,
-                b'R' => 3,
-                b'Q' => 4,
-                b'K' => 5,
-                _ => return None,
-            };
-            counts[role] += 1;
-        }
-        Some(
-            counts[0]
-                | (counts[1] << 4)
-                | (counts[2] << 8)
-                | (counts[3] << 12)
-                | (counts[4] << 16)
-                | (counts[5] << 20),
-        )
-    };
-    let a = encode(left)?;
-    let b = encode(right)?;
-    let has_pawn = ((a | b) & 0xF) != 0;
+    let has_pawn = ((key >> 24 | key) & 0xF) != 0;
     let is_dtz = if ext == format.wdl_ext {
         false
     } else if format.pawnless_wdl_ext == Some(ext) {
@@ -1992,5 +1976,73 @@ pub(crate) fn parse_filename(format: Format, path: &Path) -> Option<(u32, u64, b
     } else {
         return None;
     };
-    Some((pieces, canonical_key(a, b), is_dtz))
+    Some((pieces, key, is_dtz))
+}
+
+/// The pieces a side can have, each counted in four bits of its half of a material
+/// key, from the lowest.
+const PIECES: &str = "PNBRQK";
+
+/// An ending's number of pieces and canonical material key, by its name (`KBNvK`).
+pub(crate) fn parse_ending(name: &str) -> Option<(u32, u64)> {
+    let (left, right) = name.split_once('v')?;
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    let pieces = (left.len() + right.len()) as u32;
+    if !(2..8).contains(&pieces) {
+        return None;
+    }
+    let encode = |side: &str| {
+        side.chars()
+            .try_fold(0, |key, piece| Some(key + (1 << (4 * PIECES.find(piece)?))))
+    };
+    Some((pieces, canonical_key(encode(left)?, encode(right)?)))
+}
+
+/// Whether each side of an ending has one king, as in every game but Antichess.
+pub(crate) fn one_king_each(key: u64) -> bool {
+    let kings = [key >> 20, key >> 44];
+    kings.iter().all(|count| count & 0xF == 1)
+}
+
+/// An ending's name, as its tables' files have it, by its canonical material key: the
+/// side with more pieces first, or with the better ones.
+pub(crate) fn ending_name(key: u64) -> String {
+    let side = |key: u64| -> String {
+        let count = |at: usize| (key >> (4 * at) & 0xF) as usize;
+        let pieces = PIECES.char_indices().rev();
+        let pieces = pieces.flat_map(|(at, piece)| std::iter::repeat_n(piece, count(at)));
+        pieces.collect()
+    };
+    let (better, other) = (side(key >> 24), side(key & 0xFF_FFFF));
+    if other.len() > better.len() {
+        format!("{other}v{better}")
+    } else {
+        format!("{better}v{other}")
+    }
+}
+
+#[test]
+fn an_ending_is_named_as_its_files() {
+    for name in ["KRvK", "KBNvK", "KQvKR", "KPPvKP", "KRNvKRP", "KPPPvKQ"] {
+        let (pieces, key) = parse_ending(name).unwrap();
+        assert_eq!(ending_name(key), name);
+        assert_eq!(pieces as usize, name.len() - 1);
+        let (first, second) = name.split_once('v').unwrap();
+        let turned = format!("{second}v{first}");
+        assert_eq!(parse_ending(&turned), Some((pieces, key)));
+    }
+    for name in ["", "KR", "v", "KRv", "KRvKX", "KRvKvK", "KRRRRvKRR"] {
+        assert_eq!(parse_ending(name), None, "{name}");
+    }
+
+    // Only in Antichess a side can have no king, or several.
+    for (name, table) in [("KRvK", true), ("KKvK", false), ("RvK", false)] {
+        let read = |format, extension| {
+            parse_filename(format, Path::new(&format!("{name}.{extension}"))).is_some()
+        };
+        assert_eq!(read(CHESS_FORMAT, "rtbw"), table, "{name}");
+        assert!(read(ANTICHESS_FORMAT, "stbw"), "{name}");
+    }
 }

@@ -8,6 +8,7 @@ use std::{io, path::PathBuf};
 use shakmaty::variant::Antichess;
 use shakmaty::{Bitboard, Board, Color, Role};
 
+use crate::chess::format::Decided;
 use crate::chess::position::{Anti, Position, side};
 
 /// Antichess Syzygy tablebases, shared across every worker and search thread.
@@ -25,7 +26,7 @@ impl Syzygy {
     }
 
     /// The same, on provari's own board, at a 50-move counter of 0.
-    pub fn proof_verdict_pos(&self, pos: &Position<Anti>) -> Option<bool> {
+    pub fn proof_verdict_pos(&self, pos: &Position<Anti>) -> Option<Decided> {
         let told = pos.pieces() <= self.proof_pieces && !may_reach_locked_position(pos);
         told.then(|| self.decides(pos)).flatten()
     }

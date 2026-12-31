@@ -50,12 +50,12 @@ use super::guide::{GuideStep, perturb_band, perturb_model_step, seed_unit};
 use super::network::{EvalCache, Frames};
 use super::{Child, Dfpn, LAST, Numbers, Store, Value, before, lock, mated, proof_through};
 use crate::board::{Atom, Effect, Move, Position};
-use crate::chess::position::Listed;
+use crate::chess::position::{Listed, Siege};
 use crate::chess::{Aid, Entry, ProbeOutcome, Rules, Take};
 use crate::distances::{self, Settled, Tablebases, settle};
 use crate::model::{FEATURES, Model};
 use crate::moves::{self, Mover};
-use crate::nnue::{Accumulator, KEPT, Network, Transformed};
+use crate::nnue::{Accumulator, Network, Transformed};
 use crate::proofs::Proof;
 use crate::search::{Key, Status, status};
 use crate::table::Known;
@@ -148,7 +148,7 @@ pub struct State<'a> {
     pub(super) guide: Guide<'a>,
     /// The network's first layers along the line, and the expanded
     /// position's as the dense layers and the model read it.
-    pub(super) frames: Frames<Atom, KEPT>,
+    pub(super) frames: Frames<Atom>,
     /// A plain move's first layer while the moves are graded.
     scratch_frame: Box<Accumulator>,
     scratch_transformed: Box<Transformed>,
@@ -457,6 +457,7 @@ impl Rules for variant::Atomic {
     type Pos = Atomic;
     type Board = Position;
     type Aid = Aids;
+    type Marks = Siege;
     const NAME: &'static str = "atomic";
     const EPSILON: u32 = 8;
     const WEIGHTED_DEFENCE: bool = true;
@@ -465,6 +466,16 @@ impl Rules for variant::Atomic {
     const HISTORY: bool = true;
     const GROUP: Option<u32> = Some(QUIET);
     const SHORTCUT: bool = true;
+
+    #[inline(always)]
+    fn marks(pos: &Position, attacker: Color) -> Siege {
+        pos.siege(!attacker)
+    }
+
+    #[inline(always)]
+    fn marks_after(pos: &Position, attacker: Color, before: Siege) -> impl Fn(Move) -> Siege {
+        pos.siege_after(!attacker, before)
+    }
 
     #[inline(always)]
     fn dual_and_active(search: &Dfpn<'_, Self>) -> bool {

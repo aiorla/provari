@@ -14,6 +14,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::marker::PhantomData;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -163,7 +164,13 @@ pub struct Set {
     whole: u32,
 }
 
-type Side = (varibases::Side, &'static [u8]);
+type Side = (varibases::Side, &'static Bytes);
+
+/// A table's file, mapped or read into memory.
+#[cfg(any(unix, windows))]
+type Bytes = memmap2::Mmap;
+#[cfg(not(any(unix, windows)))]
+type Bytes = Box<[u8]>;
 
 /// The sets this process has opened, each once: a game, its folders and the set.
 static OPENED: Mutex<Vec<(&str, Vec<PathBuf>, &Set)>> = Mutex::new(Vec::new());
@@ -353,9 +360,12 @@ impl Set {
         let place = self.slots[at] as usize & ((1 << PLACE) - 1);
         let turned = place & 1;
         let (side, bytes) = &self.sides[place >> 1];
-        let told = side.get(bytes, turned == 1, |side, kind| {
-            (pos.roles[kind + 1] & pos.colors[1 ^ side ^ turned]).0
-        });
+        let told = side.get(
+            bytes,
+            turned == 1,
+            |side, kind| (pos.roles[kind + 1] & pos.colors[1 ^ side ^ turned]).0,
+            |range| read_ahead(bytes, range),
+        );
         Some(value(told))
     }
 }
@@ -368,8 +378,19 @@ fn key(counts: [[u64; 6]; 2], black: u64) -> u64 {
     pieces.fold(0, |key, count| key << 3 | count) << 1 | black
 }
 
+/// Asks the system to read a range of a file at once, without waiting for it. As
+/// `map` advises random access, it reads no more than the page that is touched
+/// otherwise. Does nothing on Windows.
+fn read_ahead(bytes: &Bytes, range: Range<usize>) {
+    // Without it, lookups only take longer.
+    #[cfg(unix)]
+    let _ = bytes.advise_range(memmap2::Advice::WillNeed, range.start, range.len());
+    #[cfg(not(unix))]
+    let _ = (bytes, range);
+}
+
 /// A file's bytes, for as long as the process lives.
-fn map(path: &Path) -> std::io::Result<&'static [u8]> {
+fn map(path: &Path) -> std::io::Result<&'static Bytes> {
     #[cfg(any(unix, windows))]
     {
         let file = std::fs::File::open(path)?;
@@ -381,7 +402,7 @@ fn map(path: &Path) -> std::io::Result<&'static [u8]> {
         Ok(Box::leak(Box::new(map)))
     }
     #[cfg(not(any(unix, windows)))]
-    Ok(Box::leak(std::fs::read(path)?.into_boxed_slice()))
+    Ok(Box::leak(Box::new(std::fs::read(path)?.into_boxed_slice())))
 }
 
 /// Opens a table, whose file has the name of its ending: that, and the

@@ -25,14 +25,16 @@ pub mod format;
 pub mod position;
 pub mod search;
 
+use std::cmp::Ordering;
+
 use shakmaty::{
-    CastlingMode, Color, EnPassantMode, File, FromSetup, KnownOutcome, Outcome, Position,
-    PositionError, fen::Fen, uci::UciMove, zobrist::Zobrist64,
+    CastlingMode, Color, EnPassantMode, File, FromSetup, KnownOutcome, MoveList, Outcome, Position,
+    PositionError, Role, fen::Fen, uci::UciMove, zobrist::Zobrist64,
 };
 
 use crate::antichess::last_king;
 use crate::board::Move;
-use crate::dfpn::{Child, Dfpn, Numbers, Value};
+use crate::dfpn::{Child, Dfpn, Marks, Numbers, Value};
 use crate::proofs::Proof;
 use crate::search::Status;
 use crate::variant;
@@ -57,6 +59,9 @@ pub trait Game: Position + FromSetup + Clone + Send + Sync + 'static {
     /// attacker's moves too. No win needs it there, as the moves left shrink
     /// along every line; without a limit every game's lines are cut.
     const CUTS_REPEATS: bool = true;
+    /// Whether the king's moves are listed first in check (`listed`), and not
+    /// after the other pieces' as out of it.
+    const KING_FIRST: bool = true;
     /// Whether the game's rules draw this position, which has not ended, on
     /// its material alone.
     fn dead(&self) -> bool {
@@ -74,6 +79,8 @@ impl Game for shakmaty::Chess {}
 /// A king blown up ends the game, as shakmaty's rules say of the position
 /// (`variant_outcome`); the rest is chess's.
 impl Game for shakmaty::variant::Atomic {
+    const KING_FIRST: bool = false;
+
     /// shakmaty's rule, but where only bishops are left, the two sides' on
     /// different colors. There shakmaty lets neither side win, yet a king in
     /// a corner between two of its own can be mated, and Lichess draws the
@@ -140,7 +147,8 @@ pub type Entry<R> = (Listed<R>, u64, u32, bool);
 
 /// The board a game's search plays on, for positions `P` of shakmaty's
 /// (`position::Position`, or `crate::board::Position` for Atomic). It lists a
-/// position's moves in shakmaty's order and gives its positions shakmaty's keys.
+/// position's moves in the order of `listed` and gives its positions shakmaty's
+/// keys.
 pub trait Play<P>: crate::dfpn::Board + 'static {
     /// A legal move as the board lists it, with what the game's scoring of
     /// it reads that listing it worked out.
@@ -162,7 +170,7 @@ pub trait Play<P>: crate::dfpn::Board + 'static {
         self.mover()
     }
 
-    /// Each legal move that `take` lists, in shakmaty's order, with the key
+    /// Each legal move that `take` lists, in that order, with the key
     /// of the position after it and whether it starts the 50-move counter
     /// again; `take` is asked of a move before the move is known to be
     /// legal, where the board lists moves that may not be. Returns how many
@@ -562,10 +570,19 @@ pub trait Rules: Sized + 'static {
     /// numbers of moves left together (`table::bounded`), and starts one it
     /// knows nothing of from what they say (`Dfpn::lent`).
     const LENDS: bool = false;
-    /// Whether the search learns how far off its starting numbers are, by
-    /// each side's placement (`dfpn::learned`), which `placements` and
-    /// `placements_after` give.
-    const LEARNS: bool = false;
+    /// What the search tells positions apart by to learn how far off their
+    /// starting numbers are (`dfpn::learned`), which `marks` and `marks_after`
+    /// give: nothing, in a game whose search does not learn.
+    type Marks: Marks;
+    /// Whether the game's search learns.
+    const LEARNS: bool = <Self::Marks as Marks>::CELLS > 0;
+    /// The nodes after which a search acts on what it has learned. Until then
+    /// it only learns.
+    const LEARNS_AFTER: u64 = 0;
+    /// The most that what it has learned makes a new position look harder for
+    /// the attacker than it starts, in 1024ths of an octave, where that is less
+    /// than any game's limit.
+    const HARDER: i32 = i32::MAX;
     /// Whether the game is Chess960, whose FENs castle by its rule
     /// (`parse_fen_as`) and whose proofs name it.
     const CHESS960: bool = false;
@@ -603,20 +620,20 @@ pub trait Rules: Sized + 'static {
         search.without_moves(pos)
     }
 
-    /// Each side's placement, for a game that learns (`LEARNS`).
+    /// The marks of a root, for a game that learns (`LEARNS`).
     #[inline(always)]
-    fn placements(_: &Self::Board) -> [position::Placement; 2] {
+    fn marks(_: &Self::Board, _attacker: Color) -> Self::Marks {
         Default::default()
     }
 
-    /// The same after a legal move, from the placements before it.
+    /// The marks after each legal move of a position, from its own.
     #[inline(always)]
-    fn placements_after(
+    fn marks_after(
         _: &Self::Board,
-        before: &[position::Placement; 2],
-        _: Move,
-    ) -> [position::Placement; 2] {
-        *before
+        _attacker: Color,
+        before: Self::Marks,
+    ) -> impl Fn(Move) -> Self::Marks {
+        move |_| before
     }
 
     /// After the defence `children[best]`, which leads to `next`, is proven.
@@ -659,7 +676,8 @@ pub trait Rules: Sized + 'static {
 /// and Crazyhouse, matching Atomic's quiet-move group (`dfpn::atomic::QUIET`).
 const QUIET: u32 = 9;
 
-// Standard chess and Chess960 share the network and all search decisions.
+// Standard chess and Chess960 share the network and all search decisions,
+// except for how many pieces the network needs (`GUIDED_FROM`).
 // Keep the boards distinct so only Chess960 stores the rooks' files.
 macro_rules! chess_rules {
     ($game:ident, $kind:ident, $name:literal) => {
@@ -667,11 +685,33 @@ macro_rules! chess_rules {
             type Pos = shakmaty::Chess;
             type Board = position::Position<position::$kind>;
             type Aid = crate::dfpn::Networked<position::$kind>;
+            type Marks = position::Siege;
             const NAME: &'static str = $name;
             const CHESS960: bool = <position::$kind as position::Kind>::CHESS960;
             const HISTORY: bool = true;
             const GROUP: Option<u32> = Some(3);
             const SHORTCUT: bool = true;
+            // The first lessons mislead: acting on them from the start took 4%
+            // more nodes in mates of up to 4M nodes, and 22% more in those of
+            // 1,000 to 10,000.
+            const LEARNS_AFTER: u64 = 1 << 15;
+            // Twice. Without a limit a few easy mates took up to a hundred
+            // times as many nodes: the search left the line that wins.
+            const HARDER: i32 = 1 << 10;
+
+            #[inline(always)]
+            fn marks(pos: &Self::Board, attacker: Color) -> position::Siege {
+                pos.siege(!attacker)
+            }
+
+            #[inline(always)]
+            fn marks_after(
+                pos: &Self::Board,
+                attacker: Color,
+                before: position::Siege,
+            ) -> impl Fn(Move) -> position::Siege {
+                pos.siege_after(!attacker, before)
+            }
 
             #[inline(always)]
             fn damp_numbers(pos: &Self::Board, attacking: bool, children: &[Child]) -> (u32, u32) {
@@ -769,6 +809,7 @@ impl Rules for variant::ThreeCheck {
     type Pos = shakmaty::variant::ThreeCheck;
     type Board = position::Position<position::ThreeChecks>;
     type Aid = crate::dfpn::Networked<position::ThreeChecks>;
+    type Marks = ();
     const NAME: &'static str = "3check";
     const HISTORY: bool = true;
     const GROUP: Option<u32> = Some(QUIET);
@@ -787,6 +828,7 @@ impl Rules for variant::Crazyhouse {
     type Pos = shakmaty::variant::Crazyhouse;
     type Board = position::Position<position::Crazy>;
     type Aid = crate::dfpn::Networked<position::Crazy>;
+    type Marks = ();
     const NAME: &'static str = "crazyhouse";
     const HISTORY: bool = true;
     const GROUP: Option<u32> = Some(QUIET);
@@ -812,25 +854,25 @@ impl Rules for variant::Antichess {
     type Pos = shakmaty::variant::Antichess;
     type Board = position::Position<position::Anti>;
     type Aid = crate::antichess::aid::Aids;
+    type Marks = [position::Placement; 2];
     const NAME: &'static str = "antichess";
     const HISTORY: bool = true;
     const GROUP: Option<u32> = Some(QUIET);
     const EARLY_REFUTATION: bool = true;
     const LENDS: bool = true;
-    const LEARNS: bool = true;
 
     #[inline(always)]
-    fn placements(pos: &Self::Board) -> [position::Placement; 2] {
+    fn marks(pos: &Self::Board, _: Color) -> [position::Placement; 2] {
         pos.placements()
     }
 
     #[inline(always)]
-    fn placements_after(
+    fn marks_after(
         pos: &Self::Board,
-        before: &[position::Placement; 2],
-        m: Move,
-    ) -> [position::Placement; 2] {
-        pos.placements_after(before, m)
+        _: Color,
+        before: [position::Placement; 2],
+    ) -> impl Fn(Move) -> [position::Placement; 2] {
+        move |m| pos.placements_after(&before, m)
     }
 
     #[inline(always)]
@@ -869,6 +911,7 @@ impl Rules for variant::AtomicLayer {
     type Pos = shakmaty::variant::Atomic;
     type Board = crate::board::Position;
     type Aid = ();
+    type Marks = ();
     const NAME: &'static str = "atomic";
 }
 
@@ -1060,6 +1103,57 @@ impl<K: position::Kind> Play<K::Shakmaty> for position::Position<K> {
     }
 }
 
+/// A position's legal moves in the order of the game's board (`Play`), which was
+/// shakmaty's too before its version 0.31.0. What the order decides, such as
+/// which of two moves as good `refine` keeps, goes by this one.
+pub fn listed<P: Game>(pos: &P) -> MoveList {
+    let king_first = P::KING_FIRST && pos.is_check();
+    let mut moves = pos.legal_moves();
+    moves.sort_unstable_by_key(|m| place(m, king_first));
+    moves
+}
+
+/// A move's place in the order of `listed`, no two moves of a position in the
+/// same: taking en passant, the pieces' moves from the pawns' to the king's,
+/// castling, and drops, the pawns' last.
+fn place(m: &shakmaty::Move, king_first: bool) -> [u8; 4] {
+    match *m {
+        shakmaty::Move::EnPassant { from, .. } => [0, 0, from as u8, 0],
+        shakmaty::Move::Normal {
+            role: Role::Pawn,
+            from,
+            to,
+            promotion,
+            ..
+        } => {
+            // Captures toward the a-file, then toward the h-file, then single and
+            // double steps; of each, promotions last, to a queen first. Antichess's
+            // to a king come after the other pieces' moves.
+            let way = match to.file().cmp(&from.file()) {
+                Ordering::Less => 0,
+                Ordering::Greater => 1,
+                Ordering::Equal => 1 + from.distance(to) as u8,
+            };
+            let group = if promotion == Some(Role::King) { 7 } else { 2 };
+            let promoted = promotion.map_or(0, |role| 8 - role as u8);
+            [group, 2 * way + u8::from(promoted > 0), to as u8, promoted]
+        }
+        shakmaty::Move::Normal { role, from, to, .. } => {
+            let group = match role {
+                Role::King if king_first => 1,
+                Role::King => 8,
+                _ => 1 + role as u8,
+            };
+            [group, 0, from as u8, to as u8]
+        }
+        shakmaty::Move::Castle { king, rook } => [9, u8::from(rook < king), 0, 0],
+        shakmaty::Move::Put { role, to } => {
+            let group = if role == Role::Pawn { 11 } else { 10 };
+            [group, 0, to as u8, role as u8]
+        }
+    }
+}
+
 /// The 16-bit move of a shakmaty move: castling as the king's square and its
 /// rook's, a drop as its square and its piece.
 pub fn packed(m: shakmaty::Move) -> Move {
@@ -1080,26 +1174,21 @@ pub fn packed(m: shakmaty::Move) -> Move {
 #[cfg(test)]
 mod tests {
     use shakmaty::variant::{Antichess, Crazyhouse, ThreeCheck};
-    use shakmaty::{Chess, Color, FromSetup, Position, Role, Square};
+    use shakmaty::{Chess, Color, Position, Role, Square};
 
     use super::{
-        Ending, Game, child_key, counter, ending, fen, key, packed, parse_fen,
+        Ending, Game, child_key, counter, ending, fen, key, listed, packed, parse_fen,
         position::{Anti, Crazy, Position as FastPosition, ThreeChecks},
     };
     use crate::board::Move;
 
     /// A position's moves, picked by a seed from one playout to the next.
-    fn playout<P: Position + FromSetup>(
-        start: &str,
-        seed: u64,
-        plies: usize,
-        mut visit: impl FnMut(&P),
-    ) {
+    fn playout<P: Game>(start: &str, seed: u64, plies: usize, mut visit: impl FnMut(&P)) {
         let mut pos: P = parse_fen(start).unwrap();
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         for _ in 0..plies {
             visit(&pos);
-            let legal = pos.legal_moves();
+            let legal = listed(&pos);
             if legal.is_empty() {
                 break;
             }

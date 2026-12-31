@@ -15,6 +15,12 @@ const EF_B: u32 = 5;
 /// for each unit of its logit, down for proof numbers and up for disproof
 /// numbers.
 const MAGNITUDE: f32 = 0.25;
+/// Under a model, proof numbers are counted in units this much finer, and
+/// nothing else about them changes. A number is never less than 1. In whole
+/// units all positions that the model is sure enough to win, up to 38% of the
+/// attacker's, started at that least number, and the search could not tell a
+/// good position from a much better one.
+const FINER: f32 = 16.0;
 
 /// `x.round()`. WebAssembly has no instruction for it and calls a library
 /// function, slowly; there, `round_by_truncation`.
@@ -53,14 +59,33 @@ fn exp10(x: f32) -> f32 {
     10f32.powf(x)
 }
 
+/// How much a gentle step weighs on both starting numbers.
+const GENTLE: f32 = 2.5;
+
 /// How a guide's evaluation of an expanded position scales its new children's
-/// starting numbers: linearly across the `[0, 2]` EF-PN bands (`Band`), via
-/// symmetric multipliers (`Scale`), or exponentially via odds (`Model`).
+/// starting numbers: linearly across the `[0, 2]` EF-PN bands (`Band`), less
+/// so and alike for both numbers (`Gentle`), via symmetric multipliers
+/// (`Scale`), or exponentially via odds (`Model`).
 #[derive(Clone, Copy)]
 pub enum GuideStep {
     Band(f32),
+    Gentle(f32),
     Scale { proof: f32, disproof: f32 },
     Model(f32),
+}
+
+impl GuideStep {
+    /// What the guide thinks of the position, as a logit: 0 for an even one,
+    /// more the better it is for the attacker.
+    pub(super) fn logit(self) -> f32 {
+        match self {
+            GuideStep::Band(step) | GuideStep::Gentle(step) | GuideStep::Model(step) => {
+                let step = step.clamp(1e-3, 2.0 - 1e-3);
+                (step / (2.0 - step)).ln()
+            }
+            GuideStep::Scale { proof, disproof } => 0.5 * (disproof / proof).ln(),
+        }
+    }
 }
 
 /// Per-ply stack of guide steps along the active search line, shared by aids
@@ -115,7 +140,7 @@ impl GuideSteps {
 /// attacker's, `step` from 0 (the defender clearly ahead) to 2. A model's step
 /// scales both numbers through its odds: proof numbers grow by
 /// 10^(-MAGNITUDE logit) and disproof numbers by 10^(MAGNITUDE logit) from
-/// EF-PN's at an average position.
+/// EF-PN's at an average position, proof numbers in `FINER` units.
 pub(super) fn scale(children: &mut [Child], attacking: bool, step: Option<GuideStep>) {
     let Some(step) = step else {
         return;
@@ -123,6 +148,13 @@ pub(super) fn scale(children: &mut [Child], attacking: bool, step: Option<GuideS
     let (a, b) = (EF_A as f32, EF_B as f32);
     // Never 0, which would settle a position.
     let times = |number: u32, factor: f32| (round(number as f32 * factor) as u32).clamp(1, 1 << 24);
+    let mut both = |proof: f32, disproof: f32| {
+        for child in children.iter_mut().filter(|child| child.fresh) {
+            let numbers = &mut child.value.numbers;
+            numbers.proof = times(numbers.proof, proof);
+            numbers.disproof = times(numbers.disproof, disproof);
+        }
+    };
     match step {
         GuideStep::Band(step) => {
             if attacking {
@@ -144,21 +176,16 @@ pub(super) fn scale(children: &mut [Child], attacking: bool, step: Option<GuideS
                 }
             }
         }
-        GuideStep::Scale { proof, disproof } => {
-            for child in children.iter_mut().filter(|child| child.fresh) {
-                let numbers = &mut child.value.numbers;
-                numbers.proof = times(numbers.proof, proof);
-                numbers.disproof = times(numbers.disproof, disproof);
-            }
-        }
+        GuideStep::Gentle(step) => both(1.0 + GENTLE * (2.0 - step), 1.0 + GENTLE * step),
+        GuideStep::Scale { proof, disproof } => both(proof, disproof),
         GuideStep::Model(step) => {
             let logit = (step > 0.0 && step < 2.0).then(|| (step / (2.0 - step)).ln());
             let effort = logit.map(|logit| exp10(-MAGNITUDE * logit));
             let refute = logit.map(|logit| exp10(MAGNITUDE * logit));
             if attacking {
                 let proof_factor = match effort {
-                    Some(effort) => ((1.0 + b) * effort).max(1.0),
-                    None => 1.0 + b * (2.0 - step),
+                    Some(effort) => (FINER * (1.0 + b) * effort).max(1.0),
+                    None => FINER * (1.0 + b * (2.0 - step)),
                 };
                 let disproof_factor = match refute {
                     Some(refute) => ((1.0 + a) * refute).max(1.0),
@@ -176,7 +203,7 @@ pub(super) fn scale(children: &mut [Child], attacking: bool, step: Option<GuideS
                 };
                 match effort {
                     Some(effort) => {
-                        let proof_factor = ((1.0 + a) * effort).max(1.0);
+                        let proof_factor = (FINER * (1.0 + a) * effort).max(1.0);
                         for child in children.iter_mut().filter(|child| child.fresh) {
                             let numbers = &mut child.value.numbers;
                             numbers.proof = times(numbers.proof, proof_factor);
@@ -185,10 +212,10 @@ pub(super) fn scale(children: &mut [Child], attacking: bool, step: Option<GuideS
                     }
                     None => {
                         // A defence's new children start at proof number 1.
-                        let bonus = round(a * (2.0 - step)) as u32;
+                        let bonus = round(FINER * a * (2.0 - step)) as u32;
                         for child in children.iter_mut().filter(|child| child.fresh) {
                             let numbers = &mut child.value.numbers;
-                            numbers.proof = times(numbers.proof, 1.0) + bonus;
+                            numbers.proof = times(numbers.proof, FINER) + bonus;
                             numbers.disproof = times(numbers.disproof, disproof_factor);
                         }
                     }

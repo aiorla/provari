@@ -3,9 +3,9 @@
 # provari looks for each by its name in the working directory, then next to
 # the program; data/fetch.sh fetches them all. `--network` and `--model`
 # name others.
-atomic network-3d76258c556c.nnue 3d76258c556ce216d088f89ff094dadab4310e3838110c64f66049b6ab5c40b1 https://github.com/aiorla/provari/releases/download/networks/network-3d76258c556c.nnue
-atomic-model model-51be8f472304.json 51be8f472304ce535a385ad88906c75a976e5c8d2b267162bd9818a59231882b https://github.com/aiorla/provari/releases/download/networks/model-51be8f472304.json
-chess chess-c4ea7c94357a.nnue c4ea7c94357a467cbdf5b658634a7318b37dff6ff58c6cc2185e7e21199fb96f https://github.com/aiorla/varifish/releases/download/networks/chess-c4ea7c94357a.nnue
+atomic atomic-73d9477660ed.nnue 73d9477660ede7cd044db5db80c4bfed935c9933e8f188613e8afb5c2c7c1f84 https://github.com/aiorla/varifish/releases/download/networks/atomic-73d9477660ed.nnue
+atomic-model model-bebea4fb6095.json bebea4fb6095d4e421df1a6abc23072d9169c299329f225d1289d4c5fdbd88c8 https://github.com/aiorla/provari/releases/download/networks/model-bebea4fb6095.json
+chess chess-36f9fbc7c134.nnue 36f9fbc7c134e5ab557ab187d80c688d64079380a2994bc875cd9733206df261 https://github.com/aiorla/varifish/releases/download/networks/chess-36f9fbc7c134.nnue
 3check 3check-ae396b7e8123.nnue ae396b7e8123fd3923ecf781ef5b58b368303f404d41a7e5bc278d9941129dd1 https://github.com/aiorla/varifish/releases/download/networks/3check-ae396b7e8123.nnue
 crazyhouse crazyhouse-b39a7a9b9831.nnue b39a7a9b9831241fda4df559e151a754779adfa4801e78b873ef50656fb7f3ab https://github.com/aiorla/varifish/releases/download/networks/crazyhouse-b39a7a9b9831.nnue
 antichess antichess-f0223e0d8dbd.nnue f0223e0d8dbd8c41a4c031db48e57adfa04fbe955c55b38656a89f747575cef1 https://github.com/aiorla/varifish/releases/download/networks/antichess-f0223e0d8dbd.nnue

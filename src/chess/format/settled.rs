@@ -2,7 +2,7 @@
 //! move that wins at once, a check that wins in two, and the only legal move
 //! (`FORMAT.md`, "The walk").
 
-use super::walk::Win;
+use super::walk::{Decided, Ends, Win};
 use crate::antichess::last_king::Kept;
 use crate::board::{Atom, Move};
 use crate::chess::position::{
@@ -170,11 +170,10 @@ impl Walked for Atom {
 }
 
 /// A win that needs no move written.
-#[derive(Clone, Copy)]
 pub(super) struct Settled {
     pub win: Win,
-    /// The most pieces of the verdicts it takes.
-    pub pieces: usize,
+    /// The tables it takes.
+    pub ends: Ends,
     /// None where the tables win the position itself.
     pub m: Option<Move>,
 }
@@ -185,7 +184,7 @@ pub(super) struct Settled {
 pub(super) fn settled<K: Walked>(
     pos: &Position<K>,
     budget: u32,
-    verdict: impl Fn(&Position<K>) -> Option<(bool, usize)>,
+    verdict: impl Fn(&Position<K>) -> Option<Decided>,
     may: impl Fn(&Position<K>) -> bool,
     ranked: &mut Vec<u64>,
 ) -> Option<Settled> {
@@ -196,7 +195,7 @@ pub(super) fn settled<K: Walked>(
         };
         return Some(Settled {
             win,
-            pieces: 0,
+            ends: Ends::default(),
             m: Some(m),
         });
     }
@@ -207,10 +206,10 @@ pub(super) fn settled<K: Walked>(
         if !may(&after) {
             return None;
         }
-        let (win, pieces) = wins_in_two(&after, &verdict)?;
+        let (win, ends) = wins_in_two(&after, &verdict)?;
         (win.length <= budget).then(|| Settled {
             win: win.before(after.counter()),
-            pieces,
+            ends,
             m: Some(m),
         })
     })
@@ -219,31 +218,35 @@ pub(super) fn settled<K: Walked>(
 /// Whether a check that does not win, reaching `pos`, leaves the defender lost at
 /// once whatever it does: to the tables, or every defence to them or to a move
 /// that wins at once. The win counts the check, and holds from after it. With the
-/// most pieces of the verdicts it takes.
+/// tables it takes.
 fn wins_in_two<K: Walked>(
     pos: &Position<K>,
-    verdict: &impl Fn(&Position<K>) -> Option<(bool, usize)>,
-) -> Option<(Win, usize)> {
+    verdict: &impl Fn(&Position<K>) -> Option<Decided>,
+) -> Option<(Win, Ends)> {
     if pos.counter() > LAST_COUNTER {
         return None;
     }
-    if let Some((false, pieces)) = verdict(pos) {
+    if let Some(Decided { win: false, ends }) = verdict(pos) {
         let win = Win {
             length: 1,
             holds: 0,
         };
-        return Some((win, pieces));
+        return Some((win, ends));
     }
-    let (mut length, mut holds, mut most) = (1, LAST_COUNTER, 0);
+    let (mut length, mut holds) = (1, LAST_COUNTER);
+    let mut ends = Ends::default();
     for &reply in pos.legal_moves_only().as_slice() {
         let next = pos.play(reply);
         if next.counter() > LAST_COUNTER || next.ending(1) != Ending::Open {
             return None;
         }
-        if let Some((true, pieces)) = verdict(&next)
+        if let Some(Decided {
+            win: true,
+            ends: more,
+        }) = verdict(&next)
             && next.has_legal_move()
         {
-            most = most.max(pieces);
+            ends.join(&more);
             continue;
         }
         if !K::wins_at_once(&next) {
@@ -256,14 +259,14 @@ fn wins_in_two<K: Walked>(
         };
         holds = holds.min(win.before(next.counter()).holds);
     }
-    Some((Win { length, holds }, most))
+    Some((Win { length, holds }, ends))
 }
 
 #[cfg(test)]
 mod tests {
     use shakmaty::{Move, Position as _};
 
-    use super::{Walked, ranked_move, settled};
+    use super::{Decided, Ends, Walked, ranked_move, settled};
     use crate::board::Atom;
     use crate::chess::format::ordered;
     use crate::chess::position::tests::{PAWNLESS, STARTS, playout};
@@ -371,9 +374,12 @@ mod tests {
                     let zeroed = |pos: &Position<K>| pos.counter() == 0 && !pos.has_castling();
                     let own_verdict = |pos: &Position<K>| {
                         let win = of_key(pos.key()).filter(|_| zeroed(pos));
-                        win.map(|win| (win, pos.pieces() as usize))
+                        win.map(|win| Decided {
+                            win,
+                            ends: Ends::default(),
+                        })
                     };
-                    let verdict = |pos: &K::Shakmaty| Some(own_verdict(&Position::of(pos))?.0);
+                    let verdict = |pos: &K::Shakmaty| Some(own_verdict(&Position::of(pos))?.win);
                     for (tables, budget) in [(false, 1), (false, 2), (true, 1), (true, 3)] {
                         let verdict = |pos: &K::Shakmaty| verdict(pos).filter(|_| tables);
                         let told = Told::<K> {

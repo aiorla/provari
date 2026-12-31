@@ -191,7 +191,7 @@ fn cli_json_pause_and_resume_and_most_switch() {
             "--guide",
             "hand",
             "--nodes",
-            "500000",
+            "2000000",
             "--checkpoint",
             pre_shorten_ckpt.to_str().unwrap(),
             "--json",

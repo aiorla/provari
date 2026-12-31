@@ -29,7 +29,7 @@ use provari::chess::format::Decides;
 use provari::chess::{Networks, Rules};
 use provari::dfpn::Dfpn;
 use provari::lines::Verdicts;
-use provari::nnue::{Evaluated, Network, WHOLE};
+use provari::nnue::{Evaluated, Network};
 use provari::tablebase::Syzygy;
 use provari::variant::{AtomicLayer, Chess, Chess960, Crazyhouse, ThreeCheck};
 
@@ -53,7 +53,7 @@ macro_rules! chess_tabled {
     ($($game:ty),*) => {$(
         impl Commanded for $game {
             type Inputs = (
-                Option<Network<<<Self as Networks>::Kind as Evaluated>::Net, WHOLE>>,
+                Option<Network<<<Self as Networks>::Kind as Evaluated>::Net>>,
                 Option<Syzygy<shakmaty::Chess>>,
             );
             const NETWORKED: bool = true;
@@ -80,11 +80,8 @@ macro_rules! chess_tabled {
                 }
             }
 
-            fn verdicts<'a>(
-                search: &Dfpn<'_, Self>,
-                (_, tables): &'a Self::Inputs,
-            ) -> Option<Box<Decides<'a, Self::Kind>>> {
-                let tables = tables.as_ref().filter(|_| search.tablebase_wins())?;
+            fn verdicts((_, tables): &Self::Inputs) -> Option<Box<Decides<'_, Self::Kind>>> {
+                let tables = tables.as_ref()?;
                 Some(Box::new(|pos| tables.decides(pos)))
             }
 
@@ -114,7 +111,7 @@ macro_rules! chess_tabled {
 macro_rules! networked {
     ($($game:ty),*) => {$(
         impl Commanded for $game {
-            type Inputs = Option<Network<<<Self as Networks>::Kind as Evaluated>::Net, WHOLE>>;
+            type Inputs = Option<Network<<<Self as Networks>::Kind as Evaluated>::Net>>;
             const NETWORKED: bool = true;
 
             fn open(options: &Options) -> Result<Self::Inputs, String> {
@@ -176,11 +173,8 @@ pub mod antichess {
             }
         }
 
-        fn verdicts<'a>(
-            search: &Dfpn<'_, Self>,
-            (_, tables): &'a Self::Inputs,
-        ) -> Option<Box<Decides<'a, Anti>>> {
-            let syzygy = tables.syzygy.as_ref().filter(|_| search.tablebase_wins())?;
+        fn verdicts((_, tables): &Self::Inputs) -> Option<Box<Decides<'_, Anti>>> {
+            let syzygy = tables.syzygy.as_ref()?;
             Some(Box::new(|pos| syzygy.proof_verdict_pos(pos)))
         }
 

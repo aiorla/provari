@@ -33,7 +33,7 @@ use shakmaty::{Color, Move, Position as _, uci::UciMove};
 use provari::{
     STACK,
     board::Atom,
-    chess::{move_to_uci, position::Anti},
+    chess::{listed, move_to_uci, position::Anti},
     dfpn::Dfpn,
     distances::Tabled,
     tablebase::{Syzygy, Variant},
@@ -112,6 +112,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     if options.proofs.is_some() || options.out.is_some() || options.checkpoint.is_some() {
         return Err("provari uci writes no files".into());
+    }
+    if options.estimate.is_some() {
+        return Err("--estimate is for prove and bench".into());
     }
     if options.table.is_some() {
         return Err("--table is for serve --variant antichess".into());
@@ -916,7 +919,7 @@ impl<G: Commanded> Report<'_, G> {
                 walk::winning(self.root, self.attacker)
                     .or_else(|| G::tablebase_move(self.inputs, self.root))
             } else {
-                self.root.legal_moves().first().copied()
+                listed(self.root).first().copied()
             });
         }
         if line.is_empty() {
@@ -1507,6 +1510,8 @@ mod tests {
             lines[0].starts_with("info string tablebases: /no/such/folder"),
             "{lines:?}"
         );
+        let error = super::run(&["--estimate", "both"].map(str::to_owned));
+        assert_eq!(error.unwrap_err(), "--estimate is for prove and bench");
     }
 
     /// `movetime` budgets a search, else the side to move's clock does: its
@@ -1590,13 +1595,14 @@ mod tests {
                 continue;
             };
             currlines += 1;
-            // The info string before it gives its line in SAN.
+            // The info string before it gives its line in SAN, which may end
+            // with its first move.
             let root = Atomic::default();
             let first = moves.split(' ').next().unwrap();
             let m = first.parse::<UciMove>().unwrap().to_move(&root).unwrap();
             let san = SanPlus::from_move(root, m);
             assert!(
-                shown[i - 1].contains(&format!("  1. {san} ")),
+                format!("{} ", shown[i - 1]).contains(&format!("  1. {san} ")),
                 "{} / {line}",
                 shown[i - 1]
             );

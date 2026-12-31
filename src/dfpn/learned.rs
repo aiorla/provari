@@ -1,23 +1,31 @@
-//! What a search learns of its own starting numbers, for a game that asks
-//! for it (`Rules::LEARNS`).
+//! What a search learns of its own starting numbers, for a game that says by
+//! what (`Rules::Marks`).
 //!
 //! A new position starts from the numbers its rules and its guide give it,
-//! and the search then finds how far off they were. Positions that share one
-//! side's placement, wherever the other side stands, tend to be off the same
-//! way. So each time the search returns from a position, how far its balance
-//! has moved since it was new, its proof number over its disproof number,
-//! teaches two cells: one for the attacker's placement and the defender's
-//! material, one for the reverse. A new position then starts with its balance
-//! moved as its own two cells together say. Chess engines correct their
-//! evaluations by the pawn structure and by each side's pieces in the same
-//! way.
+//! and the search then finds how far off they were. Positions that are alike
+//! in one respect tend to be off the same way. So each time the search returns
+//! from a position, how far its balance has moved since it was new, its proof
+//! number over its disproof number, teaches a few cells, one for each respect.
+//! A new position then starts with its balance moved as its own cells together
+//! say. Chess engines correct their evaluations by the pawn structure, by each
+//! side's pieces and by the last moves in the same way.
+//!
+//! - *Antichess* has two cells for a position: one for the attacker's
+//!   placement and the defender's material, one for the reverse.
+//! - *Atomic* and *chess* have three: for the last two moves, for the last
+//!   move and what stands around the defender's king, and for the defender's
+//!   pieces.
+//!
+//! In chess the first lessons mislead, so a search only learns at first and
+//! acts on it later (`Rules::LEARNS_AFTER`). It also makes no new position look
+//! much harder than it starts (`Rules::HARDER`).
 //!
 //! The cells hold what moved beyond what is usual for a move of its kind, so
-//! that a placement not seen yet changes nothing. Threads that search
-//! together share them. A long search meets more placements than there are
-//! cells: each names the one it is of, and gives way once others have come to
-//! it as often as it was taught. The arithmetic is exact, so that a search
-//! learns the same on every machine.
+//! that what was not seen yet changes nothing. Threads that search together
+//! share them. A long search meets more than there are cells for: each names
+//! what it is of, and gives way once others have come to it as often as it was
+//! taught. The arithmetic is exact, so that a search learns the same on every
+//! machine.
 
 use std::collections::TryReserveError;
 #[cfg(not(target_arch = "wasm32"))]
@@ -27,12 +35,12 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use super::{Child, Dfpn, Numbers, Value};
 use crate::board::Move;
 use crate::chess::Rules;
-use crate::chess::position::Placement;
+use crate::chess::position::{Placement, Siege};
 use crate::table::{large, prefetch, zero};
 
-/// The cells are 2 to this many, 4 MB. After 60M nodes a search finds 62% of
-/// the placements it asks for in them, and in a quarter as many cells 56%. In
-/// searches of a million nodes the number makes no difference.
+/// The cells are 2 to this many, 4 MB. After 60M nodes an Antichess search
+/// finds 62% of the placements it asks for in them, and in a quarter as many
+/// cells 56%. In searches of a million nodes the number makes no difference.
 const BITS: u32 = 20;
 
 /// The nodes a visit to a position takes, at least, to teach.
@@ -42,12 +50,13 @@ const WORTH: u64 = 8;
 /// octave: a factor of 2^20.
 const SETTLED: i32 = 20 << 10;
 
-/// The most each number is moved by, in 1024ths of an octave: 20 times.
+/// The most each number is moved by, in 1024ths of an octave: 20 times. A game
+/// may make new positions look harder by less (`Rules::HARDER`).
 const MOST: i32 = 4426;
 
-/// The first lesson moves a placement's two cells by a 4th of what they
-/// missed together, half each, the next by a 5th, and so on down to a 20th.
-const FIRST: i32 = 4;
+/// The first lesson moves a position's cells by the `Marks::FIRST`th part of
+/// what they missed together, in equal shares, the next by the part after it,
+/// and so on down to a 20th.
 const LAST: i32 = 20;
 
 /// How far a balance usually moves is a mean of this many lessons, at most,
@@ -58,7 +67,7 @@ const FINE: i32 = 256;
 /// The kinds of moves that lead to a position, each with cells of its own:
 /// the defender's, the attacker's, and those the attacker holds back.
 #[derive(Clone, Copy)]
-pub(super) enum Kind {
+pub enum Kind {
     Defence = 0,
     Attack = 1,
     Plain = 2,
@@ -76,9 +85,77 @@ impl Kind {
     }
 }
 
-/// What the placements have taught. A cell holds the mean of its lessons in
-/// its low half, in 1024ths of an octave, how many they are in the next byte,
-/// and the last byte of its placement's hash above them.
+/// What a game tells its positions apart by to learn (`Rules::Marks`). A line
+/// keeps the marks of its positions, and a new one's come from its parent's.
+pub trait Marks: Copy + Default + Send {
+    /// The places of a position's cells: a cell's number, and below it the
+    /// byte that names what the cell is of.
+    type Places: AsRef<[u32]> + Copy + Send;
+    /// How many cells a position has.
+    const CELLS: i32 = (size_of::<Self::Places>() / size_of::<u32>()) as i32;
+    /// What the first lesson divides by (`LAST`): the fewer, the faster cells
+    /// learn, and the more they follow chance.
+    const FIRST: i32;
+
+    /// The places of a position's cells after a move of this kind, from its
+    /// marks and those of the position before.
+    fn places(&self, before: &Self, kind: Kind) -> Self::Places;
+}
+
+/// The marks of a game that does not learn.
+impl Marks for () {
+    type Places = [u32; 0];
+    const FIRST: i32 = LAST;
+
+    fn places(&self, _: &(), _: Kind) -> [u32; 0] {
+        []
+    }
+}
+
+/// Antichess: each side's placement, Black's first, with the other's material.
+/// The move adds nothing to them there.
+impl Marks for [Placement; 2] {
+    type Places = [u32; 2];
+    const FIRST: i32 = 4;
+
+    #[inline(always)]
+    fn places(&self, _: &Self, kind: Kind) -> [u32; 2] {
+        [0, 1].map(|side| {
+            let (own, other) = (&self[side], &self[1 - side]);
+            let which = (2 * kind as usize + side) as u64;
+            let material = other
+                .material
+                .wrapping_add(which)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mixed =
+                (own.squares ^ material ^ material >> 32).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+            (mixed >> (64 - 8 - BITS)) as u32
+        })
+    }
+}
+
+/// Atomic: the last two moves, the last move with what stands around the
+/// defender's king, and the defender's pieces.
+impl Marks for Siege {
+    type Places = [u32; 3];
+    const FIRST: i32 = 2;
+
+    #[inline(always)]
+    fn places(&self, before: &Siege, kind: Kind) -> [u32; 3] {
+        // The keys are mixed already: this only keeps the kinds apart.
+        let kind = (kind as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        [
+            self.last ^ before.last.rotate_left(16) ^ kind,
+            self.last ^ self.around ^ kind.rotate_left(21),
+            self.pieces ^ kind.rotate_left(42),
+        ]
+        .map(|key| (key >> (64 - 8 - BITS)) as u32)
+    }
+}
+
+/// What the positions searched have taught. A cell holds the mean of its
+/// lessons in its low half, in 1024ths of an octave, how many they are in the
+/// next byte, and the last byte of the hash of what it is of above them.
 pub(super) struct Cells(Vec<AtomicU32>);
 
 impl Cells {
@@ -120,13 +197,13 @@ impl Cells {
         Ok(())
     }
 
-    /// The cell of a placement: the last byte of its hash tells it from the
-    /// others that share the cell.
+    /// The cell of a place: the last byte of its hash tells it from the others
+    /// that share the cell.
     fn at(&self, place: u32) -> &AtomicU32 {
         &self.0[(place >> 8) as usize]
     }
 
-    /// The mean of what a placement was taught, and how many lessons.
+    /// The mean of what a place was taught, and how many lessons.
     fn read(&self, place: u32) -> (i32, i32) {
         let cell = self.at(place).load(Relaxed);
         if cell >> 24 != place & 0xff {
@@ -135,9 +212,17 @@ impl Cells {
         (i32::from(cell as i16), (cell >> 16 & 0xff) as i32)
     }
 
-    /// Moves a placement's cell by its share of what the two together missed.
-    /// Another placement's cell loses a lesson instead, until none is left.
-    fn teach(&self, place: u32, miss: i32) {
+    /// The sum of what a position's places were taught.
+    #[inline(always)]
+    fn say<M: Marks>(&self, places: &M::Places) -> i32 {
+        let means = places.as_ref().iter().map(|&place| self.read(place).0);
+        means.sum()
+    }
+
+    /// Moves a place's cell by its share of what a position's cells together
+    /// missed. Another place's cell loses a lesson instead, until none is
+    /// left.
+    fn teach<M: Marks>(&self, place: u32, miss: i32) {
         let at = self.at(place);
         let cell = at.load(Relaxed);
         let others = cell >> 16 & 0xff;
@@ -146,32 +231,42 @@ impl Cells {
             return;
         }
         let (mean, lessons) = self.read(place);
-        let mean = mean + miss / (2 * (FIRST + lessons));
+        let mean = mean + miss / (M::CELLS * (M::FIRST + lessons));
         let mean = mean.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-        let lessons = (lessons + 1).min(LAST - FIRST) as u32;
+        let lessons = (lessons + 1).min(LAST - M::FIRST) as u32;
         let cell = (place & 0xff) << 24 | lessons << 16 | u32::from(mean as u16);
         at.store(cell, Relaxed);
     }
 }
 
-/// A position on the search's line: each side's placement, and the balance
-/// it started from (`began`), or 0 if not known.
-struct Level {
-    sides: [Placement; 2],
+/// A position on the search's line: its marks, and the balance it started
+/// from (`began`), or 0 if not known.
+struct Level<M> {
+    marks: M,
     began: u8,
 }
 
 /// What a thread keeps to teach the cells: its line, the cells of the new
 /// positions it scores, and how far a balance usually moves, by kind.
-#[derive(Default)]
-pub(super) struct Lessons {
-    line: Vec<Level>,
-    places: Vec<[u32; 2]>,
+pub(super) struct Lessons<M: Marks> {
+    line: Vec<Level<M>>,
+    places: Vec<M::Places>,
     usual: [i32; 3],
     given: [i32; 3],
 }
 
-impl Lessons {
+impl<M: Marks> Default for Lessons<M> {
+    fn default() -> Lessons<M> {
+        Lessons {
+            line: Vec::new(),
+            places: Vec::new(),
+            usual: [0; 3],
+            given: [0; 3],
+        }
+    }
+}
+
+impl<M: Marks> Lessons<M> {
     pub(super) fn clear(&mut self) {
         *self = Lessons::default();
     }
@@ -231,31 +326,14 @@ fn start(began: u8) -> i32 {
     (i32::from(began) - 128) << 8
 }
 
-/// The cells of a position after a move of this kind, from each side's
-/// placement.
-fn places(sides: &[Placement; 2], kind: Kind) -> [u32; 2] {
-    [0, 1].map(|side| place(side, &sides[side], &sides[1 - side], kind))
-}
-
-/// The hash of one side's placement, with the other's material: a cell's
-/// number and the byte that names the placement there.
-fn place(side: usize, own: &Placement, other: &Placement, kind: Kind) -> u32 {
-    let which = (2 * kind as usize + side) as u64;
-    let material = other
-        .material
-        .wrapping_add(which)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let mixed = (own.squares ^ material ^ material >> 32).wrapping_mul(0xD6E8_FEB8_6659_FD93);
-    (mixed >> (64 - 8 - BITS)) as u32
-}
-
 impl<R: Rules> Dfpn<'_, R> {
     /// Starts the line at the root.
     pub(super) fn embark(&mut self, root: &R::Board) {
+        let attacker = self.attacker;
         let line = &mut self.var.lessons.line;
         line.clear();
         line.push(Level {
-            sides: R::placements(root),
+            marks: R::marks(root, attacker),
             began: 0,
         });
     }
@@ -264,10 +342,11 @@ impl<R: Rules> Dfpn<'_, R> {
     /// began so.
     #[inline(always)]
     pub(super) fn descend(&mut self, pos: &R::Board, level: usize, m: Move, began: u8) {
+        let attacker = self.attacker;
         let line = &mut self.var.lessons.line;
         line.truncate(level + 1);
-        let sides = R::placements_after(pos, &line[level].sides, m);
-        line.push(Level { sides, began });
+        let marks = R::marks_after(pos, attacker, line[level].marks)(m);
+        line.push(Level { marks, began });
     }
 
     /// How the position at `level` began.
@@ -281,32 +360,42 @@ impl<R: Rules> Dfpn<'_, R> {
     /// hides the wait.
     #[inline(never)]
     pub(super) fn recall(&mut self, pos: &R::Board, kind: Kind, children: &[Child]) {
+        let attacker = self.attacker;
         let lessons = &mut self.var.lessons;
-        let sides = &lessons.line[self.path.len()].sides;
-        debug_assert_eq!(*sides, R::placements(pos));
-        let cells = &self.store.cells;
         lessons.places.clear();
-        for child in children.iter().filter(|child| child.fresh) {
-            let places = places(&R::placements_after(pos, sides, child.m), kind);
-            for place in places {
+        if self.nodes < R::LEARNS_AFTER {
+            return;
+        }
+        let marks = lessons.line[self.path.len()].marks;
+        let after = R::marks_after(pos, attacker, marks);
+        let fresh = children.iter().filter(|child| child.fresh);
+        let places = fresh.map(|child| after(child.m).places(&marks, kind));
+        lessons.places.extend(places);
+        let cells = &self.store.cells;
+        for places in &lessons.places {
+            for &place in places.as_ref() {
                 prefetch(cells.at(place));
             }
-            lessons.places.push(places);
         }
     }
 
-    /// Notes how the new children that `recall` found the cells of begin, and
-    /// moves their starting numbers as the cells say.
+    /// Notes how the new children begin, and moves their starting numbers as
+    /// the cells say that `recall` found, if the search acts on them yet.
     #[inline(always)]
     pub(super) fn foresee(&mut self, children: &mut [Child]) {
-        let cells = &self.store.cells;
+        let (cells, places) = (&self.store.cells, &self.var.lessons.places);
         let fresh = children.iter_mut().filter(|child| child.fresh);
-        for (child, places) in fresh.zip(&self.var.lessons.places) {
+        if places.is_empty() {
+            for child in fresh {
+                child.value.began = began(balance(child.value.numbers));
+            }
+            return;
+        }
+        for (child, places) in fresh.zip(places) {
             let Value { numbers, began, .. } = &mut child.value;
             let (proof, disproof) = (log(numbers.proof), log(numbers.disproof));
             *began = self::began(proof - disproof);
-            let [one, two] = places.map(|place| cells.read(place).0);
-            let by = ((one + two) / 2).clamp(-MOST, MOST);
+            let by = (cells.say::<R::Marks>(places) / 2).clamp(-MOST, MOST.min(R::HARDER));
             numbers.proof = number(proof + by);
             numbers.disproof = number(disproof - by);
         }
@@ -336,28 +425,34 @@ impl<R: Rules> Dfpn<'_, R> {
         *given = (*given + 1).min(USUAL);
         *usual += (moved * FINE - *usual) / *given;
         let cells = &self.store.cells;
-        let places = places(&lessons.line[level + 1].sides, kind);
-        let [one, two] = places.map(|place| cells.read(place).0);
-        let miss = moved - *usual / FINE - (one + two);
-        for place in places {
-            cells.teach(place, miss);
+        let [before, after] = [level, level + 1].map(|level| &lessons.line[level].marks);
+        let places = after.places(before, kind);
+        let miss = moved - *usual / FINE - cells.say::<R::Marks>(&places);
+        for &place in places.as_ref() {
+            cells.teach::<R::Marks>(place, miss);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use shakmaty::Color;
-    use shakmaty::variant::Antichess;
+    use std::collections::HashSet;
 
-    use super::super::{Child, Dfpn, Numbers, Value};
+    use shakmaty::Color;
+
+    use super::super::{Board as _, Child, Dfpn, Numbers, Value};
     use super::{
-        Cells, FIRST, Kind, LAST, Lessons, MOST, SETTLED, USUAL, WORTH, began, log, number, places,
-        start,
+        Cells, Kind, LAST, Lessons, MOST, Marks, SETTLED, USUAL, WORTH, began, log, number, start,
     };
-    use crate::chess::position::{Anti, Position};
-    use crate::chess::{Play as _, Rules as _, Take, parse_fen};
+    use crate::board::{Move, from_fen};
+    use crate::chess::position::Siege;
+    use crate::chess::position::{Anti, Placement, Position};
+    use crate::chess::{Play as _, Rules, Take, parse_fen};
     use crate::variant;
+
+    /// Antichess's marks, whose cells the tests of a cell's lessons teach.
+    type Sides = [Placement; 2];
+    const FIRST: i32 = <Sides as Marks>::FIRST;
 
     /// Small numbers come back from their logarithms as they were, large
     /// ones within a thousandth, and none leaves the range a search keeps.
@@ -393,12 +488,12 @@ mod tests {
         let cells = Cells::new(true).unwrap();
         let (one, two) = (5 << 8 | 1, 9 << 8 | 7);
         assert_eq!(cells.read(one), (0, 0));
-        cells.teach(one, 8000);
+        cells.teach::<Sides>(one, 8000);
         assert_eq!(cells.read(one), (8000 / (2 * FIRST), 1));
         for _ in 0..200 {
             let told = cells.read(one).0 + cells.read(two).0;
             for place in [one, two] {
-                cells.teach(place, -6000 - told);
+                cells.teach::<Sides>(place, -6000 - told);
             }
         }
         let told = cells.read(one).0 + cells.read(two).0;
@@ -406,7 +501,7 @@ mod tests {
         assert_eq!(cells.read(one).1, LAST - FIRST);
         // What a cell holds is bounded.
         for _ in 0..1000 {
-            cells.teach(one, 40 * SETTLED);
+            cells.teach::<Sides>(one, 40 * SETTLED);
         }
         assert_eq!(cells.read(one).0, i32::from(i16::MAX));
         assert!(Cells::new(false).unwrap().0.is_empty());
@@ -419,17 +514,63 @@ mod tests {
         let cells = Cells::new(true).unwrap();
         let (held, comes) = (5 << 8 | 1, 5 << 8 | 2);
         for _ in 0..3 {
-            cells.teach(held, 800);
+            cells.teach::<Sides>(held, 800);
         }
         let mean = cells.read(held).0;
         for left in [2, 1] {
-            cells.teach(comes, -8000);
+            cells.teach::<Sides>(comes, -8000);
             assert_eq!(cells.read(comes), (0, 0));
             assert_eq!(cells.read(held), (mean, left));
         }
-        cells.teach(comes, -8000);
+        cells.teach::<Sides>(comes, -8000);
         assert_eq!(cells.read(comes), (-8000 / (2 * FIRST), 1));
         assert_eq!(cells.read(held), (0, 0));
+    }
+
+    /// The proof and disproof number the children in the next tests start with.
+    const GIVEN: (u32, u32) = (40, 60);
+
+    /// The new children of the attacker's position `pos` after moves of this
+    /// kind.
+    fn foreseen<R: Rules>(search: &mut Dfpn<R>, pos: &R::Board, kind: Kind) -> Vec<Child> {
+        let mover = pos.mover_for(true, true);
+        let mut listed = Vec::new();
+        search.list(pos, &mover, u32::MAX, &mut listed, |_| Take::List);
+        let mut children: Vec<Child> = listed
+            .iter()
+            .map(|entry| search.child(pos, entry, true, u32::MAX))
+            .collect();
+        for child in &mut children {
+            assert!(child.fresh);
+            (child.value.numbers.proof, child.value.numbers.disproof) = GIVEN;
+        }
+        search.embark(pos);
+        search.recall(pos, kind, &children);
+        search.foresee(&mut children);
+        children
+    }
+
+    fn numbers(children: &[Child]) -> Vec<(u32, u32)> {
+        let numbers = children.iter().map(|child| child.value.numbers);
+        numbers.map(|n| (n.proof, n.disproof)).collect()
+    }
+
+    /// A visit of so many nodes to a child of the attacker's position `pos`,
+    /// which began so and is left at these numbers.
+    fn visit<R: Rules>(
+        search: &mut Dfpn<R>,
+        pos: &R::Board,
+        (m, began): (Move, u8),
+        nodes: u64,
+        (proof, disproof): (u32, u32),
+    ) {
+        search.descend(pos, 0, m, began);
+        assert_eq!(search.began(1), began);
+        let value = Value {
+            began,
+            ..Value::open(Numbers { proof, disproof })
+        };
+        search.learn(0, Kind::Attack, nodes, value);
     }
 
     /// A position's new children start as they are given while nothing is
@@ -438,56 +579,23 @@ mod tests {
     /// in no other kind of move.
     #[test]
     fn a_lesson_moves_the_placements_it_taught() {
-        const GIVEN: (u32, u32) = (40, 60);
-        let root: Antichess = parse_fen("8/4r3/8/8/8/2N5/7P/8 w - - 0 1").unwrap();
+        let root: <variant::Antichess as Rules>::Pos =
+            parse_fen("8/4r3/8/8/8/2N5/7P/8 w - - 0 1").unwrap();
         let pos = Position::<Anti>::of(&root);
         let mut search = Dfpn::<variant::Antichess>::for_rules(Color::White, (1, 1), 1).unwrap();
-        // The new children of `pos` after a move of this kind.
-        let foreseen = |search: &mut Dfpn<variant::Antichess>, kind| -> Vec<Child> {
-            let mover = pos.mover_for(true, true);
-            let mut listed = Vec::new();
-            search.list(&pos, &mover, u32::MAX, &mut listed, |_| Take::List);
-            let mut children: Vec<Child> = listed
-                .iter()
-                .map(|entry| search.child(&pos, entry, true, u32::MAX))
-                .collect();
-            for child in &mut children {
-                assert!(child.fresh);
-                (child.value.numbers.proof, child.value.numbers.disproof) = GIVEN;
-            }
-            search.embark(&pos);
-            search.recall(&pos, kind, &children);
-            search.foresee(&mut children);
-            children
-        };
-        let numbers = |children: &[Child]| -> Vec<(u32, u32)> {
-            let numbers = children.iter().map(|child| child.value.numbers);
-            numbers.map(|n| (n.proof, n.disproof)).collect()
-        };
-        let untaught = foreseen(&mut search, Kind::Attack);
+        let untaught = foreseen(&mut search, &pos, Kind::Attack);
         assert!(numbers(&untaught).iter().all(|&numbers| numbers == GIVEN));
-        // A visit of so many nodes to the first child, which began so and is
-        // left at these numbers.
         let (first, start) = (untaught[0].m, untaught[0].value.began);
-        let visit = |search: &mut Dfpn<variant::Antichess>, began, nodes, proof, disproof| {
-            search.descend(&pos, 0, first, began);
-            assert_eq!(search.began(1), began);
-            let value = Value {
-                began,
-                ..Value::open(Numbers { proof, disproof })
-            };
-            search.learn(0, Kind::Attack, nodes, value);
-        };
         // The first lesson sets what is usual.
-        visit(&mut search, start, WORTH, 80, 60);
+        visit(&mut search, &pos, (first, start), WORTH, (80, 60));
         // Too short a visit teaches nothing, nor one to a position whose start
         // is not known.
-        visit(&mut search, start, WORTH - 1, 1200, 30);
-        visit(&mut search, 0, WORTH, 1200, 30);
-        let untaught = numbers(&foreseen(&mut search, Kind::Attack));
+        visit(&mut search, &pos, (first, start), WORTH - 1, (1200, 30));
+        visit(&mut search, &pos, (first, 0), WORTH, (1200, 30));
+        let untaught = numbers(&foreseen(&mut search, &pos, Kind::Attack));
         assert!(untaught.iter().all(|&numbers| numbers == GIVEN));
-        visit(&mut search, start, WORTH, 1200, 30);
-        let taught = foreseen(&mut search, Kind::Attack);
+        visit(&mut search, &pos, (first, start), WORTH, (1200, 30));
+        let taught = foreseen(&mut search, &pos, Kind::Attack);
         // They still began with what they were given.
         assert!(taught.iter().all(|child| child.value.began == start));
         let taught = numbers(&taught);
@@ -497,28 +605,64 @@ mod tests {
             assert!(other.0 > 40 && other.0 < taught[0].0, "{taught:?}");
         }
         // A later visit teaches the whole change again.
-        visit(&mut search, start, WORTH, 1200, 30);
-        let again = numbers(&foreseen(&mut search, Kind::Attack));
+        visit(&mut search, &pos, (first, start), WORTH, (1200, 30));
+        let again = numbers(&foreseen(&mut search, &pos, Kind::Attack));
         assert!(again[0].0 > taught[0].0, "{again:?} {taught:?}");
-        let plain = numbers(&foreseen(&mut search, Kind::Plain));
+        let plain = numbers(&foreseen(&mut search, &pos, Kind::Plain));
         assert!(plain.iter().all(|&numbers| numbers == GIVEN));
         search.clear();
-        let cleared = numbers(&foreseen(&mut search, Kind::Attack));
+        let cleared = numbers(&foreseen(&mut search, &pos, Kind::Attack));
         assert!(cleared.iter().all(|&numbers| numbers == GIVEN));
+    }
+
+    /// A chess search notes how its positions begin and learns from the first
+    /// node on, but starts them as they are given until it has gone on for a
+    /// while.
+    #[test]
+    fn chess_learns_before_it_acts_on_it() {
+        type Chess = variant::Chess;
+        const AFTER: u64 = <Chess as Rules>::LEARNS_AFTER;
+        let root = parse_fen("4k3/8/8/8/8/2N5/7P/4K3 w - - 0 1").unwrap();
+        let pos = <Chess as Rules>::Board::of(&root);
+        let mut search = Dfpn::<Chess>::for_rules(Color::White, (1, 1), 1).unwrap();
+        let children = foreseen(&mut search, &pos, Kind::Attack);
+        let taught = (children[0].m, children[0].value.began);
+        assert_ne!(taught.1, 0);
+        visit(&mut search, &pos, taught, WORTH, (80, 60));
+        visit(&mut search, &pos, taught, WORTH, (1200, 30));
+        search.nodes = AFTER - 1;
+        let early = foreseen(&mut search, &pos, Kind::Attack);
+        assert!(numbers(&early).iter().all(|&numbers| numbers == GIVEN));
+        search.nodes = AFTER;
+        let late = foreseen(&mut search, &pos, Kind::Attack);
+        assert!(late.iter().all(|child| child.value.began == taught.1));
+        assert!(numbers(&late)[0].0 > 40 && numbers(&late)[0].1 < 60);
+        // However hard its positions prove, new ones look at most twice as
+        // hard. Easier ones have only the limit of all games.
+        for _ in 0..3 {
+            visit(&mut search, &pos, taught, WORTH, (1 << 20, 1));
+        }
+        let hard = foreseen(&mut search, &pos, Kind::Attack);
+        assert_eq!(numbers(&hard)[0], (80, 30));
+        for _ in 0..6 {
+            visit(&mut search, &pos, taught, WORTH, (1, 1 << 20));
+        }
+        let easy = foreseen(&mut search, &pos, Kind::Attack);
+        assert!(numbers(&easy)[0].0 <= 40 / 8, "{:?}", numbers(&easy));
     }
 
     /// A checkpoint's lessons come back as they were, and are refused with a
     /// count that no search keeps.
     #[test]
     fn a_checkpoint_keeps_the_lessons_counts_in_range() {
-        let kept = Lessons {
+        let kept: Lessons<Sides> = Lessons {
             usual: [-3, 0, 70_000],
             given: [1, 0, USUAL],
             ..Lessons::default()
         };
         let mut written = Vec::new();
         kept.write(&mut written).unwrap();
-        let mut read = Lessons::default();
+        let mut read: Lessons<Sides> = Lessons::default();
         read.read(&mut written.as_slice()).unwrap();
         assert_eq!((read.usual, read.given), (kept.usual, kept.given));
         for given in [-1, USUAL + 1] {
@@ -527,18 +671,50 @@ mod tests {
         }
     }
 
-    /// A position that a search visits keeps the balance it began at, and has
-    /// taught the cells of its own placements, by the kind of its last move.
+    /// Atomic's cells: the last two moves, the last move with what stands
+    /// around the defender's king, and the defender's pieces, wherever the
+    /// rest stands. Each kind of move has cells of its own.
     #[test]
-    fn a_search_teaches_the_positions_it_visits() {
-        let root: Antichess = parse_fen("8/1p4k1/8/8/8/8/P4R2/3N4 w - - 0 1").unwrap();
-        let mut search = Dfpn::<variant::Antichess>::for_rules(Color::White, (1, 1), 1).unwrap();
+    fn atomic_tells_its_positions_apart() {
+        let places = |line: &str, kind| {
+            let mut pos = from_fen("rn2k3/3p4/8/8/8/8/P6P/1N2K2R w - - 0 1").unwrap();
+            let (mut before, mut siege) = (Siege::default(), pos.siege(Color::Black));
+            for uci in line.split(' ') {
+                let square = |at: &str| at.parse().unwrap();
+                let m = Move::normal(square(&uci[..2]), square(&uci[2..]));
+                (before, siege) = (siege, pos.siege_after(Color::Black, siege)(m));
+                pos = pos.play(m);
+            }
+            siege.places(&before, kind)
+        };
+        let told = places("a2a3 b8c6 h2h3", Kind::Attack);
+        let same = |line| {
+            let other = places(line, Kind::Attack);
+            [0, 1, 2].map(|cell| other[cell] == told[cell])
+        };
+        assert_eq!(same("a2a4 b8c6 h2h3"), [true, true, true]);
+        assert_eq!(same("a2a3 b8a6 h2h3"), [false, true, false]);
+        assert_eq!(same("a2a3 b8c6 h2h4"), [false, false, true]);
+        assert_eq!(same("a2a3 d7d5 h1g1 b8c6 h2h3"), [true, false, true]);
+        let kinds = [Kind::Defence, Kind::Attack, Kind::Plain];
+        let all = kinds.map(|kind| places("a2a3 b8c6 h2h3", kind)).concat();
+        assert_eq!(all.into_iter().collect::<HashSet<_>>().len(), 9);
+    }
+
+    /// A position that a search visits keeps the balance it began at, and has
+    /// taught its cells, by the kind of its last move.
+    fn teaches<R: Rules>(fen: &str) {
+        let root: R::Pos = parse_fen(fen).unwrap();
+        let mut search = Dfpn::<R>::for_rules(Color::White, (1, 1), 1).unwrap();
         search.set_limit(4000);
         assert_eq!(search.solve(&root), None);
-        let (mut taught, mut seen) = ([0; 3], std::collections::HashSet::new());
-        let mut lines = vec![(Position::<Anti>::of(&root), true)];
-        while let Some((pos, attacking)) = lines.pop() {
+        let root = R::Board::of(&root);
+        let marks = R::marks(&root, Color::White);
+        let (mut taught, mut seen) = ([0; 3], HashSet::new());
+        let mut lines = vec![(root, marks, true)];
+        while let Some((pos, before, attacking)) = lines.pop() {
             let mover = pos.mover_for(attacking, true);
+            let marks_after = R::marks_after(&pos, Color::White, before);
             let mut listed = Vec::new();
             search.list(&pos, &mover, u32::MAX, &mut listed, |_| Take::List);
             for entry in &listed {
@@ -547,15 +723,27 @@ mod tests {
                     continue;
                 }
                 assert_ne!(child.value.began, 0);
-                let plain = attacking && Position::<Anti>::plain(&mover, child.m);
+                let plain = attacking && R::Board::plain(&mover, child.m);
                 let kind = Kind::of(attacking, plain);
-                let after = pos.play(child.m);
-                let sides = variant::Antichess::placements(&after);
-                let read = |place| search.store.cells.read(place).1;
-                taught[kind as usize] += usize::from(places(&sides, kind).map(read) != [0, 0]);
-                lines.push((after, !attacking));
+                let marks = marks_after(child.m);
+                let places = marks.places(&before, kind);
+                let taught_there = |&place: &u32| search.store.cells.read(place).1 > 0;
+                taught[kind as usize] += usize::from(places.as_ref().iter().any(taught_there));
+                lines.push((pos.play(child.m), marks, !attacking));
             }
         }
-        assert!(taught.iter().all(|&count| count > 100), "{taught:?}");
+        assert!(
+            taught.iter().all(|&count| count > 100),
+            "{}: {taught:?}",
+            R::NAME
+        );
+    }
+
+    #[test]
+    fn a_search_teaches_the_positions_it_visits() {
+        teaches::<variant::Antichess>("8/1p4k1/8/8/8/8/P4R2/3N4 w - - 0 1");
+        let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        teaches::<variant::Atomic>(start);
+        teaches::<variant::Chess>(start);
     }
 }

@@ -14,7 +14,7 @@ use shakmaty::{Color, Move};
 
 use crate::chess::format::{Header, Walked, read};
 use crate::chess::position::Position;
-use crate::chess::{Ending, Game, LAST_COUNTER, counter, ending, key};
+use crate::chess::{Ending, Game, LAST_COUNTER, counter, ending, key, listed};
 use crate::lines::Verdicts;
 
 /// Attacker positions, by key (`chess::key`), and their winning moves; none
@@ -43,9 +43,9 @@ pub fn status<P: Game>(pos: &P, attacker: Color) -> Status {
 }
 
 /// A move of the attacker's that wins at once, which the proof format
-/// settles without a move written: the first in shakmaty's order.
+/// settles without a move written: the first listed.
 pub fn winning<P: Game>(pos: &P, attacker: Color) -> Option<Move> {
-    pos.legal_moves().into_iter().find(|&m| {
+    listed(pos).into_iter().find(|&m| {
         let mut next = pos.clone();
         next.play_unchecked(m);
         status(&next, attacker) == Status::Won
@@ -131,7 +131,7 @@ pub fn measure_after<P: Game>(
     if status(after, attacker) != Status::Open || verdict(tables, after) == Some(false) {
         return Ok(total);
     }
-    for reply in after.legal_moves() {
+    for reply in listed(after) {
         let mut next = after.clone();
         next.play_unchecked(reply);
         if status(&next, attacker) == Status::Open {
@@ -172,8 +172,13 @@ pub fn strategy<K: Walked>(
         if met.get(&key).is_some_and(|&met| met >= counter) {
             continue;
         }
-        let missing = || format!("the proof has no move for {}", pos.fen());
-        let (_, m) = wins.of(&pos).ok_or_else(missing)?;
+        // The proof's walk only looks at the tables after a check that wins in two.
+        let m = if wins.verdict(&pos, tables) == Some(true) {
+            None
+        } else {
+            let missing = || format!("the proof has no move for {}", pos.fen());
+            wins.of(&pos).ok_or_else(missing)?.1
+        };
         met.insert(key, counter);
         moves.insert(key, m.map(|m| pos.to_shakmaty(m)));
         pending.extend(m.map(|m| pos.play(m)));

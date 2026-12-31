@@ -1040,8 +1040,7 @@ pub(crate) mod tests {
         });
         assert_eq!((evaluations.0, evaluations.1), ALL);
         assert!(
-            crate::nnue::Network::<crate::chess::position::Standard, 1024>::from_bytes(&bytes)
-                .is_err()
+            crate::nnue::Network::<crate::chess::position::Standard>::from_bytes(&bytes).is_err()
         );
         let chess = crate::nnue::tests::start_of::<crate::chess::position::Standard>();
         assert!(Network::from_bytes(&chess).is_err_and(|error| error.contains("Antichess")));

@@ -34,8 +34,9 @@
 //! relies on a single repeated ancestor applies while that ancestor is on the
 //! line; one that relies on more than one distinct ancestor is never cached in
 //! the table until unwinding clears its cycle dependency (avoiding Graph
-//! History Interaction false refutations), and one that relies on the 50-move
-//! limit applies only from the same counter upward.
+//! History Interaction false refutations), but leaves the position open and
+//! costly, so that the search doesn't come back to it at once; and one that
+//! relies on the 50-move limit applies only from the same counter upward.
 //!
 //! A search may be limited to wins in at most so many attacker moves. Proofs
 //! know their lengths, so one counts wherever it fits the moves left; the
@@ -80,8 +81,10 @@ use crate::clock::Instant;
 
 use shakmaty::Color;
 
-use self::chess::{Shared, State};
+use self::chess::{Shared, State, Step};
+use self::estimate::Signs;
 use self::learned::Kind;
+pub use self::learned::Marks;
 use crate::board::{Move, Position};
 use crate::chess::{Play, ProbeOutcome, Rules};
 use crate::model::FEATURES;
@@ -158,11 +161,14 @@ const REFRESH_AFTER: u64 = 16;
 mod atomic;
 mod atomic_ab;
 pub mod chess;
+mod estimate;
+mod fitted;
 pub(crate) mod guide;
 mod learned;
 pub(crate) mod network;
 
 pub use atomic::Guide;
+pub use estimate::Estimate;
 pub use guide::GuideStep;
 pub use network::Networked;
 
@@ -212,25 +218,56 @@ struct Progress {
     sink: Option<ProgressSink>,
 }
 
-/// A position on the search's line, as it was when the search last chose
-/// its move there: the move, whether the attacker's, the child's numbers
-/// then, the other children's deciding numbers at their least and the
-/// others summed (attacking, proof and disproof numbers; defending, the
-/// other way round), and the children still open, the chosen one among them.
+/// The nodes of the first record a search's trace keeps (`keep_trace`).
+const TRACE_FROM: u64 = 1 << 16;
+
+/// A search that keeps signs hears what the guide thinks at one node in so
+/// many.
+const HEARD: u64 = 16;
+
+/// How a search went (`keep_trace`): a record at every doubling of its nodes,
+/// and the root's numbers seen since the last one, at their lowest and highest,
+/// with the sums of their logarithms and how many there were.
+struct Trace {
+    next: u64,
+    records: Vec<serde_json::Value>,
+    low: [u32; 2],
+    high: [u32; 2],
+    logs: [f64; 2],
+    seen: u32,
+}
+
+impl Trace {
+    fn new() -> Trace {
+        Trace {
+            next: TRACE_FROM,
+            records: Vec::new(),
+            low: [INFINITY; 2],
+            high: [0; 2],
+            logs: [0.0; 2],
+            seen: 0,
+        }
+    }
+
+    fn see(&mut self, (proof, disproof): (u32, u32)) {
+        for (i, number) in [proof, disproof].into_iter().enumerate() {
+            self.low[i] = self.low[i].min(number);
+            self.high[i] = self.high[i].max(number);
+            self.logs[i] += f64::from(number.max(1)).ln();
+        }
+        self.seen += 1;
+    }
+}
+
+/// A position on the search's line, while the search is below it: which of
+/// its children it is below, by its place in `Dfpn::buffers`, and how their
+/// numbers combine (`combine`).
 #[derive(Clone, Copy, Default)]
 struct Level {
-    m: Move,
+    best: usize,
     attacking: bool,
-    taken: Numbers,
-    weight: u8,
-    least: u32,
-    sum: u32,
-    open: u32,
     damp: u32,
     floor: u32,
-    other_base: u64,
-    other_max: u32,
-    other_over: u64,
 }
 
 /// Positions a search expands near its root, kept at random for labelling.
@@ -334,6 +371,7 @@ impl Value {
     }
 }
 
+#[derive(Clone)]
 pub struct Child {
     m: Move,
     hash: u64,
@@ -519,7 +557,9 @@ pub struct Dfpn<'a, V: Rules = variant::Atomic> {
     /// waiting while another thread made one.
     filtering: bool,
     path: Vec<u64>,
-    /// Each depth's children, kept between expansions to spare allocations.
+    /// Each depth's children, kept between expansions to spare allocations, and
+    /// while the search is below them on the part of the line that it keeps
+    /// (`mid_below`).
     buffers: Vec<Vec<Child>>,
     /// One bit, by hash, for each position on the line that the moves being
     /// scored could repeat (`mark_repetitions`): a clear bit spares
@@ -538,16 +578,27 @@ pub struct Dfpn<'a, V: Rules = variant::Atomic> {
     /// When and how to print progress lines, if at all.
     progress: Option<Progress>,
     hook: Option<ProgressHook<'a, V>>,
+    /// How the search went, when it keeps that (`keep_trace`).
+    trace: Option<Trace>,
+    /// The signs of what the search still needs, when it keeps them
+    /// (`keep_estimate`, `keep_trace`), the fewest nodes of a visit to a
+    /// position that they count, at the most when it doesn't, whether they
+    /// are for an estimate, and whether progress lines tell it.
+    signs: Option<Box<Signs>>,
+    heavy: u64,
+    estimating: bool,
+    live: bool,
     /// The root's proof and disproof numbers as the search last combined them.
     root: (u32, u32),
     /// Whether the search keeps its line and its root moves' nodes: while it
     /// reports, or when asked (`keep_line`).
     keeping: bool,
-    /// The first `LINE` plies of the search's line, `line_len` of them
-    /// current, from `line_root` (`Level`).
+    /// The first `LINE` plies of the search's line, `line_len` of them now,
+    /// from `line_root` (`Level`), and the line that the search stopped on.
     levels: [Level; LINE],
     line_len: usize,
     line_root: Option<V::Board>,
+    stopped_on: Option<(Vec<String>, Vec<u32>)>,
     /// This thread's nodes below each root move searched.
     root_moves: Vec<(Move, u64)>,
     /// The highest root proof number a progress line has reported.
@@ -681,11 +732,17 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             drop_mates_at: settings.drop_mates_at,
             progress: None,
             hook: None,
+            trace: None,
+            signs: None,
+            heavy: u64::MAX,
+            estimating: false,
+            live: false,
             root: (1, 1),
             keeping: false,
             levels: [Level::default(); LINE],
             line_len: 0,
             line_root: None,
+            stopped_on: None,
             root_moves: Vec::new(),
             peak: 0,
             seed: 0,
@@ -840,9 +897,87 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         self.keeping = true;
     }
 
+    /// Keeps how the search goes, for `take_trace`: a record at every doubling
+    /// of its nodes, with the signs that estimates are learnt from. It takes
+    /// little more time and changes no search.
+    pub fn keep_trace(&mut self) {
+        self.keep_signs();
+        self.trace = Some(Trace::new());
+    }
+
+    /// Keeps the signs that `estimate` reads and, `live`, that progress lines
+    /// tell from as well (`report`). It takes little more time and changes no
+    /// search.
+    pub fn keep_estimate(&mut self, live: bool) {
+        self.keep_signs();
+        self.estimating = true;
+        self.live = live;
+    }
+
+    /// Whether there are estimates for the game (`estimate`), and for searches
+    /// with a limit on the moves.
+    pub fn estimates(limited: bool) -> bool {
+        fitted::model(V::NAME, limited).is_some()
+    }
+
+    /// What the search still needs, if it keeps the signs of that
+    /// (`keep_estimate`): none early in the search, once its root is settled,
+    /// without a guide, or for a game that has none (`estimates`). They were
+    /// learnt from searches with the game's own guide, and tell little of
+    /// others. With several threads, the first one's part of the search tells.
+    pub fn estimate(&self) -> Option<Estimate> {
+        if !self.estimating {
+            return None;
+        }
+        let nodes = if self.together {
+            self.store.nodes.load(Relaxed)
+        } else {
+            self.nodes
+        };
+        let settled = |(proof, disproof)| proof == 0 || disproof == 0;
+        if self.root_numbers.is_some_and(settled) {
+            return None;
+        }
+        let signs = self.signs.as_ref()?.now()?;
+        let model = fitted::model(V::NAME, self.most.is_some())?;
+        Some(model.estimate(&signs, nodes))
+    }
+
+    /// Keeps the signs of what the search still needs, with the line that
+    /// gives the root's numbers at any moment.
+    fn keep_signs(&mut self) {
+        self.keeping = true;
+        self.signs = Some(Box::default());
+    }
+
+    /// The records kept so far (`keep_trace`), the last where the search
+    /// stopped without a win, and keeps no more.
+    ///
+    /// Each has the nodes, the root's proof and disproof numbers rebuilt from
+    /// the line (`root_now`), as pairs their geometric mean, lowest and highest
+    /// since the last record, seen every 1,024 nodes, and, as a progress line
+    /// has them (`report`), the moves open along the line, the root move
+    /// searched most with its share of this thread's nodes, and how full the
+    /// table and the proofs are. Nothing in it depends on the clock, so with
+    /// one thread and a node limit a trace repeats exactly.
+    pub fn take_trace(&mut self) -> Vec<serde_json::Value> {
+        if self.trace.as_ref().is_some_and(|trace| trace.seen > 0)
+            && self.root_numbers.is_none_or(|(proof, _)| proof != 0)
+        {
+            self.record_trace(if self.together {
+                self.store.nodes.load(Relaxed)
+            } else {
+                self.nodes
+            });
+        }
+        self.trace
+            .take()
+            .map_or_else(Vec::new, |trace| trace.records)
+    }
+
     /// How many attacker moves the proven win takes, if one is found in time.
     pub fn solve(&mut self, root: &V::Pos) -> Option<u32> {
-        self.line_len = 0;
+        self.stopped_on = None;
         self.root_moves.clear();
         self.peak = 0;
         self.flushed = self.flushed.min(self.nodes);
@@ -864,6 +999,10 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         self.root_attacking = shakmaty::Position::turn(root) == self.attacker;
         let root = V::Board::of(root);
         self.line_root = Some(root.clone());
+        if let Some(signs) = &mut self.signs {
+            signs.begin(self.nodes, root.hash(), root.pieces(), self.most);
+            self.heavy = Signs::least(self.nodes);
+        }
         let numbers = if self.together {
             self.search_together(&root)
         } else {
@@ -975,6 +1114,9 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         mut improved: impl FnMut(&Self, u32),
     ) -> Shortening {
         let mut passes = 0;
+        // The signs told of the search for a first win.
+        self.signs = None;
+        self.heavy = u64::MAX;
         <V::Aid as crate::chess::Aid<V>>::set_shortening(&mut self.var.aid, true);
         let outcome = loop {
             if length <= 1 {
@@ -1049,6 +1191,9 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         self.stopped = false;
         self.mates_dropped = None;
         self.root_numbers = None;
+        if let Some(signs) = &mut self.signs {
+            **signs = Signs::default();
+        }
         self.var.clear();
     }
 
@@ -1260,6 +1405,12 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             let value = V::no_moves(self, pos);
             return self.settle(key, counter, value, 1);
         }
+        if self.nodes.is_multiple_of(HEARD)
+            && let Some(signs) = &mut self.signs
+            && let Step::Done(Some(step)) = step
+        {
+            signs.judge(self.nodes, attacking, step);
+        }
         let depth = self.path.len() as u32;
         self.path.push(hash);
         let mut opened = None;
@@ -1430,9 +1581,6 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                     cd,
                 )
             };
-            if self.keeping && (depth as usize) < LINE {
-                self.keep_level(depth as usize, attacking, damp, floor, &children, best);
-            }
             let next = pos.play_known(children[best].m, children[best].hash);
             debug_assert_eq!(next.hash(), children[best].hash);
             // Together, the other threads see this one below the child while
@@ -1446,10 +1594,18 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                 self.descend(pos, level, children[best].m, began);
             }
             let before = self.nodes;
-            let value = Value {
-                began,
-                ..self.mid(&next, child_proof, child_disproof)
+            let mut value = if self.keeping && level < LINE {
+                let ply = Level {
+                    best,
+                    attacking,
+                    damp,
+                    floor,
+                };
+                self.mid_below(ply, &mut children, &next, child_proof, child_disproof)
+            } else {
+                self.mid(&next, child_proof, child_disproof)
             };
+            value.began = began;
             if V::LEARNS {
                 let plain = opened.is_some_and(|first| best >= first);
                 let nodes = self.nodes - before;
@@ -1521,12 +1677,56 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                     || V::recomputed(self, pos).is_some_and(|proof| proof.length <= remaining),
                 "a win without a proof within the moves left"
             );
-        } else if can_store && !(value.numbers.disproof == 0 && value.multi_cycle) {
+        } else if can_store {
+            let work = self.nodes - start;
+            let kept = if value.numbers.disproof == 0 && value.multi_cycle {
+                // The refutation holds on this line alone. Forgotten, it would be
+                // searched again on every line that comes here, and a closed
+                // position has no end of those. So the position stays open, and
+                // seems to take twice the work each time.
+                let before = known.map_or(0, |value| value.numbers.proof);
+                let proof = before
+                    .max(u32::try_from(work).unwrap_or(INFINITY))
+                    .saturating_mul(2)
+                    .min(INFINITY - 1);
+                Value::open(Numbers { proof, disproof: 1 })
+            } else {
+                value
+            };
             let began = if V::LEARNS { self.began(level) } else { 0 };
-            let value = Value { began, ..value };
-            self.store(key, counter, value, self.nodes - start);
+            self.store(key, counter, Value { began, ..kept }, work);
+        }
+        if self.heavy < u64::MAX {
+            self.follow(hash, self.nodes - start, value.numbers);
         }
         self.buffers[level] = children;
+        value
+    }
+
+    /// `mid` for the chosen child of a position on the part of the line that is
+    /// kept. Until it returns, that position's children stay in their buffer,
+    /// where `root_now` and `line` find them.
+    #[inline(never)]
+    fn mid_below(
+        &mut self,
+        level: Level,
+        children: &mut Vec<Child>,
+        next: &V::Board,
+        proof_limit: u32,
+        disproof_limit: u32,
+    ) -> Value {
+        let depth = self.line_len;
+        debug_assert_eq!(depth + 1, self.path.len());
+        self.levels[depth] = level;
+        self.line_len = depth + 1;
+        std::mem::swap(&mut self.buffers[depth], children);
+        let value = self.mid(next, proof_limit, disproof_limit);
+        // Stopped, the search notes the line it was on before it leaves it.
+        if self.stopped && self.stopped_on.is_none() {
+            self.stopped_on = Some(self.line());
+        }
+        std::mem::swap(&mut self.buffers[depth], children);
+        self.line_len = depth;
         value
     }
 
@@ -2006,6 +2206,35 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                 progress.next = now + progress.every;
                 self.report(now);
             }
+            self.observe();
+            if self.trace.is_some() {
+                self.trace(self.nodes);
+            }
+        }
+    }
+
+    /// Tells the signs of a visit that took so many nodes, where it counts:
+    /// it was a large one, or settled a position that may have had one.
+    #[inline(never)]
+    fn follow(&mut self, hash: u64, nodes: u64, numbers: Numbers) {
+        let settled = numbers.proof == 0 || numbers.disproof == 0;
+        if (nodes >= self.heavy || settled)
+            && !self.stopped
+            && let Some(signs) = &mut self.signs
+        {
+            signs.visit(hash, nodes, self.heavy, numbers);
+        }
+    }
+
+    /// Sees the root's numbers for the signs, every 1,024 nodes.
+    fn observe(&mut self) {
+        if self.signs.is_none() {
+            return;
+        }
+        let numbers = self.root_now();
+        if let Some(signs) = &mut self.signs {
+            signs.see(self.nodes, numbers);
+            self.heavy = Signs::least(self.nodes);
         }
     }
 
@@ -2043,66 +2272,67 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             progress.next = now + progress.every;
             self.report(now);
         }
+        self.observe();
+        if self.trace.is_some() {
+            self.trace(nodes);
+        }
     }
 
-    /// Keeps a level of the search's line (`Level`), at `depth`, before the
-    /// search descends into its chosen child.
-    fn keep_level(
-        &mut self,
-        depth: usize,
-        attacking: bool,
-        damp: u32,
-        floor: u32,
-        children: &[Child],
-        best: usize,
-    ) {
-        let weight = if V::WEIGHTED_DEFENCE && !attacking {
-            children[best].weight
-        } else {
-            1
+    /// Sees the root's numbers for the trace, and records it once the nodes
+    /// have doubled.
+    fn trace(&mut self, nodes: u64) {
+        let numbers = self.root_now();
+        let Some(trace) = &mut self.trace else {
+            return;
         };
-        let mut level = Level {
-            m: children[best].m,
-            attacking,
-            taken: children[best].value.numbers,
-            weight,
-            least: INFINITY,
-            sum: 0,
-            open: 0,
-            damp,
-            floor,
-            other_base: 0,
-            other_max: 0,
-            other_over: 0,
-        };
-        for (index, child) in children.iter().enumerate() {
-            let numbers = child.value.numbers;
-            level.open += u32::from(numbers.proof != 0 && numbers.disproof != 0);
-            if index == best {
-                continue;
-            }
-            let (raw_deciding, summed) = if attacking {
-                (numbers.proof, numbers.disproof)
-            } else {
-                (numbers.disproof, numbers.proof)
-            };
-            let deciding = if V::WEIGHTED_DEFENCE && !attacking {
-                weighted_deciding(raw_deciding, child.weight)
-            } else {
-                raw_deciding
-            };
-            level.least = level.least.min(deciding);
-            if damp == 1 {
-                level.sum = level.sum.saturating_add(summed);
-            } else if summed > 0 && summed < INFINITY {
-                let over = summed.saturating_sub(floor);
-                level.other_base += u64::from(summed.min(floor));
-                level.other_max = level.other_max.max(over);
-                level.other_over += u64::from(over);
-            }
+        trace.see(numbers);
+        if nodes >= trace.next {
+            trace.next = (nodes + 1).next_power_of_two();
+            self.record_trace(nodes);
         }
-        self.levels[depth] = level;
-        self.line_len = depth + 1;
+    }
+
+    /// Adds a record to the trace (`take_trace`).
+    fn record_trace(&mut self, nodes: u64) {
+        let (proof, disproof) = self.root_now();
+        let (_, open) = self.line();
+        let most = self.most_searched();
+        let searched: u64 = self.root_moves.iter().map(|(_, nodes)| nodes).sum();
+        let share = self.root_moves.iter().map(|(_, nodes)| nodes).max();
+        let round = |share: f64| (share * 1000.0).round() / 1000.0;
+        let table = round(self.store.table.fill());
+        let proofs = round(self.store.proofs.fill());
+        let Some(trace) = &mut self.trace else {
+            return;
+        };
+        let mean = trace
+            .logs
+            .map(|sum| (sum / f64::from(trace.seen.max(1))).exp().round() as u64);
+        let mut record = serde_json::json!({
+            "nodes": nodes,
+            "proof": proof,
+            "disproof": disproof,
+            "mean": mean,
+            "low": trace.low,
+            "high": trace.high,
+            "open": open,
+            "table": table,
+            "proofs": proofs,
+        });
+        if let Some(signs) = self.signs.as_ref().and_then(|signs| signs.now()) {
+            record["signs"] = serde_json::json!(signs.map(|sign| (sign * 1e4).round() / 1e4));
+        }
+        if let (Some(most), Some(&share)) = (most, share) {
+            record["most_searched"] = serde_json::json!(most);
+            record["share"] = serde_json::json!(round(share as f64 / searched.max(1) as f64));
+        }
+        let records = std::mem::take(&mut trace.records);
+        *trace = Trace {
+            next: trace.next,
+            records,
+            ..Trace::new()
+        };
+        trace.records.push(record);
     }
 
     /// Counts `nodes` searched below the root move `m`.
@@ -2113,53 +2343,27 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         }
     }
 
-    /// The root's numbers now, rebuilt from the line: the deepest level's
-    /// chosen child as it was chosen, and at each level above, the numbers
-    /// below combined with the other children's, as `combine` does. Without
-    /// a line, as the root last combined them.
+    /// The root's numbers now, rebuilt from the line: from its deepest position
+    /// up, the numbers below combined with the other children's, as the search
+    /// combines them (`combine`). Without a line, as the root last combined
+    /// them.
     fn root_now(&self) -> (u32, u32) {
-        let mut below: Option<Numbers> = None;
-        for level in self.levels[..self.line_len].iter().rev() {
-            let child = below.unwrap_or(level.taken);
-            // A sum of open children's numbers stays short of infinity, which
-            // would read as settled.
-            let sum = |number: u32| {
-                if level.damp == 1 {
-                    level.sum.saturating_add(number).min(INFINITY - 1)
-                } else if number == 0 {
-                    floored_damped_sum(
-                        level.other_base,
-                        level.other_max,
-                        level.other_over,
-                        level.damp,
-                    )
-                } else {
-                    let clamped = number.min(INFINITY - 1);
-                    let over = clamped.saturating_sub(level.floor);
-                    floored_damped_sum(
-                        level.other_base + u64::from(clamped.min(level.floor)),
-                        level.other_max.max(over),
-                        level.other_over + u64::from(over),
-                        level.damp,
-                    )
-                }
-            };
-            below = Some(if level.attacking {
-                Numbers {
-                    proof: level.least.min(child.proof),
-                    disproof: sum(child.disproof),
-                }
-            } else {
-                let deciding = if V::WEIGHTED_DEFENCE && level.weight > 1 {
-                    weighted_deciding(child.disproof, level.weight)
-                } else {
-                    child.disproof
-                };
-                Numbers {
-                    proof: sum(child.proof),
-                    disproof: level.least.min(deciding),
-                }
-            });
+        let mut below = None;
+        for (depth, level) in self.levels[..self.line_len].iter().enumerate().rev() {
+            let mut children = self.buffers[depth].clone();
+            if let Some(numbers) = below {
+                children[level.best].value.numbers = numbers;
+            }
+            // An attacker's move weighs 1, as does every move of most games.
+            let (value, ..) = combine::<true>(
+                &children,
+                level.attacking,
+                depth as u32,
+                level.damp,
+                level.floor,
+                |_, deciding| deciding,
+            );
+            below = Some(value.numbers);
         }
         below.map_or(self.root, |numbers| (numbers.proof, numbers.disproof))
     }
@@ -2171,16 +2375,25 @@ impl<'a, V: Rules> Dfpn<'a, V> {
     /// (`open_group`). When the search has stopped, the line it was on.
     /// Empty unless the search keeps its line (`keep_line`).
     pub fn line(&self) -> (Vec<String>, Vec<u32>) {
-        let levels = &self.levels[..self.line_len];
+        if let Some(line) = &self.stopped_on {
+            return line.clone();
+        }
         let Some(mut pos) = self.line_root.clone() else {
             return (Vec::new(), Vec::new());
         };
-        let mut moves = Vec::with_capacity(levels.len());
-        for level in levels {
-            moves.push(pos.uci(level.m));
-            pos = pos.play(level.m);
-        }
-        (moves, levels.iter().map(|level| level.open).collect())
+        self.levels[..self.line_len]
+            .iter()
+            .zip(&self.buffers)
+            .map(|(level, children)| {
+                let m = children[level.best].m;
+                let uci = pos.uci(m);
+                pos = pos.play(m);
+                (
+                    uci,
+                    children.iter().filter(|child| child.is_open()).count() as u32,
+                )
+            })
+            .unzip()
     }
 
     /// The root move this thread has searched the most nodes below, in UCI's
@@ -2229,6 +2442,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                 .flatten()
         });
         let short_drops = self.short_drops();
+        let estimate = if self.live { self.estimate() } else { None };
         let peak = self.peak;
         let Some(progress) = &mut self.progress else {
             return;
@@ -2257,6 +2471,9 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         }
         if short_drops > 0 {
             record["short_drops"] = serde_json::json!(short_drops);
+        }
+        if let Some(estimate) = estimate {
+            record["estimate"] = estimate.json();
         }
         match &mut progress.sink {
             Some(sink) => sink(&record),
@@ -2897,8 +3114,8 @@ mod tests {
 
     use super::guide::{perturb_model_step, scale};
     use super::{
-        Child, Dfpn, Guide, INFINITY, Level, Numbers, Proof, Proofs, Value, combine, crowd, share,
-        split,
+        Child, Dfpn, Guide, INFINITY, Level, Numbers, Proof, Proofs, Rules, Value, combine, crowd,
+        share, split,
     };
     use crate::board::{Move, Position, from_fen};
     use crate::tablebase::Tablebase;
@@ -3057,8 +3274,9 @@ mod tests {
         }
     }
 
-    /// What a step makes of a new attacker's child that starts from 1 and 1.
-    fn scaled(step: super::GuideStep) -> Numbers {
+    /// What a step makes of a new child that starts from 1 and 1, under the
+    /// attacker's position or the defender's.
+    fn scaled(attacking: bool, step: super::GuideStep) -> Numbers {
         let mut children = [Child {
             m: Default::default(),
             hash: 0,
@@ -3075,7 +3293,7 @@ mod tests {
             group: false,
             weight: 1,
         }];
-        scale(&mut children, true, Some(step));
+        scale(&mut children, attacking, Some(step));
         children[0].value.numbers
     }
 
@@ -3085,19 +3303,35 @@ mod tests {
         // the formula would change, so the disproof estimate only grows.
         let step = 1.991_977_6;
         let unit = 0.812_429_8;
-        let native = scaled(super::GuideStep::Model(step));
-        let changed = scaled(super::GuideStep::Model(perturb_model_step(step, unit)));
-        assert_eq!((native.proof, native.disproof), (1, 263));
-        assert_eq!((changed.proof, changed.disproof), (1, 264));
+        let native = scaled(true, super::GuideStep::Model(step));
+        let changed = scaled(
+            true,
+            super::GuideStep::Model(perturb_model_step(step, unit)),
+        );
+        assert_eq!((native.proof, native.disproof), (4, 263));
+        assert_eq!((changed.proof, changed.disproof), (4, 264));
+    }
+
+    /// However sure of a win, a model still tells a better position from a
+    /// good one: in whole units the proof numbers of all of these would be 1.
+    #[test]
+    fn a_sure_model_still_tells_positions_apart() {
+        for (attacking, expected) in [(true, [10, 5, 3]), (false, [18, 10, 6])] {
+            let proofs = [4.0f32, 5.0, 6.0].map(|logit| {
+                let chance = 1.0 / (1.0 + (-logit).exp());
+                scaled(attacking, super::GuideStep::Model(2.0 * chance)).proof
+            });
+            assert_eq!(proofs, expected, "{attacking}");
+        }
     }
 
     /// A number of 0 settles a position: a guide, however sure, leaves 1.
     #[test]
     fn a_guide_settles_no_new_position() {
         let step = |proof, disproof| super::GuideStep::Scale { proof, disproof };
-        let won = scaled(step(0.3, 1_000.0));
+        let won = scaled(true, step(0.3, 1_000.0));
         assert_eq!((won.proof, won.disproof), (1, 1_000));
-        let lost = scaled(step(1_000.0, 0.3));
+        let lost = scaled(true, step(1_000.0, 0.3));
         assert_eq!((lost.proof, lost.disproof), (1_000, 1));
     }
 
@@ -3466,7 +3700,7 @@ mod tests {
         let eight = "r1b1kb1r/pp1p1qp1/2n1p3/1B3P1p/3PP3/2P5/PP4PP/R2QK2R w KQkq - 0 1";
         assert_eq!((solve(three, None), solve(eight, None)), (0, 0));
         assert!(solve(three, Some(4)) > 0);
-        let (few, many) = (solve(eight, Some(256)), solve(eight, Some(64)));
+        let (few, many) = (solve(eight, Some(256)), solve(eight, Some(96)));
         assert!(0 < few && few < many, "{few} {many}");
     }
 
@@ -3620,7 +3854,7 @@ mod tests {
         let (found, written, nodes, dropped, full) = solve(1024, None);
         assert_eq!((dropped, full), (None, false));
         assert!(found.is_some() && written <= found, "{found:?} {written:?}");
-        for (slots, share) in [(480, None), (1024, Some(0.2)), (1024, Some(0.0))] {
+        for (slots, share) in [(480, None), (1024, Some(0.3)), (1024, Some(0.0))] {
             let (again, written, more, dropped, full) = solve(slots, share);
             assert_eq!((again, full), (found, false), "{slots} {share:?}");
             assert!(dropped.is_some_and(|at| at < more), "{slots} {share:?}");
@@ -4233,9 +4467,47 @@ mod tests {
         }
     }
 
-    /// The root's numbers rebuilt from the line combine each level's other
-    /// children with the numbers below, from the deepest level's child as it
-    /// was chosen up, as `combine` does: the attacker's least proof number
+    /// An open child with these numbers, which count `weight` times as hard to
+    /// refute (`Rules::WEIGHTED_DEFENCE`).
+    fn open_child(proof: u32, disproof: u32, weight: u8) -> Child {
+        Child {
+            m: Move::default(),
+            hash: 0,
+            counter: 0,
+            value: Value::open(Numbers { proof, disproof }),
+            exploded: false,
+            winning: false,
+            score: 0,
+            simulated: 0,
+            fresh: false,
+            group: false,
+            weight,
+        }
+    }
+
+    /// Takes the search one ply down, below the first of these children, as
+    /// `mid` does.
+    fn descend<V: Rules>(
+        search: &mut Dfpn<'_, V>,
+        attacking: bool,
+        (damp, floor): (u32, u32),
+        children: Vec<Child>,
+    ) {
+        let depth = search.line_len;
+        search.buffers.resize_with(depth, Vec::new);
+        search.buffers.push(children);
+        search.levels[depth] = Level {
+            best: 0,
+            attacking,
+            damp,
+            floor,
+        };
+        search.line_len = depth + 1;
+    }
+
+    /// The root's numbers rebuilt from the line combine each position's other
+    /// children with the numbers below, from the deepest position's child as
+    /// it was chosen up, as `combine` does: the attacker's least proof number
     /// and summed disproof numbers, the defender's the other way round,
     /// sums short of infinity; without a line, the root's own.
     #[test]
@@ -4245,97 +4517,56 @@ mod tests {
         let mut search = Dfpn::new(&root, None, Guide::Hand, deadline, split(4, 0));
         search.root = (3, 4);
         assert_eq!(search.root_now(), (3, 4));
-        let level = |attacking, proof, disproof, least, sum| Level {
-            m: Default::default(),
-            attacking,
-            taken: Numbers { proof, disproof },
-            weight: 1,
-            least,
-            sum,
-            open: 2,
-            damp: 1,
-            floor: 1,
-            other_base: 0,
-            other_max: 0,
-            other_over: 0,
-        };
-        search.levels[0] = level(true, 50, 9, 7, 10);
-        search.levels[1] = level(false, 40, 9, 6, 8);
-        // Kept when the search went down, and replaced by the level below.
-        search.levels[2] = level(true, 2, 4, INFINITY, 0);
-        search.line_len = 3;
+        let open = |proof, disproof| open_child(proof, disproof, 1);
+        descend(&mut search, true, (1, 1), vec![open(50, 9), open(7, 10)]);
+        descend(&mut search, false, (1, 1), vec![open(40, 9), open(8, 6)]);
+        // As it was when the search went down; the others' are from below.
+        descend(&mut search, true, (1, 1), vec![open(2, 4)]);
         // Below: (2, 4); defending: (8 + 2, min(6, 4)) = (10, 4); attacking:
         // (min(7, 10), 10 + 4) = (7, 14).
         assert_eq!(search.root_now(), (7, 14));
-        search.levels[0] = level(true, 50, 9, 7, INFINITY - 2);
+        search.buffers[0][1] = open(7, INFINITY - 2);
         assert_eq!(search.root_now(), (7, INFINITY - 1));
     }
 
+    /// Against a king with few pieces, where the search damps its sums, the
+    /// rebuilt numbers are damped as it damps them there.
     #[test]
-    fn rebuilds_damped_bare_king_numbers_from_the_line() {
+    fn rebuilds_damped_numbers_from_the_line() {
         use shakmaty::Color;
 
-        use crate::chess::{Rules, parse_fen};
+        use crate::chess::parse_fen;
 
-        let root: shakmaty::Chess = parse_fen("8/8/8/3k4/8/8/8/R3K3 b - - 0 1").unwrap();
-        let board = <crate::variant::Chess as Rules>::Board::of(&root);
         let mut search =
             Dfpn::<crate::variant::Chess>::for_rules(Color::White, (16, 8), 1).unwrap();
-        let mut children = Vec::new();
-        search.score(&board, false, u32::MAX, &mut children);
-        let (damp, floor) = crate::variant::Chess::damp_numbers(&board, false, &children);
-        assert_eq!((damp, floor), (4, 1));
-        let (initial, best, _, _) = combine::<false>(&children, false, 0, damp, floor, |_, d| d);
-        search.keep_level(0, false, damp, floor, &children, best);
-        assert_eq!(
-            search.root_now(),
-            (initial.numbers.proof, initial.numbers.disproof)
-        );
-
-        // Grow the selected child past the sibling maximum and verify root_now()
-        // still matches combine().
-        let sibling_max = children
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| i != best)
-            .map(|(_, c)| c.value.numbers.proof)
-            .max()
-            .unwrap_or(1);
-        let grown = sibling_max + 25;
-        children[best].value.numbers.proof = grown;
-        search.levels[0].taken.proof = grown;
-        let (after, _, _, _) = combine::<false>(&children, false, 0, damp, floor, |_, d| d);
-        assert_eq!(
-            search.root_now(),
-            (after.numbers.proof, after.numbers.disproof)
-        );
-
-        // Non-check floored damping (floor > 1): verify root_now() matches combine()
-        // both below and above the floor.
-        let floor_root: shakmaty::Chess = parse_fen("8/8/2p5/2k5/8/2K5/8/R7 b - - 0 1").unwrap();
-        let floor_board = <crate::variant::Chess as Rules>::Board::of(&floor_root);
-        let mut floor_children = Vec::new();
-        search.score(&floor_board, false, u32::MAX, &mut floor_children);
-        let (fdamp, ffloor) =
-            crate::variant::Chess::damp_numbers(&floor_board, false, &floor_children);
-        assert_eq!((fdamp, ffloor), (8, 4));
-        let (finit, fbest, _, _) =
-            combine::<false>(&floor_children, false, 0, fdamp, ffloor, |_, d| d);
-        search.keep_level(0, false, fdamp, ffloor, &floor_children, fbest);
-        assert_eq!(
-            search.root_now(),
-            (finit.numbers.proof, finit.numbers.disproof)
-        );
-        for new_pn in [2u32, ffloor, ffloor + 1, ffloor + 200] {
-            floor_children[fbest].value.numbers.proof = new_pn;
-            search.levels[0].taken.proof = new_pn;
-            let (expected, _, _, _) =
-                combine::<false>(&floor_children, false, 0, fdamp, ffloor, |_, d| d);
+        for (fen, damping) in [
+            ("8/8/8/3k4/8/8/8/R3K3 b - - 0 1", (4, 1)),
+            ("8/8/2p5/2k5/8/2K5/8/R7 b - - 0 1", (8, 4)),
+        ] {
+            let root: shakmaty::Chess = parse_fen(fen).unwrap();
+            let board = <crate::variant::Chess as Rules>::Board::of(&root);
+            let mut children = Vec::new();
+            search.score(&board, false, u32::MAX, &mut children);
             assert_eq!(
-                search.root_now(),
-                (expected.numbers.proof, expected.numbers.disproof),
-                "new_pn={new_pn}"
+                crate::variant::Chess::damp_numbers(&board, false, &children),
+                damping
             );
+            // Below the first child, whose proof number stays under the floor,
+            // reaches it, or passes the other children's.
+            for proof in [1, 2, 4, 5, 200] {
+                search.line_len = 0;
+                descend(&mut search, false, damping, children.clone());
+                descend(&mut search, true, (1, 1), vec![open_child(proof, 3, 1)]);
+                let mut below = children.clone();
+                below[0] = open_child(proof, 3, 1);
+                let (damp, floor) = damping;
+                let (now, ..) = combine::<false>(&below, false, 0, damp, floor, |_, d| d);
+                assert_eq!(
+                    search.root_now(),
+                    (now.numbers.proof, now.numbers.disproof),
+                    "{fen} {proof}"
+                );
+            }
         }
     }
 
@@ -4406,6 +4637,90 @@ mod tests {
             !line.0.is_empty() && line.0.len() == line.1.len(),
             "{line:?}"
         );
+    }
+
+    /// A search that keeps its trace goes as it would without one. It records
+    /// the root's numbers at every doubling of its nodes and where it stopped,
+    /// the same each time.
+    #[test]
+    fn traces_how_it_went() {
+        let root = Atomic::default();
+        let run = |trace: bool| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut search = Dfpn::new(&root, None, Guide::Hand, deadline, split(4, 0));
+            search.set_limit(300_000);
+            if trace {
+                search.keep_trace();
+            }
+            let found = search.solve(&root);
+            (found, search.nodes, search.take_trace())
+        };
+        let (found, nodes, trace) = run(true);
+        assert_eq!(run(true).2, trace);
+        assert_eq!(run(false), (found, nodes, Vec::new()));
+        let at: Vec<u64> = trace.iter().map(|r| r["nodes"].as_u64().unwrap()).collect();
+        assert_eq!(at.len(), 4, "{at:?}");
+        for (at, due) in at.iter().zip([1 << 16, 1 << 17, 1 << 18, nodes]) {
+            assert!((due..due + 2048).contains(at), "{at} for {due}");
+        }
+        for record in &trace {
+            let pair = |name: &str| [0, 1].map(|i| record[name][i].as_u64().unwrap());
+            let (low, mean, high) = (pair("low"), pair("mean"), pair("high"));
+            for i in [0, 1] {
+                assert!(0 < low[i] && low[i] <= mean[i], "{record}");
+                assert!(
+                    mean[i] <= high[i] && high[i] < u64::from(INFINITY),
+                    "{record}"
+                );
+            }
+            assert!(record["proof"].as_u64().unwrap() > 0, "{record}");
+            assert!(!record["open"].as_array().unwrap().is_empty(), "{record}");
+            let share = record["share"].as_f64().unwrap();
+            assert!(0.0 < share && share <= 1.0, "{record}");
+        }
+    }
+
+    /// A search that estimates what it still needs goes as it would without.
+    /// It says nothing until it has gone on for a while, and nothing at all
+    /// without a guide or once the root is settled.
+    #[test]
+    fn estimates_what_it_still_needs() {
+        let network = crate::nnue::tests::network();
+        // How the search went, what its last progress line told, and what it
+        // tells once it has stopped.
+        let run = |root: &Atomic, guide: Guide<'static>, nodes: u64, live: Option<bool>| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let mut search = Dfpn::new(root, None, guide, deadline, split(4, 0));
+            search.set_limit(nodes);
+            let last = Arc::new(std::sync::Mutex::new(None));
+            let line = last.clone();
+            let sink = move |record: &serde_json::Value| {
+                *line.lock().unwrap() = record.get("estimate").cloned();
+            };
+            search.set_progress_sink(Duration::ZERO, Box::new(sink));
+            if let Some(live) = live {
+                search.keep_estimate(live);
+            }
+            let found = search.solve(root);
+            let told = last.lock().unwrap().take();
+            let went = (found, search.nodes, search.root_numbers);
+            (went, told, search.estimate())
+        };
+        let root = Atomic::default();
+        let network = Guide::Network(network);
+        let (went, told, estimate) = run(&root, network, 300_000, Some(true));
+        let estimate = estimate.unwrap();
+        assert!(estimate.won >= 0.0 && estimate.won <= 1.0, "{estimate:?}");
+        assert!(estimate.horizon > 9_000_000_000, "{estimate:?}");
+        assert!(told.is_some());
+        let (same, told, last) = run(&root, network, 300_000, Some(false));
+        assert_eq!((same, told, last), (went, None, Some(estimate)));
+        assert_eq!(run(&root, network, 300_000, None), (went, None, None));
+        assert_eq!(run(&root, network, 100_000, Some(true)).2, None);
+        assert_eq!(run(&root, Guide::None, 300_000, Some(true)).2, None);
+        let mate = crate::position("4k3/3p4/8/8/8/8/8/3QK3 w - - 0 1").unwrap();
+        let (went, _, estimate) = run(&mate, network, 300_000, Some(true));
+        assert!(went.0.is_some() && estimate.is_none());
     }
 
     /// A search with the network and the model takes every position's value
@@ -4551,20 +4866,7 @@ mod tests {
 
     #[test]
     fn combine_and_dual_selects_easy_first_and_respects_weights() {
-        let mk = |proof: u32, disproof: u32, weight: u8| Child {
-            m: Move::default(),
-            hash: 0,
-            counter: 0,
-            value: Value::open(Numbers { proof, disproof }),
-            exploded: false,
-            winning: false,
-            score: 0,
-            simulated: 0,
-            fresh: false,
-            group: false,
-            weight,
-        };
-
+        let mk = open_child;
         // Below AND_MIN_DN (32), falls back to standard min-dn selection (`dual_target = None`).
         let low = vec![mk(500, 10, 1), mk(2, 12, 1)];
         let (val, best, _, _, dt) =
@@ -4627,9 +4929,9 @@ mod tests {
         )
         .unwrap();
         let board = Position::of(&root);
-        search.path.push(board.hash());
         let mut children = Vec::new();
         search.score(&board, false, u32::MAX, &mut children);
+        search.path.push(board.hash());
         assert!(children.len() >= 2);
         // Simulate a probed defender node where child 0 is neutral (weight 1) and
         // every other open child carries weight 4 with raw disproof 10.
@@ -4670,6 +4972,8 @@ mod tests {
         assert_eq!(val.numbers.disproof, 10);
     }
 
+    /// The rebuilt numbers weigh the defender's chosen move as the search
+    /// does, also with the numbers from below it.
     #[test]
     fn root_now_preserves_selected_defender_edge_weight_across_deeper_levels() {
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -4681,27 +4985,12 @@ mod tests {
             1,
         )
         .unwrap();
-        let mk = |proof: u32, disproof: u32, weight: u8| Child {
-            m: Move::default(),
-            hash: 0,
-            counter: 0,
-            value: Value::open(Numbers { proof, disproof }),
-            exploded: false,
-            winning: false,
-            score: 0,
-            simulated: 0,
-            fresh: false,
-            group: false,
-            weight,
-        };
-        let root_children = vec![mk(25, 10, 4), mk(10, 50, 1)];
-        search.keep_level(0, false, 1, 1, &root_children, 0);
+        let defences = vec![open_child(25, 10, 4), open_child(10, 50, 1)];
+        descend(&mut search, false, (1, 1), defences);
         assert_eq!(search.root_now(), (35, 40));
-
-        // Descending into a deeper attacker level whose combined numbers match the
-        // selected child's raw numbers (25, 10) must preserve root disproof 40.
-        let deep_children = vec![mk(25, 4, 1), mk(40, 6, 1)];
-        search.keep_level(1, true, 1, 1, &deep_children, 0);
+        // Below an attacker's move whose numbers combine to the same (25, 10).
+        let attacks = vec![open_child(25, 4, 1), open_child(40, 6, 1)];
+        descend(&mut search, true, (1, 1), attacks);
         assert_eq!(search.root_now(), (35, 40));
     }
 }

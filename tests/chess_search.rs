@@ -16,8 +16,8 @@ use provari::chess::exhaustive::fewest;
 use provari::chess::format::{Proved, Written, from_search, from_search_as};
 use provari::chess::search::over;
 use provari::chess::{
-    Ending, Game, LAST_COUNTER, Play, Rules, Take, child_key, counter, ending, fen, key, packed,
-    parse_fen, parse_fen_as, uci,
+    Ending, Game, LAST_COUNTER, Play, Rules, Take, child_key, counter, ending, fen, key, listed,
+    packed, parse_fen, parse_fen_as, uci,
 };
 use provari::variant;
 
@@ -298,7 +298,7 @@ fn agrees_with_the_baseline_on_random_games() {
         for _ in 0..10 {
             let mut pos = position(start);
             for ply in 0..80 {
-                let legal = pos.legal_moves();
+                let legal = listed(&pos);
                 if legal.is_empty() {
                     break;
                 }
@@ -338,7 +338,7 @@ fn agrees_with_the_baseline_on_chess960_games() {
         for _ in 0..8 {
             let mut pos: Chess = parse_fen_as(start, true).unwrap();
             for ply in 0..60 {
-                let legal = pos.legal_moves();
+                let legal = listed(&pos);
                 if legal.is_empty() {
                     break;
                 }
@@ -505,7 +505,7 @@ impl<P: Game> Play<P> for ShakmatyBoard<P> {
         mut each: impl FnMut(shakmaty::Move, u64, bool),
     ) -> u32 {
         let mut counted = 0;
-        for &m in &self.pos.legal_moves() {
+        for &m in &listed(&self.pos) {
             match take(packed(m)) {
                 Take::List => each(m, child_key(&self.pos, self.key, m), m.is_zeroing()),
                 Take::Count => counted += 1,
@@ -557,6 +557,7 @@ impl Rules for PlainChess {
     type Pos = Chess;
     type Board = provari::chess::position::Position;
     type Aid = ();
+    type Marks = ();
     const NAME: &'static str = "chess";
     const HISTORY: bool = true;
     const GROUP: Option<u32> = Some(3);
@@ -571,6 +572,7 @@ impl Rules for OnShakmaty {
     type Pos = Chess;
     type Board = ShakmatyBoard<Chess>;
     type Aid = ();
+    type Marks = ();
     const NAME: &'static str = "chess";
     const HISTORY: bool = true;
     const GROUP: Option<u32> = Some(3);
@@ -585,6 +587,7 @@ impl Rules for PlainChess960 {
     type Pos = Chess;
     type Board = provari::chess::position::Position<provari::chess::position::Chess960>;
     type Aid = ();
+    type Marks = ();
     const NAME: &'static str = "chess960";
     const CHESS960: bool = true;
     const HISTORY: bool = true;
@@ -599,6 +602,7 @@ impl Rules for Chess960OnShakmaty {
     type Pos = Chess;
     type Board = ShakmatyBoard<Chess>;
     type Aid = ();
+    type Marks = ();
     const NAME: &'static str = "chess960";
     const CHESS960: bool = true;
     const HISTORY: bool = true;
@@ -613,6 +617,7 @@ impl Rules for ThreeCheckOnShakmaty {
     type Pos = ThreeCheck;
     type Board = ShakmatyBoard<ThreeCheck>;
     type Aid = ();
+    type Marks = ();
     const NAME: &'static str = "3check";
     const HISTORY: bool = true;
     const GROUP: Option<u32> = Some(9);
@@ -626,6 +631,7 @@ impl Rules for CrazyhouseOnShakmaty {
     type Pos = Crazyhouse;
     type Board = ShakmatyBoard<Crazyhouse>;
     type Aid = ();
+    type Marks = ();
     const NAME: &'static str = "crazyhouse";
     const HISTORY: bool = true;
     const GROUP: Option<u32> = Some(9);
@@ -640,6 +646,7 @@ impl Rules for PlainAntichess {
     type Pos = Antichess;
     type Board = provari::chess::position::Position<provari::chess::position::Anti>;
     type Aid = ();
+    type Marks = ();
     const NAME: &'static str = "antichess";
 }
 
@@ -650,6 +657,7 @@ impl Rules for AntichessOnShakmaty {
     type Pos = Antichess;
     type Board = ShakmatyBoard<Antichess>;
     type Aid = ();
+    type Marks = ();
     const NAME: &'static str = "antichess";
 }
 
@@ -706,7 +714,7 @@ impl<Own: Rules, Theirs: Rules<Pos = Own::Pos>> Pair<Own, Theirs> {
             for _ in 0..6 {
                 let mut pos: Own::Pos = parse_fen_as(start, Own::CHESS960).unwrap();
                 for ply in 0..90 {
-                    let legal = pos.legal_moves();
+                    let legal = listed(&pos);
                     if legal.is_empty() {
                         break;
                     }
@@ -1071,7 +1079,7 @@ fn three_check_agrees_with_the_baseline_on_random_games() {
         for _ in 0..12 {
             let mut pos: ThreeCheck = parse_fen(start).unwrap();
             for ply in 0..80 {
-                let legal = pos.legal_moves();
+                let legal = listed(&pos);
                 if legal.is_empty() {
                     break;
                 }
@@ -1279,7 +1287,7 @@ fn crazyhouse_agrees_with_the_baseline_on_random_games() {
         for _ in 0..40 {
             let mut pos: Crazyhouse = parse_fen(start).unwrap();
             for ply in 0..90 {
-                let legal = pos.legal_moves();
+                let legal = listed(&pos);
                 if legal.is_empty() {
                     break;
                 }
@@ -1771,7 +1779,7 @@ fn atomic_agrees_with_the_baseline_on_random_games() {
         for _ in 0..6 {
             let mut pos: Atomic = parse_fen(start).unwrap();
             for ply in 0..80 {
-                let legal = pos.legal_moves();
+                let legal = listed(&pos);
                 if legal.is_empty() {
                     break;
                 }
@@ -2333,6 +2341,8 @@ fn chess_tablebase_wins_at_the_move_bound() {
             ("4K2k/7N/8/8/8/8/8/1R6 w - - 1 1", 1),
             // The attacker can stop at the root without playing at all.
             ("7k/8/8/8/8/8/R7/4K3 w - - 0 1", 0),
+            // No table here tells the root, so its proof has the move a8=R.
+            ("8/P7/8/8/8/4k3/8/2K5 w - - 0 1", 1),
         ] {
             let bound = most.to_string();
             let args = [
@@ -2359,6 +2369,42 @@ fn chess_tablebase_wins_at_the_move_bound() {
             let checked = run(&["check", "--tablebases", ".", "win.pvr"]);
             assert_eq!(checked["valid"], true, "{checked}");
             assert_eq!(checked["moves"], most, "{checked}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Qxd4+ reaches KQvKR, whose single-value table says that the queen wins.
+/// Tables leave captures out, so the lookup itself must see that Rxd4 takes it.
+#[test]
+fn chess_tablebase_wins_mind_the_captures_in_reply() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("provari-chess-reply-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    for (name, pieces) in [("KRvK", [0x44, 0]), ("KQvKR", [0x55, 0xcc])] {
+        let mut table = vec![0x71, 0xe8, 0x23, 0x5d, 1, 0, 0x66, 0xee];
+        table.extend(pieces);
+        table.extend([0x80, 4, 0x80, 0, 0, 0]);
+        std::fs::write(dir.join(format!("{name}.rtbw")), table).unwrap();
+    }
+    for game in ["chess", "chess960"] {
+        for (fen, wins) in [
+            ("3r3k/8/8/8/3b4/8/8/1K1Q4 w - - 0 1", false),
+            // The rook no longer guards the bishop.
+            ("4r2k/8/8/8/3b4/8/8/1K1Q4 w - - 0 1", true),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_provari"))
+                .current_dir(&dir)
+                .args(["prove", fen, "--variant", game, "--most", "1"])
+                .args(["--tablebases", ".", "--tablebase-wins", "--guide", "hand"])
+                .args(["--nodes", "500", "--memory", "4", "--json"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{game} {fen} {output:?}");
+            let found: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(found["mate"] == 1, wins, "{game} {fen} {found}");
+            assert_eq!(found["refuted"] == true, !wins, "{game} {fen} {found}");
         }
     }
     std::fs::remove_dir_all(&dir).unwrap();

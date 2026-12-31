@@ -9,7 +9,7 @@
 //! it, `run` and `check_proof`. Keep it that way: a helper both sides need is
 //! written twice.
 //!
-//! Proofs come in the format of `FORMAT.md`, version 3 or 2: a header line of
+//! Proofs come in the format of `FORMAT.md`, version 2 to 4: a header line of
 //! JSON and the attacker's moves in one zstd frame, walked as it describes
 //! (`Walker`). From the root, with the header's `moves` attacker moves to
 //! spend, the attacker plays the proof's move in each of its positions and
@@ -17,7 +17,7 @@
 //! win: by mate, in Three-check by its third check too, in Atomic by the
 //! defender's king exploded, in Antichess by the attacker having no piece or
 //! move left, or by a Syzygy win where the proof header and rules allow it;
-//! or in a position proven before, or in version 3 in an image of one. The
+//! or in a position proven before, or from version 3 on in an image of one. The
 //! 50-move limit, a draw or a line with no attacker move left makes the proof
 //! invalid; why none of the wins repeats a position, the format tells. Where
 //! the attacker wins at once, with a check that wins in two, or has one legal
@@ -29,15 +29,16 @@
 //! variant, root, attacker and length, the attacker positions it proves, and
 //! the 50-move counter up to which its root may go (`FORMAT.md`), none for
 //! Crazyhouse. `valid` is false for a proof found wrong, or of another
-//! variant than `--variant` names, and null for one it cannot check: the
-//! tables it needs missing, or beyond its limits (`MOST_BYTES` a file,
+//! variant than `--variant` names, and null for one it cannot check: one that
+//! fails after a table was missing, or beyond its limits (`MOST_BYTES` a file,
 //! `MOST_MOVES` attacker moves, S seconds a proof, and `MOST_PLACES`
 //! positions walked and moves written, or `PLACES_PER_MB` for each MB of
 //! `--memory MB`, which the workers share).
 
+use std::cell::OnceCell;
 use std::cmp::Reverse;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -53,16 +54,17 @@ use shakmaty::{
     packed::PackedSetup,
     variant::{Antichess, Atomic, Crazyhouse, ThreeCheck, Variant},
 };
-use shakmaty_syzygy::{Tablebase, Wdl};
+use shakmaty_syzygy::{SyzygyError, Tablebase, Wdl};
 
 /// The stack of a checking thread, for proofs with long lines.
 const STACK: usize = 256 << 20;
 /// The format's versions that are checked: those from `IMAGES` on know a
-/// position by its images too.
-const VERSIONS: [u64; 2] = [2, IMAGES];
+/// position by its images too, and those from `NAMED` on name endings.
+const VERSIONS: [u64; 3] = [2, IMAGES, NAMED];
 const IMAGES: u64 = 3;
-/// The header's fields, all required, and `attacker` besides where the
-/// attacker is not the side to move.
+const NAMED: u64 = 4;
+/// The header's fields, all required, and besides `attacker` where the attacker
+/// is not the side to move, and `endings` from version `NAMED` on.
 const FIELDS: [&str; 6] = [
     "provari",
     "variant",
@@ -74,7 +76,7 @@ const FIELDS: [&str; 6] = [
 /// What a proof may ask of the checker: the file's size, the header's, the
 /// attacker moves along a line.
 const MOST_BYTES: u64 = 1 << 30;
-const MOST_HEADER: usize = 4096;
+const MOST_HEADER: usize = 1 << 16;
 const MOST_MOVES: u32 = 10_000;
 /// The positions a check may walk, and the moves a proof may write, unless
 /// `--memory` sets them.
@@ -195,6 +197,8 @@ struct CheckTables {
     atomic: Option<Tablebase<Atomic>>,
     chess: Option<Tablebase<Chess>>,
     antichess: Option<Tablebase<Antichess>>,
+    /// The names of all files beside them.
+    files: HashSet<String>,
 }
 
 /// Keep the checker's lazy tables open without retaining a descriptor for
@@ -221,6 +225,7 @@ fn open_tables(directories: &Path) -> Result<CheckTables, String> {
     let mut chess = Tablebase::<Chess>::with_filesystem(files.clone());
     let mut antichess = Tablebase::<Antichess>::with_filesystem(files);
     let (mut has_atomic, mut has_chess, mut has_antichess) = (false, false, false);
+    let mut names = HashSet::new();
     for directory in std::env::split_paths(directories) {
         if directory.as_os_str().is_empty() {
             continue;
@@ -235,11 +240,15 @@ fn open_tables(directories: &Path) -> Result<CheckTables, String> {
         has_atomic |= a > 0;
         has_chess |= c > 0;
         has_antichess |= g > 0;
+        for file in fs::read_dir(&directory).map_err(err)? {
+            names.extend(file.map_err(err)?.file_name().into_string());
+        }
     }
     Ok(CheckTables {
         atomic: has_atomic.then_some(atomic),
         chess: has_chess.then_some(chess),
         antichess: has_antichess.then_some(antichess),
+        files: names,
     })
 }
 
@@ -258,8 +267,7 @@ fn open_tables(directories: &Path) -> Result<CheckTables, String> {
 pub fn check_proof(name: &str, bytes: &[u8], tables: Option<&Tablebase<Atomic>>) -> Value {
     let refs = TableRefs {
         atomic: tables,
-        chess: None,
-        antichess: None,
+        ..TableRefs::default()
     };
     verdict(name, check_bytes(bytes, refs, Limits::default()))
 }
@@ -269,6 +277,7 @@ struct TableRefs<'a> {
     atomic: Option<&'a Tablebase<Atomic>>,
     chess: Option<&'a Tablebase<Chess>>,
     antichess: Option<&'a Tablebase<Antichess>>,
+    files: Option<&'a HashSet<String>>,
 }
 
 impl CheckTables {
@@ -277,6 +286,7 @@ impl CheckTables {
             atomic: self.atomic.as_ref(),
             chess: self.chess.as_ref(),
             antichess: self.antichess.as_ref(),
+            files: Some(&self.files),
         }
     }
 }
@@ -344,9 +354,58 @@ struct Header {
     variant: String,
     root: String,
     attacker: Color,
+    /// The most pieces of a position that the tables may decide, whatever its
+    /// ending, and the names of the endings with more that they may too.
     tablebases: usize,
+    endings: Vec<String>,
     moves: u32,
     positions: u64,
+}
+
+/// The name of an ending, as its table's file has it (`KRPvKP`): the side with more
+/// pieces first, or else the one with the better ones. Each side has its number of
+/// kings, queens, rooks, bishops, knights and pawns.
+fn name(mut sides: [[u8; 6]; 2]) -> String {
+    sides.sort_unstable_by_key(|side| Reverse((side.iter().sum::<u8>(), *side)));
+    let [better, other] = sides.map(|side| {
+        let pieces = "KQRBNP".chars().zip(side);
+        let pieces = pieces.flat_map(|(piece, count)| std::iter::repeat_n(piece, count.into()));
+        pieces.collect::<String>()
+    });
+    format!("{better}v{other}")
+}
+
+/// The name of the ending that a position is of.
+fn ending_of<P: Position>(pos: &P) -> String {
+    name([Color::White, Color::Black].map(|side| {
+        let has = pos.board().material_side(side);
+        [
+            has.king, has.queen, has.rook, has.bishop, has.knight, has.pawn,
+        ]
+    }))
+}
+
+/// Whether an ending of 7 pieces at most has this name.
+fn names_ending(text: &str) -> bool {
+    let sides = text.split_once('v').filter(|_| text.len() <= 8);
+    sides.is_some_and(|(one, other)| {
+        let sides = [one, other].map(|side| {
+            let count = |piece| side.matches(piece).count() as u8;
+            ['K', 'Q', 'R', 'B', 'N', 'P'].map(count)
+        });
+        sides.iter().all(|side| side[0] == 1) && name(sides) == text
+    })
+}
+
+/// The endings that a header names, in alphabetical order, each with more pieces than
+/// its `tablebases`.
+fn endings(names: &Value, tablebases: usize) -> Option<Vec<String>> {
+    let names = names.as_array()?.iter();
+    let names = names.map(|name| name.as_str().map(str::to_owned));
+    let names = names.collect::<Option<Vec<_>>>()?;
+    let right = |name: &String| names_ending(name) && name.len() - 1 > tablebases;
+    let right = names.iter().all(right) && names.is_sorted_by(|one, next| one < next);
+    (right && !names.is_empty()).then_some(names)
 }
 
 fn check_bytes(bytes: &[u8], tables: TableRefs<'_>, limits: Limits) -> Result<Shown, String> {
@@ -365,7 +424,10 @@ fn check_bytes(bytes: &[u8], tables: TableRefs<'_>, limits: Limits) -> Result<Sh
         deadline,
         most: limits.places,
     };
-    if header.tablebases > 0
+    // A name has a letter for each piece, and a `v`.
+    let named = header.endings.iter().map(|name| name.len() - 1);
+    let pieces = named.fold(header.tablebases, usize::max);
+    if pieces > 0
         && !matches!(
             header.variant.as_str(),
             "atomic" | "chess" | "chess960" | "antichess"
@@ -376,25 +438,35 @@ fn check_bytes(bytes: &[u8], tables: TableRefs<'_>, limits: Limits) -> Result<Sh
             header.variant
         ));
     }
+    if let Some(files) = tables.files {
+        let atomic = header.variant == "atomic";
+        let extension = if atomic { "atbw" } else { "rtbw" };
+        let needed = header.endings.iter();
+        let needed = needed.map(|name| format!("{name}.{extension}"));
+        let missing: Vec<_> = needed.filter(|file| !files.contains(file)).collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "cannot check: it needs {} (--tablebases DIR)",
+                missing.join(", ")
+            ));
+        }
+    }
     let (won, highest) = match header.variant.as_str() {
         "chess" | "chess960" => {
             let chess960 = header.variant == "chess960";
             let probe = |pos: &Chess| {
-                tables.chess.map(|tables| {
-                    tables
-                        .probe_wdl_after_zeroing(pos)
-                        .map_err(|error| error.to_string())
-                })
+                tables
+                    .chess
+                    .map(|tables| tables.probe_wdl_after_zeroing(pos))
             };
-            if header.tablebases > 0 {
+            if pieces > 0 {
                 if tables
                     .chess
-                    .is_none_or(|tables| tables.max_pieces() < header.tablebases)
+                    .is_none_or(|tables| tables.max_pieces() < pieces)
                 {
                     return Err(format!(
-                        "cannot check: it needs chess's tablebases of up to {} pieces \
-                         (--tablebases DIR)",
-                        header.tablebases
+                        "cannot check: it needs chess's tablebases of up to {pieces} pieces \
+                         (--tablebases DIR)"
                     ));
                 }
                 walk.run::<Chess>(Some(&probe), true, false, chess960)?
@@ -406,21 +478,18 @@ fn check_bytes(bytes: &[u8], tables: TableRefs<'_>, limits: Limits) -> Result<Sh
         "crazyhouse" => walk.run::<Crazyhouse>(None, false, false, false)?,
         "antichess" => {
             let probe = |pos: &Antichess| {
-                tables.antichess.map(|tables| {
-                    tables
-                        .probe_wdl_after_zeroing(pos)
-                        .map_err(|error| error.to_string())
-                })
+                tables
+                    .antichess
+                    .map(|tables| tables.probe_wdl_after_zeroing(pos))
             };
-            if header.tablebases > 0 {
+            if pieces > 0 {
                 if tables
                     .antichess
-                    .is_none_or(|tables| tables.max_pieces() < header.tablebases)
+                    .is_none_or(|tables| tables.max_pieces() < pieces)
                 {
                     return Err(format!(
-                        "cannot check: it needs Antichess's tablebases of up to {} pieces \
-                         (--tablebases DIR)",
-                        header.tablebases
+                        "cannot check: it needs Antichess's tablebases of up to {pieces} pieces \
+                         (--tablebases DIR)"
                     ));
                 }
                 walk.run::<Antichess>(Some(&probe), true, true, false)?
@@ -430,21 +499,18 @@ fn check_bytes(bytes: &[u8], tables: TableRefs<'_>, limits: Limits) -> Result<Sh
         }
         "atomic" => {
             let probe = |pos: &Atomic| {
-                tables.atomic.map(|tables| {
-                    tables
-                        .probe_wdl_after_zeroing(pos)
-                        .map_err(|error| error.to_string())
-                })
+                tables
+                    .atomic
+                    .map(|tables| tables.probe_wdl_after_zeroing(pos))
             };
-            if header.tablebases > 0 {
+            if pieces > 0 {
                 if tables
                     .atomic
-                    .is_none_or(|tables| tables.max_pieces() < header.tablebases)
+                    .is_none_or(|tables| tables.max_pieces() < pieces)
                 {
                     return Err(format!(
-                        "cannot check: it needs Atomic's tablebases of up to {} pieces \
-                         (--tablebases DIR)",
-                        header.tablebases
+                        "cannot check: it needs Atomic's tablebases of up to {pieces} pieces \
+                         (--tablebases DIR)"
                     ));
                 }
                 walk.run::<Atomic>(Some(&probe), true, false, false)?
@@ -483,7 +549,8 @@ fn decode(bytes: &[u8], most: usize) -> Result<(Header, Vec<u32>), String> {
         .find(|&version| head["provari"] == json!(version))
         .ok_or_else(|| format!("not a proof this version reads: {head}"))?;
     let named = usize::from(fields.contains_key("attacker"));
-    if fields.len() != FIELDS.len() + named
+    let lists = version >= NAMED;
+    if fields.len() != FIELDS.len() + named + usize::from(lists)
         || !FIELDS.iter().all(|&field| fields.contains_key(field))
     {
         return Err(format!(
@@ -508,15 +575,25 @@ fn decode(bytes: &[u8], most: usize) -> Result<(Header, Vec<u32>), String> {
     if named == 1 && attacker == to_move {
         return Err("not a proof: the header names the side to move as the attacker".into());
     }
+    let variant = text("variant")?;
+    let tablebases = usize::try_from(number("tablebases")?)
+        .ok()
+        .filter(|&pieces| pieces <= 32)
+        .ok_or("a bad tablebases")?;
     let header = Header {
         version,
-        variant: text("variant")?.to_owned(),
+        variant: variant.to_owned(),
         root: root.to_owned(),
         attacker,
-        tablebases: usize::try_from(number("tablebases")?)
-            .ok()
-            .filter(|&pieces| pieces <= 32)
-            .ok_or("a bad tablebases")?,
+        tablebases,
+        endings: if lists {
+            // Antichess's tables end a line only where every ending has its own.
+            let names = endings(&head["endings"], tablebases);
+            let names = names.filter(|_| variant != "antichess");
+            names.ok_or("a bad endings")?
+        } else {
+            Vec::new()
+        },
         moves: u32::try_from(number("moves")?).map_err(|_| "a bad moves")?,
         positions: number("positions")?,
     };
@@ -751,8 +828,8 @@ enum Place {
     /// shakmaty's packed form, which tells all positions of a game apart: 26
     /// bytes at most with 32 pieces, and in Crazyhouse 40.
     Packed([u8; PACKED]),
-    /// A position whose packed form takes more, or that has none, such as one
-    /// with 16 pawns in a pocket.
+    /// A position whose packed form takes more, as Crazyhouse's with promoted
+    /// pieces can, or that has none.
     Whole(Box<Setup>),
 }
 
@@ -859,7 +936,7 @@ impl std::hash::Hasher for Mix {
 type Fast = std::hash::BuildHasherDefault<Mix>;
 
 /// Reads a tablebase verdict for the side to move, or why none is given.
-type Probe<'a, P> = &'a dyn Fn(&P) -> Option<Result<Wdl, String>>;
+type Probe<'a, P> = &'a dyn Fn(&P) -> Option<Result<Wdl, SyzygyError>>;
 
 /// What every game's walk of a proof shares.
 struct Walk<'a> {
@@ -904,6 +981,7 @@ impl Walk<'_> {
             antichess,
             probe,
             pieces: self.header.tablebases,
+            endings: &self.header.endings,
             images: self.header.version >= IMAGES,
             indices: self.indices,
             read: 0,
@@ -911,11 +989,26 @@ impl Walk<'_> {
             won: 0,
             deadline: self.deadline,
             most: self.most,
+            missing: OnceCell::new(),
         };
+        // Where the search had a table that is missing here, the proof has no move. So
+        // what fails after that does not show the proof wrong.
+        let holds = self
+            .whole(&mut walker, &root)
+            .map_err(|error| walker.missing.take().unwrap_or(error))?;
+        Ok((walker.won, fifty.then_some(holds.min(LAST_COUNTER))))
+    }
+
+    /// Walks all of the proof: the counter up to which the root's win holds.
+    fn whole<P: Position + Clone>(
+        &self,
+        walker: &mut Walker<'_, P>,
+        root: &P,
+    ) -> Result<u32, String> {
         let (length, holds) = if root.turn() == self.header.attacker {
-            walker.attacks(&root, self.header.moves)?
+            walker.attacks(root, self.header.moves)?
         } else {
-            walker.defends(&root, self.header.moves)?
+            walker.defends(root, self.header.moves)?
         };
         if walker.read != self.indices.len() {
             return Err(format!(
@@ -930,7 +1023,7 @@ impl Walk<'_> {
                 self.header.moves
             ));
         }
-        Ok((walker.won, fifty.then_some(holds.min(LAST_COUNTER))))
+        Ok(holds)
     }
 }
 
@@ -955,10 +1048,11 @@ struct Walker<'a, P> {
     fifty: bool,
     /// Whether the game is Antichess, drawn on its material as `locked` says.
     antichess: bool,
-    /// The tables, where the proof may end lines at them, and the most
-    /// pieces it lets them decide.
+    /// The tables, where the proof may end lines at them, the most pieces it
+    /// lets them decide, and the endings with more.
     probe: Option<Probe<'a, P>>,
     pieces: usize,
+    endings: &'a [String],
     /// Whether a position is proven with its images.
     images: bool,
     indices: &'a [u32],
@@ -970,6 +1064,8 @@ struct Walker<'a, P> {
     won: u64,
     deadline: Option<Instant>,
     most: usize,
+    /// Which verdict was first asked for without the table to tell it.
+    missing: OnceCell<String>,
 }
 
 impl<P: Position + Clone> Walker<'_, P> {
@@ -1009,27 +1105,51 @@ impl<P: Position + Clone> Walker<'_, P> {
         self.stands(pos, moves) == Game::Open && self.counter(pos) <= LAST_COUNTER
     }
 
+    /// Whether the proof lets the tables decide a position: one of at most the
+    /// header's pieces, or of an ending that it names. As a verdict takes in what
+    /// captures win, each has to lead to another such position.
+    fn tells(&self, pos: &P) -> bool {
+        pos.board().occupied().count() <= self.pieces
+            || self.endings.contains(&ending_of(pos))
+                && pos.capture_moves().into_iter().all(|capture| {
+                    let next = after(pos, capture);
+                    let kings = next.board().kings();
+                    // The bare kings take no table, nor a king that exploded.
+                    kings == next.board().occupied() || kings.count() < 2 || self.tells(&next)
+                })
+    }
+
     /// The tables' verdict for the side to move, where the proof lets them
-    /// decide: at most the header's pieces, the counter at 0, no castling
-    /// rights. A verdict the tables cannot give stops the check.
+    /// decide, with the counter at 0 and no castling rights. None where a table
+    /// is missing: the line then goes on by the proof's moves. A table that
+    /// cannot be read stops the check.
     fn verdict(&self, pos: &P) -> Result<Option<Wdl>, String> {
         let Some(probe) = self.probe else {
             return Ok(None);
         };
         if pos.halfmoves() != 0
             || pos.castles().any()
-            || pos.board().occupied().count() > self.pieces
+            || !self.tells(pos)
             || (self.antichess && may_reach_locked(pos))
         {
             return Ok(None);
         }
-        match probe(pos) {
-            Some(Ok(wdl)) => Ok(Some(wdl)),
-            Some(Err(error)) => Err(format!(
+        let error = match probe(pos) {
+            Some(Ok(wdl)) => return Ok(Some(wdl)),
+            Some(Err(error)) => error,
+            None => return Err("cannot check: no tables".into()),
+        };
+        let told = || {
+            format!(
                 "cannot check: no tablebase verdict for {}: {error}",
                 show(pos)
-            )),
-            None => Err("cannot check: no tables".into()),
+            )
+        };
+        if matches!(error, SyzygyError::MissingTable { .. }) {
+            self.missing.get_or_init(told);
+            Ok(None)
+        } else {
+            Err(told())
         }
     }
 
@@ -1229,13 +1349,15 @@ impl<P: Position + Clone> Walker<'_, P> {
 
 #[cfg(test)]
 mod tests {
-    use shakmaty::{Chess, Color, Position};
+    use serde_json::json;
+    use shakmaty::{Chess, Color, Position, Square};
+    use shakmaty_syzygy::{Material, Metric, SyzygyError, Wdl};
 
     use super::check_proof;
     use crate::board::{self, Atom};
     use crate::chess::format::{Walked, Written, ordered, write};
     use crate::chess::position::{Anti, Crazy, Position as Board, Standard, ThreeChecks};
-    use crate::chess::{packed, parse_fen, parse_uci};
+    use crate::chess::{Game, listed, packed, parse_fen, parse_uci};
 
     /// A proof of `root` that plays `line`'s move in each attacker position
     /// it names, by the position's FEN without its counters.
@@ -1363,6 +1485,141 @@ mod tests {
             header["tablebases"] = 3.into()
         }));
         assert!(tables["valid"].is_null(), "{tables}");
+    }
+
+    /// Where a table is missing the walk goes on, as the search did: a proof found
+    /// with some of the tables passes with those. One that then fails may have been
+    /// found with more. A table that cannot be read stops the walk.
+    #[test]
+    fn a_missing_table_decides_nothing() {
+        type Told = Result<Wdl, SyzygyError>;
+        let missing = |pos: &Chess| SyzygyError::MissingTable {
+            metric: Metric::Wdl,
+            material: Material::from_board(pos.board()),
+        };
+        let walk = |bytes: &[u8], probe: &dyn Fn(&Chess) -> Told| {
+            let (header, indices) = decode(bytes).unwrap();
+            let walk = super::Walk {
+                header: &header,
+                indices: &indices,
+                deadline: None,
+                most: super::MOST_PLACES,
+            };
+            walk.run::<Chess>(Some(&|pos| Some(probe(pos))), true, false, false)
+        };
+
+        // The table would win the root, which takes no move then.
+        let written = proof(TWO, Color::White, 2, &TWO_LINE).bytes;
+        let (_, indices) = decode(&written).unwrap();
+        let ending = |indices: &[u32]| {
+            rewritten(&written, indices, |header| header["tablebases"] = 3.into())
+        };
+        let right = ending(&indices);
+        assert_eq!(walk(&right, &|pos| Err(missing(pos))), Ok((2, Some(97))));
+        let error = walk(&right, &|_| Ok(Wdl::Win)).unwrap_err();
+        assert_eq!(error, "the walk reads 0 of the 1 moves written");
+        let error = walk(&right, &|_| Err(SyzygyError::TooManyPieces)).unwrap_err();
+        assert!(error.ends_with("too many pieces"), "{error}");
+        let error = walk(&ending(&[]), &|pos| Err(missing(pos))).unwrap_err();
+        let told = format!("no tablebase verdict for {TWO}: required wdl table not found: KRvK");
+        assert_eq!(error, format!("cannot check: {told}"));
+
+        // After Bg7+ the king and the knight can take the bishop, and there is no
+        // other reply: the check wins in two if both captures lose to the tables.
+        let check = rewritten(&written, &[], |header| {
+            header["root"] = "5B1k/8/4nN2/8/8/8/8/K7 w - - 0 1".into();
+            header["tablebases"] = 4.into();
+            header["moves"] = 1.into();
+        });
+        let replies = |king: Option<Wdl>, knight: Option<Wdl>| {
+            walk(&check, &|pos| {
+                let taken_by_king = pos.board().king_of(Color::Black) == Some(Square::G7);
+                let verdict = if taken_by_king { king } else { knight };
+                verdict.ok_or_else(|| missing(pos))
+            })
+        };
+        let (win, draw) = (Some(Wdl::Win), Some(Wdl::Draw));
+        assert_eq!(replies(win, win), Ok((1, Some(98))));
+        let error = replies(draw, win).unwrap_err();
+        assert_eq!(error, "the proof's moves run out");
+        for (king, knight) in [(win, None), (None, win), (None, None)] {
+            let error = replies(king, knight).unwrap_err();
+            assert!(error.starts_with("cannot check"), "{error}");
+        }
+    }
+
+    /// From version 4 on a header names the endings that the tables decide whatever
+    /// their number of pieces, if they do those that each capture leads to.
+    #[test]
+    fn a_header_names_endings() {
+        let written = proof(TWO, Color::White, 2, &TWO_LINE).bytes;
+        let named = |root: &str, pieces: u32, names: serde_json::Value| {
+            rewritten(&written, &[], |header| {
+                header["provari"] = 4.into();
+                header["root"] = root.into();
+                header["tablebases"] = pieces.into();
+                header["endings"] = names.clone();
+                header["moves"] = 0.into();
+            })
+        };
+        // The tables win the root, a rook against a bishop, which it can take or not.
+        let (taken, safe) = (
+            "7k/8/8/8/3b4/8/8/K2R4 w - - 0 1",
+            "7k/8/8/8/2b5/8/8/K2R4 w - - 0 1",
+        );
+        for (root, pieces, names, won) in [
+            (safe, 0, vec!["KRvKB"], true),
+            (safe, 3, vec!["KRRvK", "KRvKN"], false),
+            (taken, 0, vec!["KRvKB"], false),
+            (taken, 0, vec!["KRvK", "KRvKB"], true),
+            (taken, 3, vec!["KRvKB"], true),
+        ] {
+            let bytes = named(root, pieces, json!(names));
+            let (header, indices) = decode(&bytes).unwrap();
+            let walk = super::Walk {
+                header: &header,
+                indices: &indices,
+                deadline: None,
+                most: super::MOST_PLACES,
+            };
+            let walked = walk.run::<Chess>(Some(&|_| Some(Ok(Wdl::Win))), true, false, false);
+            assert_eq!(walked.is_ok(), won, "{root} {pieces} {names:?} {walked:?}");
+        }
+
+        let error = |bytes: &[u8]| decode(bytes).err().unwrap();
+        for names in [
+            json!([]),
+            json!("KRvKB"),
+            json!(["KRKB"]),
+            json!(["KRRvB"]),
+            json!(["KKRvK"]),
+            json!(["KRvKX"]),
+            json!(["KRvKB", 4]),
+            json!(["KRPPPvKRP"]),
+            // Not as the files are named, not in order, and twice.
+            json!(["KBvKR"]),
+            json!(["RKvKB"]),
+            json!(["KRvKN", "KRvKB"]),
+            json!(["KRvKB", "KRvKB"]),
+            // Of no more pieces than the header tells.
+            json!(["KRvK"]),
+        ] {
+            let bytes = named(safe, 3, names);
+            assert_eq!(error(&bytes), "a bad endings");
+            // The prover's own reader takes no others.
+            let read = crate::chess::format::decode(&bytes);
+            assert_eq!(read.err().unwrap(), "a bad endings");
+        }
+        for (version, variant) in [(3, "chess"), (5, "chess"), (4, "antichess")] {
+            let bytes = named(safe, 3, json!(["KRvKB"]));
+            error(&rewritten(&bytes, &[], |header| {
+                header["provari"] = version.into();
+                header["variant"] = variant.into();
+            }));
+        }
+        error(&rewritten(&written, &[], |header| {
+            header["provari"] = 4.into()
+        }));
     }
 
     #[test]
@@ -1599,7 +1856,7 @@ mod tests {
             )
             .unwrap();
             for _ in 0..120 {
-                let legal = pos.legal_moves();
+                let legal = listed(&pos);
                 if legal.is_empty() {
                     break;
                 }
@@ -1741,14 +1998,14 @@ mod tests {
             whole
         }
         /// How many positions of random games are kept whole.
-        fn along<P: Position + Clone>(root: &P) -> usize {
+        fn along<P: Game>(root: &P) -> usize {
             let mut state = 0x9E37_79B9_7F4A_7C15_u64;
             let mut kept = 0;
             for _ in 0..100 {
                 let mut pos = root.clone();
                 for _ in 0..150 {
                     kept += usize::from(whole(&pos));
-                    let legal = pos.legal_moves();
+                    let legal = listed(&pos);
                     if pos.outcome().is_known() || legal.is_empty() {
                         break;
                     }
@@ -1772,7 +2029,7 @@ mod tests {
             fen.into_position(shakmaty::CastlingMode::Standard).unwrap()
         };
         let sixteen = crazyhouse("4k3/8/8/8/8/8/8/4K3[PPPPPPPPPPPPPPPP] w - - 0 1");
-        assert!(whole(&sixteen));
+        assert!(!whole(&sixteen));
         let later = crazyhouse("4k3/8/8/8/8/8/8/4K3[PPPPPPPPPPPPPPPP] w - - 30 40");
         assert_eq!(uncounted(&sixteen), uncounted(&later));
     }

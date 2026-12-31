@@ -27,6 +27,10 @@ const COLUMNS: usize = 80;
 /// stays in place: "pn 16.0k (peak 17.2k)" at most.
 const NUMBERS: usize = 21;
 
+/// And an estimate of what the search still needs: "~4.1M left (830k-520M),
+/// 12 min", but for the longest.
+const NEEDS: usize = 28;
+
 /// A count in five characters at most: 159, 1.7k, 16.0k, 181k, 29.8M.
 pub fn short(n: u64) -> String {
     if n < 1000 {
@@ -59,6 +63,65 @@ fn duration(ms: u64) -> String {
         0..1000 => format!("{ms} ms"),
         1000..99_950 => format!("{:.1} s", ms as f64 / 1000.0),
         _ => format!("{} s", (ms + 500) / 1000),
+    }
+}
+
+/// A longer time as people read it: 40 s, 12 min, 5 h, 3 days.
+fn long(seconds: f64) -> String {
+    let count = |unit: f64| (seconds / unit).round() as u64;
+    match seconds {
+        ..90.0 => format!("{} s", count(1.0)),
+        ..5_400.0 => format!("{} min", count(60.0)),
+        ..172_800.0 => format!("{} h", count(3_600.0)),
+        _ => format!("{} days", count(86_400.0)),
+    }
+}
+
+/// A count that is only an estimate, in two digits: 830k, 4.1M, 52M, 2.0G.
+fn rough(n: u64) -> String {
+    let tens = 10u64.pow(n.max(1).ilog10().saturating_sub(1));
+    let text = short((n + tens / 2) / tens * tens);
+    match text.split_once('.') {
+        Some((whole, rest)) if whole.len() > 1 => format!("{whole}{}", &rest[1..]),
+        _ => text,
+    }
+}
+
+/// What a record says that the search still needs (`Dfpn::estimate`).
+struct Needs {
+    /// The nodes, and the range that holds eight in ten such searches, as far
+    /// as the estimate looks, in nodes.
+    left: Option<u64>,
+    range: String,
+    horizon: u64,
+    /// The chance of a win by then, and whether another end is likelier.
+    won: f64,
+    doubtful: bool,
+}
+
+fn needs(record: &Value) -> Option<Needs> {
+    let estimate = record.get("estimate")?;
+    let count = |key: &str| estimate[key].as_u64();
+    let horizon = count("horizon")?;
+    let end = |key: &str| count(key).map_or_else(|| format!("over {}", rough(horizon)), rough);
+    let left = count("left");
+    let chance = |key: &str| estimate[key].as_f64().unwrap_or_default();
+    let won = chance("won");
+    Some(Needs {
+        left,
+        range: format!("{}-{}", end("low"), end("high")),
+        horizon,
+        won,
+        doubtful: left.is_none() || won < chance("refuted"),
+    })
+}
+
+/// A chance in per cent, never none nor certain.
+fn percent(chance: f64) -> String {
+    match (chance * 100.0).round() {
+        ..1.0 => "under 1%".into(),
+        percent @ ..100.0 => format!("{percent}%"),
+        _ => "over 99%".into(),
     }
 }
 
@@ -119,7 +182,8 @@ pub fn progress<P: Position + Clone>(
 
 /// A progress record as a status line, in `width` columns less one when
 /// given, the line's last plies dropped to fit and spaces after it to cover
-/// a longer one before.
+/// a longer one before. An estimate of what the search still needs comes
+/// before the root's numbers, which give way to it.
 pub fn status<P: Position + Clone>(
     record: &Value,
     root: &P,
@@ -129,12 +193,32 @@ pub fn status<P: Position + Clone>(
     let number = |key: &str| record[key].as_u64().unwrap_or_default();
     let (numbers, plies) = progress(record, root, attacker);
     let mut text = format!(
-        "{:>3} s  {:>5} nodes  {:>5}/s  {numbers:<NUMBERS$}",
+        "{:>3} s  {:>5} nodes  {:>5}/s",
         number("seconds"),
         short(number("nodes")),
         short(number("rate")),
     );
     let room = width.map_or(usize::MAX, |width| width.saturating_sub(1));
+    let needs = needs(record).map(|needs| {
+        let mut text = match needs.left {
+            Some(left) => {
+                let seconds = left as f64 / number("rate").max(1) as f64;
+                format!("~{} left ({}), {}", rough(left), needs.range, long(seconds))
+            }
+            None => format!("over {} left", rough(needs.horizon)),
+        };
+        if needs.doubtful {
+            text.push_str(", maybe no win");
+        }
+        format!("{text:<NEEDS$}")
+    });
+    let estimated = needs.is_some();
+    for part in needs.into_iter().chain([format!("{numbers:<NUMBERS$}")]) {
+        if !estimated || text.len() + 2 + part.len() <= room {
+            text.push_str("  ");
+            text.push_str(&part);
+        }
+    }
     for (i, ply) in plies.iter().enumerate() {
         let gap = if i == 0 { "  " } else { " " };
         if text.len() + gap.len() + ply.len() > room {
@@ -410,6 +494,25 @@ pub fn result<P: Position + Clone>(
                 number(disproof)
             ));
         }
+        if let Some(needs) = needs(result) {
+            let rate = number("nodes").unwrap_or_default() as f64
+                / number("ms").unwrap_or_default().max(1) as f64
+                * 1000.0;
+            let horizon = rough(needs.horizon);
+            text.push_str(&match needs.left {
+                Some(left) => format!(
+                    "\nLikely ends after {} nodes more, {} ({} in eight of ten such searches).",
+                    rough(left),
+                    long(left as f64 / rate.max(1.0)),
+                    needs.range,
+                ),
+                None => format!("\nLikely needs over {horizon} nodes more, if it can be won."),
+            });
+            text.push_str(&format!(
+                "\nChance of a win within {horizon} nodes more: {}.",
+                percent(needs.won)
+            ));
+        }
     }
     if let Some(checkpoint) = result["checkpoint"].as_str()
         && !text.is_empty()
@@ -424,7 +527,7 @@ mod tests {
     use serde_json::json;
     use shakmaty::Color;
 
-    use super::{duration, progress, result, short, status};
+    use super::{duration, long, progress, result, rough, short, status};
 
     #[test]
     fn counts_fit_five_characters() {
@@ -449,6 +552,28 @@ mod tests {
         assert_eq!(duration(2_450), "2.5 s");
         assert_eq!(duration(99_949), "99.9 s");
         assert_eq!(duration(165_400), "165 s");
+        let cases = [
+            (0, "0"),
+            (7, "7"),
+            (1_749, "1.7k"),
+            (99_600, "100k"),
+            (834_567, "830k"),
+            (4_149_999, "4.1M"),
+            (51_700_000, "52M"),
+            (9_990_000_000, "10G"),
+        ];
+        for (n, text) in cases {
+            assert_eq!(rough(n), text, "{n}");
+        }
+        let cases = [
+            (31.4, "31 s"),
+            (700.0, "12 min"),
+            (18_000.0, "5 h"),
+            (250_000.0, "3 days"),
+        ];
+        for (seconds, text) in cases {
+            assert_eq!(long(seconds), text, "{seconds}");
+        }
     }
 
     #[test]
@@ -487,6 +612,28 @@ mod tests {
         );
         let narrow = status(&record, &root, Color::White, Some(20));
         assert_eq!(narrow, " 88 s  16.0M nodes ");
+        // What the search still needs comes first, then what has room.
+        let mut told = record.clone();
+        told["estimate"] = json!({
+            "low": 834_567, "left": 19_300_000, "high": 97_100_000, "horizon": 9_980_000_000u64,
+            "won": 0.98, "refuted": 0.01,
+        });
+        let line = status(&told, &root, Color::White, Some(80));
+        assert_eq!(
+            line.trim_end(),
+            " 88 s  16.0M nodes   181k/s  ~19M left (830k-97M), 2 min   4... Qa5"
+        );
+        let line = status(&told, &root, Color::White, None);
+        assert!(line.contains("2 min   pn 16.0k (peak 17.2k)  4... Qa5 5. Bd2 (38 left) Qb6"));
+        for end in ["low", "left", "high"] {
+            told["estimate"][end] = json!(null);
+        }
+        told["estimate"]["won"] = json!(0.02);
+        let line = status(&told, &root, Color::White, Some(80));
+        assert!(
+            line.contains("  over 10G left, maybe no win   4... Qa5"),
+            "{line}"
+        );
         // A line that turns illegal stops there.
         let wrong = json!({ "line": ["d5a5", "e1e8"], "open": [1, 1] });
         assert!(status(&wrong, &root, Color::White, None).ends_with("4... Qa5"));
@@ -564,6 +711,31 @@ mod tests {
             "No win found for White in 12.0 s and 2.0M nodes.\n\
              Hardest line: 1. Bxc6 (3 left) a6 2. Qb3\n\
              The root's numbers: pn 16.0k, dn 3.2k."
+        );
+        let mut told = unproven.clone();
+        told["estimate"] = json!({
+            "low": 834_567, "left": 19_300_000, "high": null, "horizon": 9_998_000_000u64,
+            "won": 0.783, "refuted": 0.01,
+        });
+        let said = result(&told, &root, Color::White, None, "atomic");
+        assert!(
+            said.ends_with(
+                "dn 3.2k.\n\
+                 Likely ends after 19M nodes more, 2 min \
+                 (830k-over 10G in eight of ten such searches).\n\
+                 Chance of a win within 10G nodes more: 78%."
+            ),
+            "{said}"
+        );
+        told["estimate"]["left"] = json!(null);
+        told["estimate"]["won"] = json!(0.002);
+        let said = result(&told, &root, Color::White, None, "atomic");
+        assert!(
+            said.ends_with(
+                "\nLikely needs over 10G nodes more, if it can be won.\n\
+                 Chance of a win within 10G nodes more: under 1%."
+            ),
+            "{said}"
         );
         let over = json!({ "found": false, "over": "variant_loss", "winner": "white" });
         let exploded =

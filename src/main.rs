@@ -172,6 +172,12 @@ struct Options {
     status: Option<text::Status>,
     /// After a win, looks for shorter ones within the same budget.
     shorten: bool,
+    /// Adds to each result how the search went (`Dfpn::take_trace`).
+    trace: bool,
+    /// When a search tells what it still needs (`Dfpn::estimate`): `live`, in
+    /// what it reports as it goes, `final`, once it stops without a win, or
+    /// `both`.
+    estimate: Option<String>,
     /// What `provari refine` makes smaller: `size` (the default) or
     /// `positions`.
     objective: Option<String>,
@@ -338,6 +344,10 @@ Main options:
   --through N              bench only the first N positions on this invocation
   --workers N              searches or checks at a time
   --progress S             reports a search's progress every S seconds
+  --trace                  adds how each search went to its JSON result
+  --estimate live|final|both
+                           estimates the nodes a search still needs: as it
+                           goes, once it stops without a win, or both
   --json                   prove's result as JSON, for programs
 
 docs/USAGE.md explains every command and option:
@@ -358,6 +368,8 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Options), String> {
         json: false,
         status: None,
         shorten: false,
+        trace: false,
+        estimate: None,
         objective: None,
         drop_mates_at: None,
         tablebases: None,
@@ -432,6 +444,11 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Options), String> {
                 _ => return Err("--guide is model, network, hand or none".into()),
             },
             "--shorten" => options.shorten = true,
+            "--trace" => options.trace = true,
+            "--estimate" => match value()?.as_str() {
+                when @ ("live" | "final" | "both") => options.estimate = Some(when.to_owned()),
+                _ => return Err("--estimate is live, final or both".into()),
+            },
             "--objective" => match value()?.as_str() {
                 objective @ ("size" | "positions") => {
                     options.objective = Some(objective.to_owned())
@@ -612,24 +629,46 @@ fn physical_mb() -> Option<usize> {
     filled.then_some((status.physical >> 20) as usize)
 }
 
-/// This machine's memory in MB, if it can tell.
-#[cfg(not(windows))]
+/// This machine's memory in MB, if it can tell. Read by a direct call:
+/// starting `sysctl` would give it a copy of every open file for a moment,
+/// which keeps the lock of a file closed meanwhile (`benchmark::run`).
+#[cfg(target_os = "macos")]
 fn physical_mb() -> Option<usize> {
-    if cfg!(target_os = "macos") {
-        let output = std::process::Command::new("sysctl")
-            .args(["-n", "hw.memsize"])
-            .output()
-            .ok()?;
-        let bytes: u64 = String::from_utf8(output.stdout).ok()?.trim().parse().ok()?;
-        Some((bytes >> 20) as usize)
-    } else {
-        let info = fs::read_to_string("/proc/meminfo").ok()?;
-        let line = info
-            .lines()
-            .find_map(|line| line.strip_prefix("MemTotal:"))?;
-        let kilobytes: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
-        Some((kilobytes >> 10) as usize)
+    use std::ffi::{c_char, c_int, c_void};
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            value: *mut c_void,
+            length: *mut usize,
+            new_value: *mut c_void,
+            new_length: usize,
+        ) -> c_int;
     }
+    let mut bytes = 0u64;
+    let mut length = size_of::<u64>();
+    // SAFETY: the name ends in a zero byte, the call writes at most `length`
+    // bytes to `bytes`, which has as many, and no new value is given.
+    let read = unsafe {
+        sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut bytes).cast(),
+            &mut length,
+            std::ptr::null_mut(),
+            0,
+        )
+    } == 0;
+    read.then_some((bytes >> 20) as usize)
+}
+
+/// This machine's memory in MB, if it can tell.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn physical_mb() -> Option<usize> {
+    let info = fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?;
+    let kilobytes: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    Some((kilobytes >> 10) as usize)
 }
 
 /// The default file for `what`, if it has one: found by its name in the
@@ -975,12 +1014,8 @@ trait Commanded: Proved {
         }
     }
 
-    /// The verdicts that end lines of a search's proofs, where it lets the
-    /// tables end them.
-    fn verdicts<'a>(
-        _: &Dfpn<'_, Self>,
-        _: &'a Self::Inputs,
-    ) -> Option<Box<Decides<'a, Self::Kind>>> {
+    /// The verdicts with which the tables can end a proof's lines.
+    fn verdicts(_: &Self::Inputs) -> Option<Box<Decides<'_, Self::Kind>>> {
         None
     }
 
@@ -995,7 +1030,7 @@ trait Commanded: Proved {
         path: Option<&Path>,
         _threads: usize,
     ) -> Result<Written, String> {
-        let verdicts = Self::verdicts(search, inputs);
+        let verdicts = Self::verdicts(inputs).filter(|_| search.tablebase_wins());
         let proof = from_search(search, root, moves, verdicts.as_deref())?;
         Written::kept(proof, path)
     }
@@ -1010,7 +1045,7 @@ trait Commanded: Proved {
         moves: u32,
         _threads: usize,
     ) -> Result<Written, String> {
-        let verdicts = Self::verdicts(search, inputs);
+        let verdicts = Self::verdicts(inputs).filter(|_| search.tablebase_wins());
         Ok(outline_search(search, root, moves, verdicts.as_deref())?.into())
     }
 
@@ -1155,6 +1190,11 @@ impl Commanded for variant::Atomic {
         if aid.has_distances() {
             result["tablebase_hits"] = json!(aid.hits);
         }
+    }
+
+    fn verdicts(inputs: &Inputs) -> Option<Box<Decides<'_, board::Atom>>> {
+        let syzygy = inputs.tables.syzygy.as_ref()?;
+        Some(Box::new(|pos| syzygy.decides(pos)))
     }
 
     fn verdict(inputs: &Inputs, pos: &Atomic) -> Option<bool> {
@@ -1345,6 +1385,18 @@ fn run_inner<G: Commanded>(
     if let Some(stop) = stop {
         search.set_stop(stop);
     }
+    // Estimates were learnt from searches with the game's own guide.
+    let guided = options.network.is_some()
+        && (G::MODEL.is_none() || options.model.is_some())
+        && matches!(options.guide.as_deref(), None | Some("model"));
+    if let Some(when) = options.estimate.as_deref()
+        && guided
+    {
+        search.keep_estimate(when != "final");
+    }
+    if options.trace {
+        search.keep_trace();
+    }
 
     let save_checkpoint = |search: &Dfpn<'_, G>,
                            elapsed_ms: u64,
@@ -1395,6 +1447,9 @@ fn run_inner<G: Commanded>(
     let mut shorten_resume: Option<checkpoint::ShortenState> = None;
     let mut moves: Option<u32>;
     let first_ms: u64;
+    // Of the search for a first win, not of the shortening after it.
+    let mut trace = Vec::new();
+    let mut estimate = None;
 
     let run_shorten = |search: &mut Dfpn<'_, G>,
                        mut best: u32,
@@ -1549,6 +1604,10 @@ fn run_inner<G: Commanded>(
             }
         }
         first_ms = prior_elapsed_ms + session_search.as_millis() as u64;
+        trace = search.take_trace();
+        if options.estimate.as_deref() != Some("live") {
+            estimate = search.estimate();
+        }
         if options.shorten
             && save_error.is_none()
             && let Some(length) = moves
@@ -1708,6 +1767,12 @@ fn run_inner<G: Commanded>(
         result["line"] = json!(line);
         result["open"] = json!(open);
     }
+    if let Some(estimate) = estimate {
+        result["estimate"] = estimate.json();
+    }
+    if options.trace {
+        result["trace"] = json!(trace);
+    }
     match written {
         Some(Ok(written)) => {
             if proof.is_some() {
@@ -1787,7 +1852,7 @@ impl From<provari::chess::format::Written> for Written {
         Written {
             length: proof.header.moves,
             count: proof.header.positions as usize,
-            tablebases: proof.header.tablebases > 0,
+            tablebases: proof.header.ends_at_tables(),
             longest: proof.longest,
             bytes: proof.bytes,
         }
@@ -1799,7 +1864,7 @@ impl From<provari::chess::format::Outline> for Written {
         Written {
             length: outline.moves,
             count: 0,
-            tablebases: outline.tablebases > 0,
+            tablebases: outline.tablebases,
             longest: outline.longest,
             bytes: Vec::new(),
         }
@@ -1856,7 +1921,7 @@ fn refine_as<G: Commanded>(
         _ => provari::refine::Objective::Size,
     };
     let inputs = G::open(options)?;
-    let use_tb_leaves = header.tablebases > 0 || options.tablebase_wins;
+    let use_tb_leaves = header.ends_at_tables() || options.tablebase_wins;
     let told = !G::distance_tables(&inputs).is_empty();
     let result = std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -1914,7 +1979,9 @@ fn refine_as<G: Commanded>(
                     &settings,
                     &mut search,
                 )?;
-                provari::refine::write::<G::Kind>(&root, attacker, &tables, &out, &moves)?;
+                let verdicts = G::verdicts(&inputs).filter(|_| use_tb_leaves);
+                let verdicts = verdicts.as_deref();
+                provari::refine::write::<G::Kind>(&root, attacker, verdicts, &out, &moves)?;
                 Ok::<_, String>(result)
             })
             .expect("cannot start the refinement")
@@ -1927,7 +1994,7 @@ fn refine_as<G: Commanded>(
 
 /// Prints the network's evaluation of each position read from standard
 /// input, one FEN a line, for the side to move: `provari eval [--variant V]
-/// NETWORK`. An Atomic network is read pruned or whole.
+/// NETWORK`.
 fn evaluate(args: &[String]) -> Result<(), String> {
     const USAGE: &str = "usage: provari eval [--variant V] NETWORK < FENS";
     let (variant, path) = match args {
@@ -1939,26 +2006,17 @@ fn evaluate(args: &[String]) -> Result<(), String> {
     use provari::chess::Networks;
     use variant::{Antichess, Chess, Chess960, Crazyhouse, ThreeCheck};
     match variant {
-        "atomic" => match nnue::Network::<board::Atom>::load(path) {
-            Ok(network) => evaluate_with(&network),
-            Err(pruned) => {
-                let whole = nnue::Network::<board::Atom, { nnue::WHOLE }>::load(path)
-                    .map_err(|whole| format!("neither pruned ({pruned}) nor whole ({whole})"))?;
-                evaluate_with(&whole)
-            }
-        },
+        "atomic" => evaluate_with(&nnue::Network::<board::Atom>::load(path)?),
         // Castling rights are no input of the network: Chess960 is chess.
         Chess::NAME | Chess960::NAME => {
-            evaluate_with(&nnue::Network::<<Chess as Networks>::Kind, { nnue::WHOLE }>::load(path)?)
+            evaluate_with(&nnue::Network::<<Chess as Networks>::Kind>::load(path)?)
         }
-        ThreeCheck::NAME => evaluate_with(&nnue::Network::<
-            <ThreeCheck as Networks>::Kind,
-            { nnue::WHOLE },
-        >::load(path)?),
-        Crazyhouse::NAME => evaluate_with(&nnue::Network::<
-            <Crazyhouse as Networks>::Kind,
-            { nnue::WHOLE },
-        >::load(path)?),
+        ThreeCheck::NAME => evaluate_with(&nnue::Network::<<ThreeCheck as Networks>::Kind>::load(
+            path,
+        )?),
+        Crazyhouse::NAME => evaluate_with(&nnue::Network::<<Crazyhouse as Networks>::Kind>::load(
+            path,
+        )?),
         Antichess::NAME => {
             let network = provari::antichess::aid::Guide::load(path)?;
             evaluate_lines(|fen| {
@@ -1970,9 +2028,7 @@ fn evaluate(args: &[String]) -> Result<(), String> {
     }
 }
 
-fn evaluate_with<K: nnue::Inputs, const H: usize>(
-    network: &nnue::Network<K, H>,
-) -> Result<(), String>
+fn evaluate_with<K: nnue::Inputs>(network: &nnue::Network<K>) -> Result<(), String>
 where
     K::Shakmaty: shakmaty::FromSetup,
 {
@@ -2012,13 +2068,8 @@ fn prove(args: &[String]) -> Result<bool, String> {
                     ));
                 }
                 let header = checkpoint::peek(path)?;
-                let current = env!("CARGO_PKG_VERSION");
-                if header.version != current {
-                    return Err(format!(
-                        "checkpoint was written by provari {}, not provari {current}: finish it \
-                         with that version or start fresh",
-                        header.version
-                    ));
+                if let Some(error) = checkpoint::other_version(&header.version) {
+                    return Err(error);
                 }
                 if options.variant_given {
                     if options.variant != header.variant {
@@ -2144,17 +2195,32 @@ fn paths_collide(a: &Path, b: &Path) -> bool {
     a == b
 }
 
+/// Refuses `--estimate` for searches that Provari can't tell enough of yet.
+fn refuse_estimate<G: Commanded>(options: &Options) -> Result<(), String> {
+    let limited = options.most.is_some();
+    if options.estimate.is_none() || Dfpn::<G>::estimates(limited) {
+        return Ok(());
+    }
+    let most = if limited { " with --most" } else { "" };
+    let game = options.variant;
+    Err(format!("--estimate is not for --variant {game}{most} yet"))
+}
+
 fn prove_as<G: Commanded>(
     fen: &str,
     mut options: Options,
     resume: Option<checkpoint::Header>,
 ) -> Result<bool, String> {
     G::refuse(&options)?;
+    refuse_estimate::<G>(&options)?;
     if options.workers > 1 || options.out.is_some() {
         return Err("--workers and --out are for bench".into());
     }
     if options.through.is_some() {
         return Err("--through is for bench".into());
+    }
+    if options.trace && !options.json {
+        return Err("--trace needs --json".into());
     }
     if let (Some(proof), Some(ckpt)) = (options.proofs.as_deref(), options.checkpoint.as_deref()) {
         let partial = proof.with_extension("partial");
@@ -2236,6 +2302,7 @@ fn bench(args: &[String]) -> Result<(), String> {
 
 fn bench_as<G: Commanded>(free: &[String], options: &Options) -> Result<(), String> {
     G::refuse(options)?;
+    refuse_estimate::<G>(options)?;
     if options.checkpoint.is_some() {
         return Err("--checkpoint is for prove".into());
     }
@@ -2248,30 +2315,9 @@ fn bench_as<G: Commanded>(free: &[String], options: &Options) -> Result<(), Stri
             .proofs
             .as_ref()
             .map(|dir| dir.join(format!("{id}.{}", G::EXTENSION)));
-        // A position's own attacker and longest win, else the options'.
-        let attacker = match &position["attacker"] {
-            Value::Null => Ok(options.attacker),
-            Value::String(name) => side(name).map(Some),
-            other => Err(format!("the attacker is white or black, not {other}")),
-        };
-        let most = match &position["most"] {
-            Value::Null => Ok(None),
-            raw => raw
-                .as_u64()
-                .and_then(|value| u32::try_from(value).ok())
-                .map(Some)
-                .ok_or_else(|| format!("most {raw} is not a number of moves")),
-        };
-        let mut result = match (attacker, most) {
-            (Ok(attacker), Ok(None)) => run::<G>(fen, attacker, options, &inputs, proof.as_deref()),
-            (Ok(attacker), Ok(most)) => {
-                let options = Options {
-                    most,
-                    ..options.clone()
-                };
-                run::<G>(fen, attacker, &options, &inputs, proof.as_deref())
-            }
-            (Err(error), _) | (_, Err(error)) => json!({ "error": error }),
+        let mut result = match own_options(position, options) {
+            Ok(own) => run::<G>(fen, own.attacker, &own, &inputs, proof.as_deref()),
+            Err(error) => json!({ "error": error }),
         };
         result["id"] = json!(id);
         result["engine"] = json!("prover-dfpn");
@@ -2280,6 +2326,37 @@ fn bench_as<G: Commanded>(free: &[String], options: &Options) -> Result<(), Stri
         }
         result
     })
+}
+
+/// The options for one position of a benchmark: its own `attacker` and longest
+/// win (`most`), else those given, and its own node limit (`budget`) where that
+/// is lower than `--nodes`.
+fn own_options(position: &Value, options: &Options) -> Result<Options, String> {
+    let number = |name: &str, what: &str| match &position[name] {
+        Value::Null => Ok(None),
+        raw => raw
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("{name} {raw} is not a number of {what}")),
+    };
+    let mut own = options.clone();
+    match &position["attacker"] {
+        Value::Null => {}
+        Value::String(name) => own.attacker = Some(side(name)?),
+        other => return Err(format!("the attacker is white or black, not {other}")),
+    }
+    if let Some(most) = number("most", "moves")? {
+        own.most = Some(
+            most.try_into()
+                .map_err(|_| format!("most {most} is not a number of moves"))?,
+        );
+    }
+    if let Some(budget) = number("budget", "nodes")? {
+        own.nodes = Some(options.nodes.map_or(budget, |nodes| nodes.min(budget)));
+        // Without `--memory`, a search takes what its own budget needs.
+        own.check_memory(options.workers)?;
+    }
+    Ok(own)
 }
 
 /// Shows a checked proof's lines, in its game: `provari line PROOF [MOVES]
@@ -3029,6 +3106,96 @@ mod tests {
         assert_eq!(shown["line"], json!(["d1d7"]), "{shown}");
     }
 
+    /// A benchmark's position can name its attacker, its longest win and its
+    /// own node limit, which only lowers `--nodes`. Each result has the limit
+    /// it had and, with `--trace`, how its search went.
+    #[test]
+    fn positions_name_their_own_limits() {
+        let args =
+            |args: &[&str]| -> Vec<String> { args.iter().map(|arg| (*arg).to_owned()).collect() };
+        let own = |position: Value, given: &[&str]| {
+            super::own_options(&position, &parse(&args(given)).unwrap().1)
+                .map(|own| (own.attacker, own.most, own.nodes))
+        };
+        assert_eq!(own(json!({}), &[]), Ok((None, None, None)));
+        let given = ["--attacker", "white", "--most", "9", "--nodes", "500"];
+        let (white, black) = (Some(shakmaty::Color::White), Some(shakmaty::Color::Black));
+        assert_eq!(own(json!({}), &given), Ok((white, Some(9), Some(500))));
+        let position = json!({ "attacker": "black", "most": 7, "budget": 400 });
+        assert_eq!(
+            own(position.clone(), &given),
+            Ok((black, Some(7), Some(400)))
+        );
+        assert_eq!(own(position, &[]), Ok((black, Some(7), Some(400))));
+        assert_eq!(
+            own(json!({ "budget": 600 }), &given),
+            Ok((white, Some(9), Some(500)))
+        );
+        for bad in [
+            json!({ "attacker": "red" }),
+            json!({ "attacker": 1 }),
+            json!({ "most": "7" }),
+            json!({ "most": 1u64 << 32 }),
+            json!({ "budget": -1 }),
+            json!({ "budget": "1G" }),
+        ] {
+            assert!(own(bad.clone(), &[]).is_err(), "{bad}");
+        }
+
+        let base = std::env::temp_dir().join(format!("provari-limits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (positions, out) = (base.join("positions.jsonl"), base.join("results.jsonl"));
+        // White has no quick win here.
+        let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let rows = [
+            json!({ "id": "own", "fen": fen, "budget": 2_000 }),
+            json!({ "id": "given", "fen": fen }),
+        ];
+        std::fs::write(&positions, rows.map(|row| format!("{row}\n")).concat()).unwrap();
+        super::bench(&args(&[
+            positions.to_str().unwrap(),
+            "--guide",
+            "hand",
+            "--nodes",
+            "70000",
+            "--memory",
+            "4",
+            "--trace",
+            "--out",
+            out.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let results: Vec<Value> = std::fs::read_to_string(&out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        for (result, (limit, records)) in results.iter().zip([(2_000, 1), (70_000, 2)]) {
+            assert_eq!(result["node_limit"], limit, "{result}");
+            assert_eq!(result["found"], false, "{result}");
+            let trace = result["trace"].as_array().unwrap();
+            assert_eq!(trace.len(), records, "{result}");
+            assert_eq!(trace.last().unwrap()["nodes"], result["nodes"], "{result}");
+        }
+        // For people, prove has nowhere to show a trace.
+        assert!(super::prove(&args(&[fen, "--trace"])).is_err());
+        // Estimates are only for the searches that they were learnt from.
+        for (game, most, told) in [
+            ("3check", None, "--variant 3check yet"),
+            ("atomic", Some("9"), "--variant atomic with --most yet"),
+        ] {
+            let mut given = vec![fen, "--estimate", "final", "--variant", game];
+            given.extend(["--guide", "hand"]);
+            given.extend(most.iter().flat_map(|most| ["--most", *most]));
+            let error = super::prove(&args(&given)).unwrap_err();
+            assert_eq!(error, format!("--estimate is not for {told}"));
+            given[0] = positions.to_str().unwrap();
+            assert_eq!(super::bench(&args(&given)).unwrap_err(), error);
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     /// `--progress` takes seconds, 0 for none, and `--json` asks for JSON.
     #[test]
     fn reads_progress_and_json() {
@@ -3419,7 +3586,7 @@ mod tests {
             "chess",
             "--shorten",
             "--nodes",
-            "500000",
+            "2000000",
             "--checkpoint",
             shorten_ckpt.to_str().unwrap(),
         ]))

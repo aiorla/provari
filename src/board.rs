@@ -108,6 +108,11 @@ impl Move {
         self.kind() == CASTLE
     }
 
+    /// Whether one piece moves, or takes, and nothing else happens.
+    pub fn is_normal(self) -> bool {
+        self.kind() == NORMAL
+    }
+
     /// The same move on a board whose squares are elsewhere.
     pub(crate) fn moved(self, to: impl Fn(Square) -> Square) -> Move {
         Move::new(to(self.from()), to(self.to()), self.kind())
@@ -146,7 +151,7 @@ fn corner_right(square: Square) -> u8 {
 /// piece taken and every piece but pawns beside them, a king blown up loses
 /// the game, a king takes nothing, and kings that touch check neither. Its
 /// positions hold nothing beyond chess's, and its moves are its own
-/// (`Kind::OWN_MOVES`): listed in shakmaty's order, with shakmaty's keys.
+/// (`Kind::OWN_MOVES`): listed in the other games' order, with shakmaty's keys.
 #[derive(Clone)]
 pub enum Atom {}
 
@@ -208,6 +213,11 @@ impl Kind for Atom {
     #[inline(always)]
     fn plain(mover: &Mover<'_>, m: Move) -> bool {
         mover.plain(m)
+    }
+
+    fn emptied(pos: &Position, m: Move) -> (Bitboard, bool) {
+        let (occupied, takes) = pos.occupied_after(m);
+        (pos.occupied & !occupied, takes)
     }
 
     /// None once a king is blown up: the game is over.
@@ -498,7 +508,7 @@ impl Position {
     }
 
     /// Every move that is legal but for where it leaves the mover's king, in
-    /// shakmaty's order.
+    /// the order of `chess::listed`.
     pub fn pseudo_legal(&self) -> Moves {
         let mut moves = Moves::new();
         let us = self.turn;
@@ -895,9 +905,11 @@ pub fn from_fen(fen: &str) -> Result<Position, String> {
 mod tests {
     use shakmaty::{EnPassantMode, Position as _, variant::Atomic, zobrist::Zobrist64};
 
-    use shakmaty::Square;
+    use shakmaty::{Color, Square};
 
     use super::{Move, Position, from_fen};
+    use crate::chess::listed;
+    use crate::chess::position::Siege;
 
     /// Random games, comparing every position's moves, and every position they
     /// lead to, with shakmaty's.
@@ -921,7 +933,7 @@ mod tests {
                 for _ in 0..150 {
                     let hash: Zobrist64 = theirs.zobrist_hash(EnPassantMode::Legal);
                     assert_eq!(ours.hash(), hash.0);
-                    let expected: Vec<shakmaty::Move> = theirs.legal_moves().into_iter().collect();
+                    let expected: Vec<shakmaty::Move> = listed(&theirs).into_iter().collect();
                     let found: Vec<_> = ours
                         .pseudo_legal()
                         .as_slice()
@@ -933,6 +945,19 @@ mod tests {
                         found.iter().map(|m| ours.to_shakmaty(*m)).collect();
                     assert_eq!(converted, expected);
                     positions += 1;
+                    // How each side stands after a move comes from how it
+                    // stood before, unless the move blows its king up.
+                    for defender in Color::ALL {
+                        let siege_after = ours.siege_after(defender, ours.siege(defender));
+                        for &m in &found {
+                            let after = ours.play(m);
+                            if after.king(defender).is_some() {
+                                let siege = siege_after(m);
+                                let expected = after.siege(defender);
+                                assert_eq!(Siege { last: 0, ..siege }, expected, "{m:?}");
+                            }
+                        }
+                    }
                     // Single moves tested against the list, on one position
                     // in 400 and the position passed to the other side: from
                     // the side to move's pieces every kind of move (castling

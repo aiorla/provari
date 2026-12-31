@@ -17,7 +17,7 @@ use shakmaty::{Color, Move};
 
 use crate::chess::format::{self, Walked};
 use crate::chess::position::Position;
-use crate::chess::{Game, key, packed};
+use crate::chess::{Game, key, listed, packed};
 use crate::lines::Verdicts;
 use crate::walk::{Measure, Moves, Status, Walk, measure, measure_after, status, winning};
 
@@ -145,7 +145,7 @@ pub fn refine<P: Game>(
             current.tree
         };
         let mut spent = false;
-        for m in pos.legal_moves() {
+        for m in listed(&pos) {
             if m == chosen {
                 continue;
             }
@@ -246,18 +246,26 @@ pub fn refine<P: Game>(
 }
 
 /// Writes a proof of `attacker`'s win from its moves, in the proof format
-/// (`chess::format`).
+/// (`chess::format`), with lines ended by the tables' verdicts where given.
 pub fn write<K: Walked>(
     root: &K::Shakmaty,
     attacker: Color,
-    tables: &impl Verdicts<K::Shakmaty>,
+    tables: Option<format::Verdicts<'_, K>>,
     path: &Path,
     moves: &Moves,
 ) -> Result<(), String> {
-    let decides = |pos: &Position<K>| tables.verdict(&pos.to_game()?);
-    let played = |pos: &Position<K>, _, _: &[_]| moves.get(&pos.key())?.map(packed);
+    let played = |pos: &Position<K>, _, listed: &[_]| {
+        // Before version 4 the tables could also win a position, or lose the one before
+        // it, by a capture alone, whose proof holds no move for it then.
+        let wins = |&m: &_| {
+            let lost = |told: format::Decided| !told.win;
+            pos.is_capture(m) && tables.is_some_and(|tables| tables(&pos.play(m)).is_some_and(lost))
+        };
+        let m = moves.get(&pos.key()).and_then(|m| m.map(packed));
+        m.or_else(|| listed.iter().copied().find(wins))
+    };
     let most = crate::format::MOST;
-    let proof = format::write(root, attacker, most, Some(&decides), played)?;
+    let proof = format::write(root, attacker, most, tables, played)?;
     format::save(path, &proof.bytes)
 }
 
@@ -297,7 +305,7 @@ fn replies<P: Game>(after: &P, attacker: Color, tables: &impl Verdicts<P>, pendi
     if status(after, attacker) != Status::Open || tables.verdict(after) == Some(false) {
         return;
     }
-    for reply in after.legal_moves() {
+    for reply in listed(after) {
         let mut next = after.clone();
         next.play_unchecked(reply);
         if status(&next, attacker) == Status::Open {
@@ -402,7 +410,7 @@ mod tests {
             assert!(number("after") <= number("before"), "{result}");
             assert!(result["tries"].as_u64().unwrap() > 0, "{result}");
             let out = dir.join(format!("{measure}.pvr"));
-            write::<Atom>(&root, root.turn(), &(), &out, &refined).unwrap();
+            write::<Atom>(&root, root.turn(), None, &out, &refined).unwrap();
             assert!(crate::chess::check::run(&[out.display().to_string()]).unwrap());
         }
         fs::remove_dir_all(&dir).unwrap();
@@ -442,7 +450,7 @@ mod tests {
             );
             assert!(after_refining <= before, "{result}");
             let out = dir.join(format!("{measure}.pvr"));
-            write::<Atom>(&after, Color::White, &(), &out, &refined).unwrap();
+            write::<Atom>(&after, Color::White, None, &out, &refined).unwrap();
             let bytes = fs::read(&out).unwrap();
             let checked = crate::chess::check::check_proof(measure, &bytes, None);
             assert_eq!(checked["valid"], true, "{checked}");

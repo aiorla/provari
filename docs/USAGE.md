@@ -30,16 +30,19 @@ variant proves exact mates (or variant wins), using tablebases to refute
 non-winning lines, enforce DTZ distance/50-move bounds, and play out winning
 DTZ endgames into self-contained proofs (`"tablebases": 0`) that check without
 tablebases; `--tablebase-wins` lets proofs end at tablebase wins instead. Each
-game's search is guided by its network: Atomic's by provari's network and
-model, chess, Three-check, Crazyhouse and Antichess by varifish's network for
-the game, and Chess960 by chess's, each taken by its name from the working
-directory or next to the program, where `fetch.sh` puts them (`fetch.sh [DIR
-[WHAT...]]` also accepts individual names: `atomic`, `atomic-model`, `chess`,
-`3check`, `crazyhouse`, `antichess`; `--network FILE` names another);
+game's search is guided by varifish's network for the game (Chess960's by
+chess's), and Atomic's by provari's model too, each taken by its name from the
+working directory or next to the program, where `fetch.sh` puts them (`fetch.sh
+[DIR [WHAT...]]` also accepts individual names: `atomic`, `atomic-model`,
+`chess`, `3check`, `crazyhouse`, `antichess`; `--network FILE` names another);
 `--guide hand` searches without. In Atomic and Antichess, `--tablebases` also
-takes [varibases' tables](#distance-tables) of the moves to a win. Building with
-`--features antichess` adds the `serve` command, which keeps one Antichess
+takes [varibases' tables](#distance-tables) of the moves to a win. Building
+with `--features antichess` adds the `serve` command, which keeps one Antichess
 search ready for another program.
+
+In standard chess, a search without a bound on the moves does not use the
+network if the root has seven pieces or fewer. With a bound, and in
+Chess960, that is six or fewer.
 
 In Chess960 the king and rook castle from their own starting squares.
 The root FEN in a proof keeps the castling rights in X-FEN or Shredder-FEN
@@ -82,8 +85,11 @@ On a terminal, provari updates the status line every second.
 After the elapsed time, nodes searched and nodes per second come the root's
 proof number (`pn`) and the highest value reported in this search pass
 (`peak`). The search uses proof numbers to choose which moves to explore.
-They can rise or fall and do not tell you how much time remains. The line
-shows how many defences are still open after each attacker move.
+They can rise or fall and do not tell you how much time remains, but
+[`--estimate live`](#estimating-what-a-search-still-needs) does. With its model,
+Atomic counts them in sixteenths, so they are larger there than in other
+games. The line shows how many defences are still open after each attacker
+move.
 
 With `--json`, for programs, it prints a line of JSON instead: whether it
 `found` a win, the win's length in moves (`mate`), the nodes searched, the
@@ -93,7 +99,7 @@ an error `error`. `--progress S` then prints a JSON line every S seconds on
 standard error with the status line's numbers and more, and a search cut
 short gives its line (`line`, in UCI notation) with the moves still open
 where each was played (`open`). Keeping that line costs some time, so
-without `--progress` a search keeps none.
+without `--progress`, `--trace` or `--estimate` a search keeps none.
 
 | Option | Default | What it does |
 |---|---|---|
@@ -116,10 +122,57 @@ without `--progress` a search keeps none.
 | `--through N` | all | Run through position N of the same input, counting completed positions. |
 | `--workers N` | 1 | Searches or checks at a time. |
 | `--progress S` | 1 for the status line, else none | How often a search reports its progress, in seconds; 0 for never. |
+| `--estimate live\|final\|both` | none | Estimates [what the search still needs](#estimating-what-a-search-still-needs): as it goes, once it stops without a win, or both. |
 | `--json` | off | Prints the result, and the progress, as JSON. |
 | `--guide model\|network\|hand\|none` | the strongest available | What guides the search. |
-| `--model FILE`, `--network FILE` | the game's own, by name in the working directory or next to the program | Another model or network. Atomic's network is one of varifish's (SFNNv20) pruned for provari, from provari's `networks` release, and a model is fitted to one network; another game's network is varifish's for it, from varifish's `networks` release. `data/networks.txt` names each game's, and `fetch.sh` downloads them; a search without its own says where to download it and searches without it (with the hand-crafted guide in Atomic). |
+| `--model FILE`, `--network FILE` | the game's own, by name in the working directory or next to the program | Another model or network. A game's network is varifish's for it, from varifish's `networks` release. Atomic's model comes from provari's, and belongs to one network. `data/networks.txt` names each game's, and `fetch.sh` downloads them; a search without its own says where to download it and searches without it (with the hand-crafted guide in Atomic). |
 | `--seed S` | 0 | Varies the search, deterministically. |
+
+### Estimating what a search still needs
+
+With `--estimate`, a search of Atomic, Antichess or standard chess tells how
+many nodes it probably still needs, from its first 262,144 nodes on. There are
+two ways to see that, and `--estimate both` gives both.
+
+With `--estimate final`, a search that stops without a win says it in words:
+
+```
+Likely ends after 19M nodes more, 2 min (830k-97M in eight of ten such searches).
+Chance of a win within 10G nodes more: 78%.
+```
+
+With `--estimate live`, the status line shows it while the search goes on,
+before the root's numbers, which give way where there is no room:
+
+```
+ 88 s  16.0M nodes   181k/s  ~19M left (830k-97M), 2 min   4... Qa5
+```
+
+Of the searches that went like this one, half ended within 19M nodes more, a
+tenth within 830k and nine tenths within 97M. The time is what 19M nodes take at
+the search's speed. An estimate looks as far as 10 billion nodes in all, or in a
+long search four times its own. `over 10G left` says that most such searches
+went on for longer, and `maybe no win` that this one may have no end, or is
+likelier to be refuted.
+
+In JSON, the result (`final`) or the lines of `--progress` (`live`) have an
+`estimate`: the nodes until a tenth, half and nine tenths of such searches have
+ended (`low`, `left` and `high`, null where that is past the `horizon`), and the
+chances that the search is `won` or `refuted` within the `horizon`'s nodes.
+
+- **What it tells from**: how the root's numbers grow, how many of the larger
+  positions the search has settled, what the guide thinks of the positions, and
+  the pieces on the board. It compares them with thousands of searches, of hard
+  positions with a win and of ordinary ones from games, equal and lost ones
+  among them. A single search can take much less or much more.
+- **When there is none**: early in a search, while it shortens a win, for the
+  other games and for Atomic with `--most`, and where the game's own guide
+  doesn't guide the search, as in standard chess with few pieces. A search
+  resumed from a checkpoint gives one again when its nodes have doubled.
+- **Threads**: with several, the first one's part of the search tells, so an
+  estimate is rougher.
+
+Neither changes which nodes a search takes, and the work they add is small.
 
 ### Pausing and resuming
 
@@ -175,8 +228,9 @@ alongside `"resumed": true`, `session_nodes`, and `session_ms`.
 {"id": "q1", "fen": "r1b1kbnr/ppp3pp/n4q2/3pppN1/1P1PP3/8/P1P2PPP/RNBQKB1R w KQkq - 0 1"}
 ```
 
-with an optional `attacker` and `most`. Use a unique string ID for each
-position. With `--proofs DIR`, use a single filename per ID. Avoid `.`,
+with an optional `attacker`, `most` and `budget`, that position's own node
+limit, which counts where it is lower than `--nodes`. Use a unique string ID
+for each position. With `--proofs DIR`, use a single filename per ID. Avoid `.`,
 `..` and IDs containing `/`, `\`, `:` or a null character. The `ID.pvr`
 names must be distinct on that filesystem. For example, `Q1` and `q1`
 conflict on a case-insensitive disk. Provari checks every ID before the
@@ -194,18 +248,43 @@ and a fresh proof directory. Only one writer may use an output at a time.
 Keep tablebase files fixed throughout a run. The manifest records the
 configured tablebase paths without reading the entire collection.
 
+`--trace` adds to each result a `trace` of its search: a record at 65,536
+nodes and at every doubling after that, and one where a search stopped without
+a win. A record has the `nodes`, the root's `proof` and `disproof` numbers
+then, and as pairs, proof first, their geometric `mean`, `low` and `high` since
+the last record. `open` counts the moves still open at each ply of the line,
+`share` is the part of the nodes spent on the root move `most_searched`,
+`table` and `proofs` say how full the memory is, and `signs` are the numbers
+that `--estimate` tells from. A search takes the same nodes with it, and it
+repeats exactly with one thread and a node limit. `prove --json` takes it too.
+
 ## Checking proofs
 
 `provari check` replays each proof, generating every defence itself, with
 the rules of [shakmaty](https://github.com/niklasf/shakmaty) and none of the
 search's code. It prints a JSON line for each proof with `valid`: true,
-false, or null when it cannot check it (tablebases missing, or past its
-limits, such as `--seconds S` per proof). It exits with 1 unless every proof
-is valid. It reads every game's proofs, and `--variant V` also refuses one
+false, or null when it cannot check it (a tablebase it needs is missing, or
+past its limits, such as `--seconds S` per proof). It exits with 1 unless every
+proof is valid. It reads every game's proofs, and `--variant V` also refuses one
 of another game; `--tablebases DIR` gives it Syzygy WDL tables (`.rtbw`,
 `.atbw`, `.gtbw`/`.stbw`), for proofs whose lines end at them (`--tablebase-wins`).
 On 64-bit systems the checker maps the files as it needs them. Keep the
 files on reliable storage and leave them unchanged during search and verification.
+
+In chess, Chess960 and Atomic a proof [names the endings](FORMAT.md#layout) of six
+pieces or more whose tables it needs, and smaller ones if its search had only some
+tables of their size. Checking it takes these files and the smaller tables, and any
+others do no harm. `check` first tells which of the named ones are missing.
+
+Proofs of 0.10.0 and older name none. If their search had only some tables of a
+size, they pass with the same ones but [may fail with more](FORMAT.md#incomplete-tablebases).
+`refine` writes such a proof again with names, given the tables of its search:
+
+```sh
+provari refine OLD.pvr --out NEW.pvr --nodes 1 --tablebases DIR
+```
+
+It cannot do so for a few, which then need a new search.
 
 Antichess can use partial Syzygy sets to guide search. With `--tablebase-wins`
 a proof can stop only up to the largest piece count with every WDL material
@@ -326,16 +405,16 @@ shows them. With `UCI_ShowCurrLine` it also sends the line in UCI notation
 ## Evaluating positions
 
 `provari eval [--variant V] NETWORK < FENS` reads a FEN a line and prints the
-network's evaluation of each for the side to move. Atomic and Antichess
-accept whole networks and networks pruned for provari. Chess, Chess960,
-Three-check and Crazyhouse use whole networks. Chess960 uses the chess
-network.
+network's evaluation of each for the side to move. Atomic's is three quarters
+of varifish's, in the units its search counts in. Antichess also accepts
+networks pruned for provari. Chess960 uses the chess network.
 
 ## Proof files
 
 Every game's proofs are written in the format of [FORMAT.md](FORMAT.md),
 version 3, as `NAME.pvr`: only the attacker's moves, compressed, as the
-checker generates the defences itself. Proofs in version 2, which provari
+checker generates the defences itself. Those that [name tables](#checking-proofs)
+are in version 4, which 0.10.0 cannot read. Proofs in version 2, which provari
 0.6.0 to 0.9.0 write, are read too. Those releases cannot read version 3.
 
 ## The browser build
@@ -347,10 +426,10 @@ module proves every game; a page's worker loads one game (`load`'s `game`,
 Atomic by default) and the files the build gives it:
 
 ```sh
-web/build.sh --network atomic=data/network-3d76258c556c.nnue \
-    --model data/model-51be8f472304.json --tablebases DIR \
-    --network chess=data/chess-c4ea7c94357a.nnue \
-    --network chess960=data/chess-c4ea7c94357a.nnue \
+web/build.sh --network atomic=data/atomic-73d9477660ed.nnue \
+    --model data/model-bebea4fb6095.json --tablebases DIR \
+    --network chess=data/chess-36f9fbc7c134.nnue \
+    --network chess960=data/chess-36f9fbc7c134.nnue \
     --network 3check=data/3check-ae396b7e8123.nnue \
     --network crazyhouse=data/crazyhouse-b39a7a9b9831.nnue \
     --network antichess=data/antichess-f0223e0d8dbd.nnue \

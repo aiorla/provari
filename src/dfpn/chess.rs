@@ -78,7 +78,7 @@ pub struct State<'a, R: Rules> {
     line: Vec<u64>,
     /// What the thread keeps to teach by, in a game that learns
     /// (`Rules::LEARNS`).
-    pub(super) lessons: Lessons,
+    pub(super) lessons: Lessons<R::Marks>,
 }
 
 /// What every thread of a game's search shares and reads.
@@ -1350,6 +1350,7 @@ mod tests {
         type Pos = Chess;
         type Board = position::Position;
         type Aid = ();
+        type Marks = ();
         const NAME: &'static str = "chess";
     }
 
@@ -1360,6 +1361,7 @@ mod tests {
         type Pos = Chess;
         type Board = position::Position;
         type Aid = ();
+        type Marks = ();
         const NAME: &'static str = "chess";
         const HISTORY: bool = true;
     }
@@ -1467,6 +1469,22 @@ mod tests {
         let proof = crate::chess::format::from_search(&bounded, &m45, 45, None).unwrap();
         assert_eq!(proof.header.moves, 45);
         let checked = crate::chess::check::check_proof("m45", &proof.bytes, None);
+        assert_eq!(checked["valid"], true, "{checked}");
+    }
+
+    /// A closed position has endlessly many lines that repeat one another, each
+    /// with refutations that hold on that line alone. The search must not work
+    /// them all out: this mate stayed open after 100 million nodes.
+    #[test]
+    fn closed_positions_do_not_keep_the_search_in_circles() {
+        let root: Chess = parse_fen("3b1bk1/p1p1p1p1/p1P1P1P1/p7/p7/8/PK6/8 w - - 0 1").unwrap();
+        let mut search = Dfpn::<variant::Chess>::for_rules(Color::White, (64, 32), 1).unwrap();
+        search.set_limit(100_000);
+        let found = search.solve(&root);
+        println!("found {found:?} in {} nodes", search.nodes);
+        let length = found.unwrap();
+        let proof = crate::chess::format::from_search(&search, &root, length, None).unwrap();
+        let checked = crate::chess::check::check_proof("m5405", &proof.bytes, None);
         assert_eq!(checked["valid"], true, "{checked}");
     }
 

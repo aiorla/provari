@@ -53,6 +53,8 @@ fn manifest(options: &Options, positions: &[u8]) -> Result<Value, String> {
         "seed": options.seed,
         "guide": options.guide,
         "shorten": options.shorten,
+        "trace": options.trace,
+        "estimate": options.estimate,
         "drop_mates_at": options.drop_mates_at.map(|n| n.to_string()),
         "proofs": options.proofs,
         "tablebases": options.tablebases,

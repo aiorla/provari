@@ -208,7 +208,11 @@ fn written(search: &Dfpn<'_>, root: &Atomic, length: u32) -> u32 {
 
     let told = format::outline_search(search, root, length, 1).unwrap();
     let moves = told.moves;
-    assert_eq!((moves, told.tablebases), (proof.header.moves, 0), "{at}");
+    assert_eq!(
+        (moves, told.tablebases),
+        (proof.header.moves, false),
+        "{at}"
+    );
     let plies = 2 * moves - u32::from(root.turn() == attacker);
     for (line, at_table) in [told.longest, proof.longest] {
         assert_eq!((line.len(), at_table), (plies as usize, false), "{at}");

@@ -22,17 +22,20 @@
 // SOFTWARE.
 
 //! Reads a table of varibases, which tells in how many moves a side wins an
-//! endgame, or only who wins.
+//! endgame, only who wins, or how soon the winner can begin the 50-move rule's
+//! count anew.
 //!
 //! This file needs the standard library alone and knows no game's rules, so
 //! that an engine can take it over as it is. The engine maps a table's file and
 //! hands over its bytes, once to open it (`Table::open`) and then for each
-//! lookup (`Side::get`). Which positions a table tells, and what follows for
-//! the others, depends on the game. The format is described in varibases'
-//! `docs/FORMAT.md`.
+//! lookup (`Side::get`), which tells what to read ahead from the disk. Which
+//! positions a table tells, and what follows for the others, depends on the
+//! game. The format is described in varibases' `docs/FORMAT.md`.
 
 use std::cmp::Ordering;
+use std::ops::Range;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// The version of the format.
 pub const VERSION: &str = "1";
@@ -57,16 +60,19 @@ pub enum Kind {
     Dtw,
     /// Win, draw or loss: see `Wdl`.
     Wdl,
+    /// How soon the 50-move rule's count begins anew: see `Table::dtz`.
+    Dtz,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 2] = [Kind::Dtw, Kind::Wdl];
+    pub const ALL: [Kind; 3] = [Kind::Dtw, Kind::Wdl, Kind::Dtz];
 
     /// Its word in a table and in the name of the file.
     pub fn word(self) -> &'static str {
         match self {
             Kind::Dtw => "dtw",
             Kind::Wdl => "wdl",
+            Kind::Dtz => "dtz",
         }
     }
 }
@@ -533,6 +539,9 @@ pub const MOST_SYMBOLS: usize = 4095;
 pub const NONE: u32 = MOST_SYMBOLS as u32;
 /// The most values that a symbol covers.
 pub const MOST_COVERED: usize = 4096;
+/// The most bytes to read ahead at once. Linux may cut a request for more than
+/// 128 KB.
+pub const MOST_AHEAD: usize = 64 << 10;
 
 /// Where the pieces of a part begin in the file.
 pub struct Part {
@@ -545,6 +554,9 @@ pub struct Part {
     covers: usize,
     rules: usize,
     codes: usize,
+    end: usize,
+    /// Whether a lookup has come here yet.
+    reached: AtomicBool,
 }
 
 /// `N` bytes of a file. Past its end, where only a damaged one leads, all are 0.
@@ -560,28 +572,35 @@ fn number_at(bytes: &[u8], at: usize) -> usize {
 }
 
 impl Part {
-    /// A part that begins at `start`, and where it ends.
-    fn new(
-        start: usize,
-        positions: usize,
-        codes: usize,
-        symbols: usize,
-        index_bits: u32,
-    ) -> (Part, usize) {
+    /// A part that begins at `start` and has `count` codes.
+    fn new(start: usize, positions: usize, count: usize, symbols: usize, index_bits: u32) -> Part {
         let index = start + 4 * positions.div_ceil(1 << SPAN);
         let covers = index + 4 * positions.div_ceil(1 << index_bits);
         let rules = covers + 2 * symbols;
-        let part = Part {
+        let codes = rules + 5 * symbols;
+        Part {
             index_bits,
             last: positions - 1,
             spans: start,
             index,
             covers,
             rules,
-            codes: rules + 5 * symbols,
-        };
-        let end = part.codes + (3 * codes).div_ceil(2);
-        (part, end)
+            codes,
+            end: codes + (3 * count).div_ceil(2),
+            reached: AtomicBool::new(false),
+        }
+    }
+
+    /// The bytes to read ahead: the part's beginning if that holds all symbols, or
+    /// else the symbols alone. Each lookup goes back and forth in these.
+    #[cold]
+    fn ahead(&self) -> Range<usize> {
+        let most = self.spans + MOST_AHEAD;
+        if self.codes <= most {
+            self.spans..self.end.min(most)
+        } else {
+            self.covers..self.codes
+        }
     }
 
     /// The symbol that a code is.
@@ -654,11 +673,27 @@ pub struct Side {
 
 impl Side {
     /// The value of a position in the file that these bytes are: see
-    /// `Order::number`, and `Dtw::of` or `Wdl::of` by the table's kind.
+    /// `Order::number`, and `Dtw::of`, `Wdl::of` or `Table::dtz` by the table's kind.
+    ///
+    /// The first lookup in each part tells `ahead` which bytes of the file to read
+    /// ahead. An engine that maps its files can ask the system for these by `madvise`
+    /// with `MADV_WILLNEED`. Without that, a lookup from the disk waits for one page
+    /// after another.
     #[inline]
-    pub fn get(&self, bytes: &[u8], swapped: bool, set: impl Fn(usize, usize) -> u64) -> u16 {
+    pub fn get(
+        &self,
+        bytes: &[u8],
+        swapped: bool,
+        set: impl Fn(usize, usize) -> u64,
+        ahead: impl FnOnce(Range<usize>),
+    ) -> u16 {
         let number = self.order.number(swapped, set);
-        self.parts[number / PART].get(bytes, number % PART)
+        let part = &self.parts[number / PART];
+        if !part.reached.load(Relaxed) {
+            part.reached.store(true, Relaxed);
+            ahead(part.ahead());
+        }
+        part.get(bytes, number % PART)
     }
 }
 
@@ -668,8 +703,12 @@ pub struct Table {
     pub counts: Counts,
     pub kind: Kind,
     /// By the side to move. Where both sides have the same pieces, the one to
-    /// move is the first, and there is no other.
+    /// move is the first, and there is no other. In a `dtz` table they are those
+    /// that `Table::dtz` finds.
     pub sides: Vec<Side>,
+    /// Which ones a `dtz` table has, a bit for each: from the lowest, the first side to
+    /// move and it wins, the same and it loses, and both with the second side to move.
+    pub has: u8,
 }
 
 /// The bytes at the end of a file, a SHA-256 of all before.
@@ -698,16 +737,31 @@ impl Table {
         let (game, ending, kind) = known.ok_or_else(new)?;
         let counts = counts(ending).filter(|counts| compare(counts).is_ge());
         let counts = counts.ok_or_else(|| format!("no ending is {ending}"))?;
-        let sides = Table::sides(&counts, bytes, line.len() + 1);
+        let sides = Table::sides(&counts, kind, bytes, line.len() + 1);
+        let (has, sides) = sides.ok_or("the table is damaged")?;
         Ok(Table {
             game: game.into(),
             counts,
             kind,
-            sides: sides.ok_or("the table is damaged")?,
+            sides,
+            has,
         })
     }
 
-    fn sides(counts: &Counts, bytes: &[u8], mut at: usize) -> Option<Vec<Side>> {
+    /// The positions of a `dtz` table that this side to move wins, or those that it
+    /// loses. A value is itself the number of half-moves within which the winner can force
+    /// a capture, a pawn's move or the game's end, and win from there. If these and the
+    /// 50-move rule's count come to 100 at most, the win stands.
+    ///
+    /// None if the table doesn't have them. Of a side's wins it has only these or the
+    /// other side's losses, as the rest follow from the moves. If it has neither, all do.
+    pub fn dtz(&self, to_move: usize, wins: bool) -> Option<&Side> {
+        let bit = 1 << (2 * to_move + usize::from(!wins));
+        let before = (self.has & (bit - 1)).count_ones();
+        (self.has & bit != 0).then(|| &self.sides[before as usize])
+    }
+
+    fn sides(counts: &Counts, kind: Kind, bytes: &[u8], mut at: usize) -> Option<(u8, Vec<Side>)> {
         let mut take = |count: usize| {
             let taken = bytes.get(at..at + count);
             at += count;
@@ -717,7 +771,21 @@ impl Table {
         let named = |name: &[u8]| all.iter().find(|own| own.letter() == name[0]).copied();
         let mut sides = Vec::new();
         let mut end = 0;
-        for _ in 0..if counts[0] == counts[1] { 1 } else { 2 } {
+        let to_move = if counts[0] == counts[1] { 1 } else { 2 };
+        let (has, count) = match kind {
+            Kind::Dtz => take(1).map(|has| (has[0], has[0].count_ones()))?,
+            _ => (0, to_move),
+        };
+        // Nobody writes both of the two that tell a side's wins.
+        let both: &[u8] = if to_move == 1 {
+            &[0b11]
+        } else {
+            &[0b1001, 0b0110]
+        };
+        if has >> (2 * to_move) != 0 || both.iter().any(|both| has & both == *both) {
+            return None;
+        }
+        for _ in 0..count {
             let mut groups: Vec<(Group, Vec<u8>)> = Vec::new();
             let mut near = None;
             for i in 0..all.len() {
@@ -754,15 +822,16 @@ impl Table {
                 if !sound || codes > positions || start > bytes.len() {
                     return None;
                 }
-                let (part, after) = Part::new(start, positions, codes, symbols, index_bits);
+                let part = Part::new(start, positions, codes, symbols, index_bits);
+                end = part.end;
                 parts.push(part);
-                end = after;
                 if end > bytes.len() {
                     return None;
                 }
             }
             sides.push(Side { order, parts });
         }
-        (end.next_multiple_of(ALIGNED) + CHECKSUM == bytes.len()).then_some(sides)
+        let end = end.max(at).next_multiple_of(ALIGNED);
+        (end + CHECKSUM == bytes.len()).then_some((has, sides))
     }
 }

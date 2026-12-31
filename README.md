@@ -45,7 +45,7 @@ came from tablebase scores. [Full results and settings](docs/BENCHMARKS.md)
 
 ## Usage
 
-In [this Atomic position][example], a **597-byte proof** shows that
+In [this Atomic position][example], a **903-byte proof** shows that
 **1. dxe5** wins within **11 moves**. After finding a win, `--shorten`
 uses the remaining search budget to look for a shorter one.
 
@@ -97,9 +97,8 @@ With [Rust](https://rustup.rs), run `cargo build --release` and
   The Stockfish developers).
 - Standard chess and Chess960 use Stockfish’s NNUE, trained on
   [Leela Chess Zero data][lc0] under the [ODbL].
-- Atomic uses a pruned version of varifish’s `atomic-b0d279b9e021`,
-  trained on self-play data labelled by networks derived from Belzedar’s
-  `atomic_run3b_e202_l05`.
+- Atomic uses varifish’s network, trained on self-play data labelled by
+  networks derived from Belzedar’s `atomic_run3b_e202_l05`.
 - The other varifish networks use games played and scored by [Fairy-Stockfish]
   with networks by nishibuya (Three-check), Belzedar (Crazyhouse) and
   Fabian Fichter (Antichess). Antichess also used varifish self-play.

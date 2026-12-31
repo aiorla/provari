@@ -15,18 +15,58 @@ use shakmaty::Color;
 use super::images::{Image, Images};
 use super::seen::{Proven, Seen};
 use super::settled::{Settled, Walked, rank, ranked_move, settled};
-use super::{Header, Longest, VERSION, Written, encode_body, push_index};
+use super::{Header, Longest, NAMED, VERSION, Written, encode_body, push_index};
 use crate::board::Move;
 use crate::chess::position::{Kind, Movers, Position};
 use crate::chess::{Ending, LAST_COUNTER, Take, fen};
 use crate::distances::{self, Entry, settle};
 use crate::lines::Verdicts as Tables;
+use crate::tablebase::{ending_name, takes};
+
+/// A tablebase verdict that ends a line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Decided {
+    /// Whether the side to move wins, and does not lose.
+    pub win: bool,
+    /// The tables that it takes.
+    pub ends: Ends,
+}
 
 /// The tablebase verdict for the side to move of a position the format lets the
-/// tables decide, at a counter of 0 and without castling rights: true for a win,
-/// false for a loss, none for anything else.
-pub type Decides<'a, K> = dyn Fn(&Position<K>) -> Option<bool> + 'a;
+/// tables decide, at a counter of 0 and without castling rights: none but for a win
+/// or a loss.
+pub type Decides<'a, K> = dyn Fn(&Position<K>) -> Option<Decided> + 'a;
 pub type Verdicts<'a, K> = &'a Decides<'a, K>;
+
+/// The tables that end a proof's lines, as its header tells them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Ends {
+    /// The most pieces up to which the endings need no name.
+    pub pieces: usize,
+    /// The endings with more, by their material (`Position::material_key`), in order.
+    pub endings: Vec<u64>,
+}
+
+impl Ends {
+    pub(crate) fn name(&mut self, ending: u64) {
+        if let Err(at) = self.endings.binary_search(&ending) {
+            self.endings.insert(at, ending);
+        }
+    }
+
+    pub(super) fn join(&mut self, other: &Ends) {
+        self.pieces = self.pieces.max(other.pieces);
+        for &ending in &other.endings {
+            self.name(ending);
+        }
+    }
+
+    /// Whether these are all the tables that a position's verdict takes.
+    fn decide<K: Kind>(&self, pos: &Position<K>) -> bool {
+        let mut named = |ending| self.endings.binary_search(&ending).is_ok();
+        takes(pos, self.pieces as u32, &mut named)
+    }
+}
 
 /// What the search's tables of distances tell of a position, for its side to move.
 pub type Distances<'a, K> = &'a dyn Fn(&Position<K>) -> Option<Entry>;
@@ -91,8 +131,8 @@ struct Walk<'t, K: Walked, F> {
     /// Whether the walk ends at the wins that `distances` tells, as where only a
     /// line is wanted.
     ends: bool,
-    /// The most pieces of a verdict that ended a line.
-    pieces: usize,
+    /// The verdicts that ended a line.
+    verdicts: Ends,
     source: F,
     /// The moves written, as the file has them, and how many.
     body: Vec<u8>,
@@ -135,7 +175,7 @@ where
             tables,
             distances: None,
             ends: false,
-            pieces: 0,
+            verdicts: Ends::default(),
             source,
             body: Vec::new(),
             written: 0,
@@ -158,14 +198,14 @@ where
     }
 
     /// The tables' verdict for the side to move where the format lets them
-    /// decide, with the pieces the verdict has.
+    /// decide.
     #[inline]
-    fn verdict(&self, pos: &Position<K>) -> Option<(bool, usize)> {
+    fn verdict(&self, pos: &Position<K>) -> Option<Decided> {
         let tables = self.tables?;
         if pos.counter() != 0 || pos.has_castling() {
             return None;
         }
-        tables(pos).map(|win| (win, pos.pieces() as usize))
+        tables(pos)
     }
 
     /// The win of an attacker position that the walk does not know, within
@@ -228,11 +268,11 @@ where
     /// How an attacker position is won that needs no move written. Otherwise lists
     /// its legal moves in the format's order.
     fn settled(&mut self, pos: &Position<K>, budget: u32) -> Result<Option<Settled>, String> {
-        let won = if let Some((true, pieces)) = self.verdict(pos) {
+        let won = if let Some(Decided { win: true, ends }) = self.verdict(pos) {
             let (length, holds) = (0, 0);
             let win = Win { length, holds };
             let m = None;
-            Some(Settled { win, pieces, m })
+            Some(Settled { win, ends, m })
         } else if budget == 0 {
             return Err(wrong(pos, "its line has no move left"));
         } else {
@@ -253,7 +293,7 @@ where
             won
         };
         if let Some(won) = &won {
-            self.pieces = self.pieces.max(won.pieces);
+            self.verdicts.join(&won.ends);
         } else if self.ranked.is_empty() {
             return Err(wrong(pos, "the game ends before the win"));
         } else {
@@ -384,8 +424,8 @@ where
         if pos.counter() > LAST_COUNTER {
             return Err(wrong(pos, "past the 50-move limit"));
         }
-        if let Some((false, pieces)) = self.verdict(pos) {
-            self.pieces = self.pieces.max(pieces);
+        if let Some(Decided { win: false, ends }) = self.verdict(pos) {
+            self.verdicts.join(&ends);
             self.replies.truncate(start);
             return Ok(Win { holds: 0, ..win });
         }
@@ -454,7 +494,7 @@ where
             if pos.turn() == self.attacker {
                 chosen = self.played(&pos, budget)?;
                 budget = budget.saturating_sub(1);
-            } else if self.verdict(&pos).is_none_or(|(win, _)| win) {
+            } else if self.verdict(&pos).is_none_or(|told| told.win) {
                 let mut longest = None;
                 for &m in moves.as_slice() {
                     let reply = Reply {
@@ -511,8 +551,8 @@ pub fn write<K: Walked>(
     write_as(VERSION, root, attacker, most, tables, None, source)
 }
 
-/// `write` in one of the versions that are read, with the wins that the search's
-/// tables of `distances` tell played out by them.
+/// `write` in one of the versions that are read, if it need not name endings, with the
+/// wins that the search's tables of `distances` tell played out by them.
 pub fn write_as<K: Walked>(
     version: u8,
     root: &K::Shakmaty,
@@ -528,12 +568,15 @@ pub fn write_as<K: Walked>(
     )?;
     // What the walk knew goes before zstd takes its room.
     drop(found.seen);
+    let Ends { pieces, endings } = found.verdicts;
+    let version = if endings.is_empty() { version } else { NAMED };
     let header = Header {
         version,
         variant: K::NAME,
         root: fen(root),
         attacker,
-        tablebases: found.pieces,
+        tablebases: pieces,
+        endings,
         moves: found.moves,
         positions: found.written,
     };
@@ -550,7 +593,7 @@ pub fn write_as<K: Walked>(
 struct Found {
     moves: u32,
     longest: Longest,
-    pieces: usize,
+    verdicts: Ends,
     body: Vec<u8>,
     written: u64,
     walked: u64,
@@ -595,7 +638,7 @@ fn walked<K: Walked>(
         let found = Found {
             moves,
             longest,
-            pieces: walk.pieces,
+            verdicts: walk.verdicts,
             body: walk.body,
             written,
             walked,
@@ -615,9 +658,8 @@ fn walked<K: Walked>(
 pub struct Outline {
     /// Its length in attacker moves.
     pub moves: u32,
-    /// The most pieces of a tablebase verdict that ends one of its lines, 0
-    /// for none.
-    pub tablebases: usize,
+    /// Whether a tablebase verdict ends one of its lines.
+    pub tablebases: bool,
     pub longest: Longest,
 }
 
@@ -640,7 +682,7 @@ pub fn outline<K: Walked>(
     )?;
     Ok(Outline {
         moves: found.moves,
-        tablebases: found.pieces,
+        tablebases: found.verdicts != Ends::default(),
         longest: found.longest,
     })
 }
@@ -649,8 +691,8 @@ pub fn outline<K: Walked>(
 pub struct Wins<K> {
     images: Option<&'static Images>,
     seen: Seen,
-    /// The most pieces of a position that the proof lets the tables decide.
-    pieces: usize,
+    /// The verdicts that the proof lets the tables give.
+    verdicts: Ends,
     game: PhantomData<fn() -> K>,
 }
 
@@ -663,7 +705,7 @@ impl<K: Walked> Wins<K> {
 
     /// The tables' verdict on a position where the proof lets them decide.
     pub fn verdict(&self, pos: &Position<K>, tables: &impl Tables<K::Shakmaty>) -> Option<bool> {
-        told(pos, self.pieces, tables)
+        told(pos, &self.verdicts, tables)
     }
 
     /// The length and the move of an attacker position at its counter, where the
@@ -683,14 +725,13 @@ impl<K: Walked> Wins<K> {
     }
 }
 
-/// `Wins::verdict`, for a proof that lets the tables decide positions of at most so
-/// many `pieces`.
+/// `Wins::verdict`, for a proof that lets the tables give these `verdicts`.
 fn told<K: Walked>(
     pos: &Position<K>,
-    pieces: usize,
+    verdicts: &Ends,
     tables: &impl Tables<K::Shakmaty>,
 ) -> Option<bool> {
-    let decide = pos.pieces() as usize <= pieces && pos.counter() == 0 && !pos.has_castling();
+    let decide = pos.counter() == 0 && !pos.has_castling() && verdicts.decide(pos);
     decide.then(|| tables.verdict(&pos.to_game()?)).flatten()
 }
 
@@ -703,8 +744,16 @@ pub fn read<K: Walked>(
     tables: &impl Tables<K::Shakmaty>,
 ) -> Result<(K::Shakmaty, Wins<K>), String> {
     let root = crate::chess::parse_fen_as(&header.root, K::CHESS960)?;
-    let pieces = header.tablebases;
-    let decides = |pos: &Position<K>| told(pos, pieces, tables);
+    let mut verdicts = Ends {
+        pieces: header.tablebases,
+        endings: header.endings.clone(),
+    };
+    verdicts.endings.sort_unstable();
+    let decides = |pos: &Position<K>| {
+        let win = told(pos, &verdicts, tables)?;
+        let ends = Ends::default();
+        Some(Decided { win, ends })
+    };
     let mut next = 0;
     let source = |_: &Position<K>, _: u32, moves: &[Move]| {
         let index = *indices.get(next)? as usize;
@@ -712,14 +761,24 @@ pub fn read<K: Walked>(
         moves.get(index).copied()
     };
     let mut walk = Walk::new(header.version, header.attacker, Some(&decides), source)?;
-    let win = walk.root(&Position::of(&root), header.moves)?;
+    let win = walk.root(&Position::of(&root), header.moves);
+    let win = win.map_err(|error| {
+        // A valid proof fails where a table is missing.
+        let names = header.endings.iter().copied().map(ending_name);
+        let names: Vec<_> = names.collect();
+        if names.is_empty() {
+            error
+        } else {
+            format!("{error} (it needs the tables of {})", names.join(", "))
+        }
+    })?;
     if win.length != header.moves || walk.written != indices.len() as u64 {
         return Err("the proof does not walk as it is written".into());
     }
     let wins = Wins {
         images: walk.images,
         seen: walk.seen,
-        pieces,
+        verdicts,
         game: PhantomData,
     };
     Ok((root, wins))

@@ -101,6 +101,8 @@ fn refuse_atomic_options(options: &Options) -> Result<(), String> {
         ("--objective", options.objective.is_some()),
         ("--shorten", options.shorten),
         ("--progress", options.progress.is_some()),
+        ("--trace", options.trace),
+        ("--estimate", options.estimate.is_some()),
         ("--drop-mates-at", options.drop_mates_at.is_some()),
         ("--pgn", options.pgn.is_some()),
         ("--until", options.until.is_some()),

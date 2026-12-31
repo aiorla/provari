@@ -27,8 +27,9 @@ use crate::dfpn::Dfpn;
 use crate::proofs::{CAN_RESIZE_MIN, Proofs};
 use crate::table::{LEAST_CLUSTERS, Table};
 
-/// Checkpoint wire schema version. Bump whenever serialized internals change.
-pub const SCHEMA: u64 = 4;
+/// Checkpoint wire schema version. Bump whenever serialized internals change, or what
+/// they mean.
+pub const SCHEMA: u64 = 7;
 
 /// Fast streaming zstd compression level: skips zero/redundant bytes quickly
 /// with a small workspace (~2–4 MB) even for multi-gigabyte tables.
@@ -127,13 +128,8 @@ pub struct Meta<'a> {
 impl Header {
     /// Checks that a checkpoint can be resumed soundly under `want`.
     pub fn validate(&self, want: &Compatibility<'_>) -> Result<LoadPlan, String> {
-        let current = env!("CARGO_PKG_VERSION");
-        if self.version != current {
-            return Err(format!(
-                "checkpoint was written by provari {}, not provari {current}: finish it with \
-                 that version or start fresh",
-                self.version
-            ));
+        if let Some(error) = other_version(&self.version) {
+            return Err(error);
         }
         if self.variant != want.variant {
             return Err(format!(
@@ -300,9 +296,10 @@ impl Header {
             .as_u64()
             .ok_or("not a provari checkpoint")?;
         if schema != SCHEMA {
-            return Err(format!(
-                "unsupported checkpoint format version {schema} (expected {SCHEMA})"
-            ));
+            let version = value["version"].as_str();
+            return Err(version.and_then(other_version).unwrap_or_else(|| {
+                format!("unsupported checkpoint format version {schema} (expected {SCHEMA})")
+            }));
         }
         let text = |key: &str| {
             value[key]
@@ -415,6 +412,18 @@ impl Header {
             shorten,
         })
     }
+}
+
+/// Why this program can't go on from a checkpoint of provari `version`, if that is
+/// another version.
+pub fn other_version(version: &str) -> Option<String> {
+    let current = env!("CARGO_PKG_VERSION");
+    (version != current).then(|| {
+        format!(
+            "checkpoint was written by provari {version}, not provari {current}: finish it with \
+             that version or start fresh"
+        )
+    })
 }
 
 /// Reads only the JSON header line from an existing checkpoint file.
@@ -961,6 +970,19 @@ mod tests {
             tablebase_wdl_sha256: "",
             distance_tables: &tables[..2],
         };
+        // Other versions' are named, whatever their schema.
+        for (version, schema, says) in [
+            ("0.10.0", 4, "written by provari 0.10.0"),
+            (header.version.as_str(), 4, "format version 4"),
+        ] {
+            let mut other = header.to_json();
+            other["version"] = version.into();
+            other["provari_checkpoint"] = schema.into();
+            let old = dir.join("old.pvrc");
+            fs::write(&old, format!("{other}\n")).unwrap();
+            let error = peek(&old).unwrap_err();
+            assert!(error.contains(says), "{error}");
+        }
         // Compatibility mismatches must all be rejected cleanly.
         assert!(header.validate(&ok).is_ok());
         assert!(

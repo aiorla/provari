@@ -331,6 +331,7 @@ mod tests {
             root: root.into(),
             attacker: shakmaty::Color::White,
             tablebases: 0,
+            endings: Vec::new(),
             moves,
             positions: indices.len() as u64,
         };

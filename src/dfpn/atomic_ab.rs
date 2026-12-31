@@ -34,7 +34,7 @@ use super::{Child, Dfpn, LAST};
 use crate::board::{Move, Position};
 use crate::chess::ProbeOutcome;
 use crate::moves::{self, Mover};
-use crate::nnue::{Accumulator, KEPT, Network, RefreshCache, Transformed};
+use crate::nnue::{Accumulator, Network, RefreshCache, Transformed};
 use crate::tablebase::Tablebase;
 use crate::variant;
 
@@ -311,12 +311,12 @@ impl ProbeCache {
 
 /// Lazily allocated per-thread scratch space for embedded Atomic AB probes.
 pub(super) struct AbScratch {
-    acc: [Accumulator<KEPT>; MAX_AB_PLY],
+    acc: [Accumulator; MAX_AB_PLY],
     pos: [Option<Position>; MAX_AB_PLY],
     /// Quiet non-king move that reached `pos[ply]` (for `Network::update_quiet`).
     quiet_move: [Option<(Square, Square)>; MAX_AB_PLY],
     hashes: [u64; MAX_AB_PLY],
-    cache: RefreshCache<KEPT>,
+    cache: RefreshCache,
     transformed: Transformed,
     killers: [Move; MAX_AB_PLY],
     ply1_refutation: Move,
@@ -1176,10 +1176,9 @@ mod tests {
         search.set_attacker(shakmaty::Color::White);
         search.set_stop(&stop);
         let board = Position::of(&root);
-        search.path.push(board.hash());
-        search.var.aid.frames.defer(0, &board);
         let mut children = Vec::new();
         search.score(&board, false, u32::MAX, &mut children);
+        search.path.push(board.hash());
         let before_nodes = search.nodes;
         let outcome = probe_defence_weights(
             &mut search,
@@ -1207,9 +1206,8 @@ mod tests {
         bounded.set_attacker(shakmaty::Color::White);
         bounded.set_limit(247);
         let mut bounded_children = Vec::new();
-        bounded.path.push(board.hash());
-        bounded.var.aid.frames.defer(0, &board);
         bounded.score(&board, false, u32::MAX, &mut bounded_children);
+        bounded.path.push(board.hash());
         bounded.nodes = 240;
         let outcome = probe_defence_weights(
             &mut bounded,

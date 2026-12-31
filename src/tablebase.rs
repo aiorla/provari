@@ -25,10 +25,12 @@ use shakmaty_syzygy::Wdl;
 use shakmaty_syzygy::filesystem::{Filesystem, RandomAccessFile, ReadHint};
 
 use crate::board::Atom;
+use crate::chess::format::{Decided, Ends};
 use crate::chess::position::{Anti, Kind, Position, Standard};
 use crate::table::large;
 
 use native::{ANTICHESS_FORMAT, ATOMIC_FORMAT, CHESS_FORMAT, Format, NativeStore, RawDtz};
+pub(crate) use native::{ending_name, one_king_each, parse_ending};
 
 /// Atomic's Syzygy tablebases, kept under its historical type name.
 pub type Tablebase = Syzygy<Atomic>;
@@ -191,11 +193,39 @@ pub struct Syzygy<S: Variant> {
     /// How many distinct DTZ tables were registered.
     pub dtz_count: usize,
     store: NativeStore,
+    /// The most pieces up to which every ending has its WDL table.
+    whole: u32,
     /// Highest material size at which an Antichess proof may stop.
     pub(crate) proof_pieces: u32,
     cache: Box<[AtomicU64]>,
     dtz_cache: Box<[AtomicU64]>,
     _variant: PhantomData<S>,
+}
+
+/// The most pieces of the endings that a proof need not name where the set has all of
+/// them. Few have all of six, and those who check a proof can then do with fewer.
+const UNNAMED: u32 = 5;
+
+/// Whether a set has all the tables that a position's verdict takes, in a game with
+/// one king a side: its ending's, and those of the endings that its captures lead to,
+/// as a table does not tell a win by capture. The set has the tables of every ending of
+/// `whole` pieces or fewer, and `has` tells of another by its material.
+pub(crate) fn takes<K: Kind>(
+    pos: &Position<K>,
+    whole: u32,
+    has: &mut impl FnMut(u64) -> bool,
+) -> bool {
+    let pieces = pos.pieces();
+    let captured = |has: &mut _| {
+        let captures = pos.legal_captures();
+        let mut captures = captures.as_slice().iter();
+        captures.all(|&m| takes(&pos.play(m), whole, has))
+    };
+    pieces <= whole
+        // The bare kings take none, nor a king that exploded.
+        || pieces == 2
+        || pos.by_role(Role::King).count() < 2
+        || has(pos.material_key()) && (pieces <= whole + 1 || captured(has))
 }
 
 impl<S: Variant> std::fmt::Debug for Syzygy<S> {
@@ -262,11 +292,13 @@ impl<S: Variant> Syzygy<S> {
                 .map_err(|error| format!("cannot allocate {} Syzygy DTZ cache: {error}", S::NAME))?
                 .into_boxed_slice()
         };
+        let whole = store.whole();
         Ok(Syzygy {
             count: store.wdl_count,
             dtz_count: store.dtz_count,
+            whole,
             proof_pieces: if S::MOVES_LOSE {
-                store.antichess_proof_limit()
+                whole
             } else {
                 store.max_pieces
             },
@@ -444,12 +476,20 @@ impl<S: Variant> Syzygy<S> {
             }
             self.probe_compulsory_captures(pos, Wdl::Loss, Wdl::Win, false)
                 .map(|(w, _)| w)
+        } else if takes(pos, self.whole, &mut |ending| self.has_material_key(ending)) {
+            self.probe_non_compulsory(pos, true).map(|(w, _)| w)
         } else {
-            self.probe_non_compulsory(pos).map(|(w, _)| w)
+            None
         }
     }
 
-    fn probe_non_compulsory<K: Kind>(&self, pos: &Position<K>) -> Option<(Wdl, ProbeState)> {
+    /// The cache `keeps` what this finds only where the verdict takes no missing table
+    /// (`takes`).
+    fn probe_non_compulsory<K: Kind>(
+        &self,
+        pos: &Position<K>,
+        keeps: bool,
+    ) -> Option<(Wdl, ProbeState)> {
         if pos.has_castling() {
             return None;
         }
@@ -480,7 +520,7 @@ impl<S: Variant> Syzygy<S> {
                 continue;
             }
             let after = pos.play(m);
-            let v = -self.probe_ab_no_ep(&after, Wdl::Loss, -best_capture)?;
+            let v = -self.probe_ab_no_ep(&after, Wdl::Loss, -best_capture, keeps)?;
             if v == Wdl::Win {
                 return Some((Wdl::Win, ProbeState::ZeroingBestMove));
             }
@@ -514,7 +554,13 @@ impl<S: Variant> Syzygy<S> {
         Some((v, ProbeState::Normal))
     }
 
-    fn probe_ab_no_ep<K: Kind>(&self, pos: &Position<K>, mut alpha: Wdl, beta: Wdl) -> Option<Wdl> {
+    fn probe_ab_no_ep<K: Kind>(
+        &self,
+        pos: &Position<K>,
+        mut alpha: Wdl,
+        beta: Wdl,
+        keeps: bool,
+    ) -> Option<Wdl> {
         let us = pos.turn();
         if S::FORMAT.one_king {
             let kings = pos.by_role(Role::King);
@@ -529,16 +575,17 @@ impl<S: Variant> Syzygy<S> {
             }
         }
         let key = pos.key();
-        if let Some(hit) = self.wdl_cache_get(key) {
-            return hit;
+        // None in the cache is no answer: this one may do without the missing table.
+        if let Some(Some(wdl)) = self.wdl_cache_get(key) {
+            return Some(wdl);
         }
         let full_window = alpha == Wdl::Loss && beta == Wdl::Win;
         if pos.has_pseudo_capture() {
             for &m in pos.legal_captures().as_slice() {
                 let after = pos.play(m);
-                let v = -self.probe_ab_no_ep(&after, -beta, -alpha)?;
+                let v = -self.probe_ab_no_ep(&after, -beta, -alpha, keeps)?;
                 if v >= beta {
-                    if full_window {
+                    if keeps && full_window {
                         self.wdl_cache_put(key, Some(v));
                     }
                     return Some(v);
@@ -548,7 +595,7 @@ impl<S: Variant> Syzygy<S> {
         }
         let v = self.store.probe_wdl_raw(pos)?;
         let res = alpha.max(v);
-        if full_window {
+        if keeps && full_window {
             self.wdl_cache_put(key, Some(res));
         }
         Some(res)
@@ -706,7 +753,7 @@ impl<S: Variant> Syzygy<S> {
         {
             (w, ProbeState::Normal)
         } else {
-            self.probe_non_compulsory(pos)?
+            self.probe_non_compulsory(pos, true)?
         };
         if wdl == Wdl::Draw {
             return Some((Wdl::Draw, 0, 0));
@@ -922,24 +969,45 @@ impl<S: Variant> Syzygy<S> {
             return None;
         }
         let board = Position::<S::DefaultKind>::of(pos);
-        match self.probe_wdl_cached(&board, board.key(), false)? {
+        let mut wdl = self.probe_wdl_cached(&board, board.key(), false);
+        if wdl.is_none() && S::FORMAT.one_king {
+            // A proof before version 4 can end at a capture that wins, whatever is missing.
+            wdl = self.probe_non_compulsory(&board, false).map(|(wdl, _)| wdl);
+        }
+        match wdl? {
             Wdl::Win => Some(Verdict::Win),
             Wdl::Loss => Some(Verdict::Loss),
             _ => Some(Verdict::Other),
         }
     }
 
-    /// The verdict that ends a proof's line (`chess::format::Verdicts`): whether the
-    /// side to move wins or loses, none for anything else.
-    pub fn decides<K: Kind>(&self, pos: &Position<K>) -> Option<bool> {
-        if pos.pieces() as usize > self.max_pieces() {
+    /// The verdict that ends a proof's line (`chess::format::Verdicts`), with the
+    /// tables that it takes: none but for a win or a loss.
+    pub fn decides<K: Kind>(&self, pos: &Position<K>) -> Option<Decided> {
+        let pieces = pos.pieces();
+        if pieces as usize > self.max_pieces() {
             return None;
         }
-        match self.probe_wdl_cached(pos, pos.key(), false)? {
-            Wdl::Win => Some(true),
-            Wdl::Loss => Some(false),
-            _ => None,
-        }
+        let win = match self.probe_wdl_cached(pos, pos.key(), false)? {
+            Wdl::Win => true,
+            Wdl::Loss => false,
+            _ => return None,
+        };
+        let unnamed = if S::MOVES_LOSE {
+            // Antichess's proofs name none.
+            self.whole
+        } else {
+            self.whole.min(UNNAMED)
+        };
+        let mut ends = Ends {
+            pieces: pieces.min(unnamed) as usize,
+            endings: Vec::new(),
+        };
+        let has = takes(pos, unnamed, &mut |ending| {
+            ends.name(ending);
+            self.has_material_key(ending)
+        });
+        has.then_some(Decided { win, ends })
     }
 
     /// Returns a DTZ-optimal winning move for `pos` when DTZ tables are loaded,

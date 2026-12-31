@@ -1,14 +1,16 @@
 //! The proof format of every game provari proves wins in (`FORMAT.md`), as
-//! the prover writes it from the search's proofs, in version 3, and reads it
-//! back, in version 2 too. `check` reads it with none of this code, and its
-//! notes say what a proof must hold to be valid.
+//! the prover writes it from the search's proofs, in version 3 or, where it
+//! has to name tables, 4, and reads it back, in version 2 too. `check` reads
+//! it with none of this code, and its notes say what a proof must hold to be
+//! valid.
 //!
 //! A file is a header line of JSON, then the attacker's moves in one zstd
 //! frame. The header holds the format's version under `provari`, the
 //! proof's `variant`, its `root` as a FEN, the `attacker` (`white` or
 //! `black`) where it is not the side to move, the piece limit for tablebase
-//! wins under `tablebases` (0 for none), the length in attacker moves under
-//! `moves`, and how many moves are written under `positions`. Each move is
+//! wins under `tablebases` (0 for none), in version 4 the endings with more
+//! pieces that they decide too under `endings`, the length in attacker moves
+//! under `moves`, and how many moves are written under `positions`. Each move is
 //! its index among the position's legal moves in the format's order (the
 //! checks first, each group by square number), as a little-endian base-128
 //! number in its shortest form.
@@ -34,6 +36,7 @@ use crate::board::Move;
 use crate::chess::position::{Kind, Position};
 use crate::chess::{Rules, packed};
 use crate::dfpn::Dfpn;
+use crate::tablebase::{ending_name, one_king_each, parse_ending};
 
 mod images;
 mod seen;
@@ -41,12 +44,18 @@ mod settled;
 mod walk;
 
 pub use settled::Walked;
-pub use walk::{Decides, Distances, Outline, Verdicts, Wins, outline, read, write, write_as};
+pub use walk::{
+    Decided, Decides, Distances, Ends, Outline, Verdicts, Wins, outline, read, write, write_as,
+};
 
-/// The format's version that proofs are written in.
+/// The format's version that proofs are written in, but for those that name
+/// endings, which only the next can.
 pub(crate) const VERSION: u8 = 3;
+const NAMED: u8 = 4;
 /// The versions that are read.
-const READ: [u8; 2] = [2, VERSION];
+const READ: [u8; 3] = [2, VERSION, NAMED];
+/// The most bytes of a header.
+const MOST_HEADER: usize = 1 << 16;
 /// The zstd level proofs are written at: smaller than the fast levels, and
 /// still quick. In WebAssembly, where every allocation shares one 4 GB memory
 /// with the search's tables and thread stacks, level 6 keeps zstd's workspace
@@ -67,12 +76,22 @@ pub struct Header {
     pub root: String,
     pub attacker: Color,
     /// The most pieces of a position whose tablebase verdict ends a line, 0
-    /// for none.
+    /// for none, but for those of `endings`.
     pub tablebases: usize,
+    /// The endings with more pieces whose verdicts do too, by their material
+    /// (`Position::material_key`): from version 4 on.
+    pub endings: Vec<u64>,
     /// The proof's length: the most attacker moves any line takes.
     pub moves: u32,
     /// The moves written.
     pub positions: u64,
+}
+
+impl Header {
+    /// Whether lines end at tablebase verdicts.
+    pub fn ends_at_tables(&self) -> bool {
+        self.tablebases > 0 || !self.endings.is_empty()
+    }
 }
 
 /// A proof in this format.
@@ -117,7 +136,7 @@ const VARIANTS: [&str; 6] = {
 pub fn decode(bytes: &[u8]) -> Result<(Header, Vec<u32>), String> {
     let end = bytes
         .iter()
-        .take(4096)
+        .take(MOST_HEADER)
         .position(|&byte| byte == b'\n')
         .ok_or("not a proof: no header line")?;
     let head: serde_json::Value =
@@ -126,12 +145,13 @@ pub fn decode(bytes: &[u8]) -> Result<(Header, Vec<u32>), String> {
         .into_iter()
         .find(|&read| head["provari"] == json!(read));
     let version = version.ok_or_else(|| {
-        let [oldest, newest] = READ;
-        format!("not a proof of version {oldest} or {newest}: {head}")
+        let [oldest, .., newest] = READ;
+        format!("not a proof of version {oldest} to {newest}: {head}")
     })?;
     let text = |key: &str| head[key].as_str().ok_or(format!("a bad {key}"));
     let number = |key: &str| head[key].as_u64().ok_or(format!("a bad {key}"));
     let variant = text("variant")?;
+    let tablebases = number("tablebases")? as usize;
     let header = Header {
         version,
         variant: VARIANTS
@@ -145,12 +165,33 @@ pub fn decode(bytes: &[u8]) -> Result<(Header, Vec<u32>), String> {
             Some(side) if side == "black" => Color::Black,
             Some(other) => return Err(format!("a bad attacker: {other}")),
         },
-        tablebases: number("tablebases")? as usize,
+        tablebases,
+        endings: match head.get("endings") {
+            None if version < NAMED => Vec::new(),
+            Some(names) if version >= NAMED && variant != "antichess" => {
+                endings(names, tablebases).ok_or("a bad endings")?
+            }
+            _ => return Err("a bad endings".into()),
+        },
         moves: u32::try_from(number("moves")?).map_err(|_| "a bad moves")?,
         positions: number("positions")?,
     };
     let indices = decode_moves(&bytes[end + 1..], header.positions)?;
     Ok((header, indices))
+}
+
+/// The endings that a header names, by their material: at least one, in alphabetical
+/// order, each with more pieces than its `tablebases`.
+fn endings(names: &serde_json::Value, tablebases: usize) -> Option<Vec<u64>> {
+    let names = names.as_array()?.iter();
+    let names: Vec<&str> = names.map(|name| name.as_str()).collect::<Option<_>>()?;
+    let endings = names.iter().map(|name| {
+        let (pieces, ending) = parse_ending(name)?;
+        let right = pieces as usize > tablebases && one_king_each(ending);
+        (right && ending_name(ending) == *name).then_some(ending)
+    });
+    let sorted = !names.is_empty() && names.is_sorted_by(|one, next| one < next);
+    endings.collect::<Option<_>>().filter(|_| sorted)
 }
 
 /// Decodes `positions` canonical base-128 move indices from a single zstd
@@ -302,8 +343,15 @@ fn encode_body(header: &Header, body: &[u8]) -> Result<Vec<u8>, String> {
     } else {
         format!(r#""attacker":{},"#, json!(header.attacker.to_string()))
     };
+    let endings = if header.version < NAMED {
+        String::new()
+    } else {
+        let mut names: Vec<_> = header.endings.iter().copied().map(ending_name).collect();
+        names.sort_unstable();
+        format!(r#""endings":{},"#, json!(names))
+    };
     let mut bytes = format!(
-        r#"{{"provari":{},"variant":{},"root":{},{named}"tablebases":{},"moves":{},"positions":{}}}"#,
+        r#"{{"provari":{},"variant":{},"root":{},{named}"tablebases":{},{endings}"moves":{},"positions":{}}}"#,
         header.version,
         json!(header.variant),
         json!(header.root),

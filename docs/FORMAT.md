@@ -1,10 +1,11 @@
 # The proof format
 
-Version 3, for every game provari proves wins in: chess, Chess960,
-Three-check, Crazyhouse, Antichess and Atomic, by Lichess's rules. Files in it
-end in `.pvr`. provari writes it from 0.10.0 on, and still reads and checks
-[version 2](#version-2), which earlier releases write. Version 1, Atomic's
-alone, is read no longer.
+Versions 3 and 4, for every game provari proves wins in: chess, Chess960,
+Three-check, Crazyhouse, Antichess and Atomic, by Lichess's rules. Files in them
+end in `.pvr`. provari writes version 3, from 0.10.0 on, and version 4 only for
+proofs that [name tablebases](#layout), which 0.10.0 cannot read. It still reads
+and checks [version 2](#version-2), which earlier releases write. Version 1,
+Atomic's alone, is read no longer.
 
 A proof shows that one side, the attacker, can force a win from its root:
 the side to move, unless the header names the other side.
@@ -32,14 +33,17 @@ Proofs follow Lichess's rules for their game, with these conditions:
   counts as 0.
 - **Repetition** needs no rule: a proof's lines [never repeat a
   position](#why-a-proof-is-a-forced-win).
-- **Tablebases**, in standard chess, Chess960, Atomic and Antichess: if the
-  header allows them (`tablebases > 0`), a position with at most that many
-  pieces, its counter at 0 (as after a capture or pawn move) and without
-  castling rights is decided by the game's Syzygy WDL tables (`.rtbw` for
-  chess/Chess960, `.atbw` for Atomic, `.gtbw`/`.stbw` for Antichess,
-  excluding Antichess positions that could reach Lichess's locked
-  bishop-and-pawn draw): a win for the attacker to move, or a loss for the
-  defender to move, ends the line as won. Any other value decides nothing.
+- **Tablebases**, in standard chess, Chess960, Atomic and Antichess: a
+  position that the header lets them decide, its counter at 0 (as after a
+  capture or pawn move) and without castling rights, is decided by the game's
+  Syzygy WDL tables (`.rtbw` for chess/Chess960, `.atbw` for Atomic,
+  `.gtbw`/`.stbw` for Antichess, excluding Antichess positions that could reach
+  Lichess's locked bishop-and-pawn draw): a win for the attacker to move, or a
+  loss for the defender to move, ends the line as won. Any other value decides
+  nothing. The header lets them decide the positions of at most `tablebases`
+  pieces. In version 4 it also does those of its `endings`, but only if every
+  legal capture leads to a position that it lets them decide, to the bare kings
+  or to an exploded king, as a verdict takes in what captures win.
 
 A line is won when the game ends in the attacker's win: by mate, in Atomic
 by the defender's king exploding, in Three-check by the third check, and in
@@ -78,9 +82,10 @@ with zstd's checksum, so that a damaged file shows as damaged):
 
 ```json
 {"provari":3,"variant":"atomic","root":"FEN","tablebases":5,"moves":28,"positions":2361}
+{"provari":4,"variant":"atomic","root":"FEN","tablebases":5,"endings":["KPPvKPP"],"moves":12,"positions":313}
 ```
 
-- `provari`: the format's version, 3.
+- `provari`: the format's version, 4 with `endings` and 3 without.
 - `variant`: `chess`, `chess960`, `3check`, `crazyhouse`, `antichess` or
   `atomic`.
 - `root`: the position proven, in FEN; its 50-move counter counts, its move
@@ -91,9 +96,16 @@ with zstd's checksum, so that a damaged file shows as damaged):
   starts with the defender's moves.
 - `tablebases`: the most pieces a tablebase verdict may have, 0 for none,
   and 0 in Three-check and Crazyhouse (`provari` writes the most pieces of a
-  position whose verdict ends a line, whatever tables it had, so 0 where
-  none does — including default mate mode without `--tablebase-wins`). A
-  checker without the tables up to that many pieces cannot check the proof.
+  position whose verdict ends a line, so 0 where none does — including default
+  mate mode without `--tablebase-wins`). A checker without the tables up to
+  that many pieces cannot check the proof.
+- `endings`: only in version 4, and never in Antichess: the endings with more
+  pieces whose tables the verdicts take, at least one, in alphabetical order. Each
+  has the name of its tables' files, such as `KRPvKP`, with the side first that has
+  more pieces, or else the better ones. A checker needs all of these tables.
+  `provari` names the endings of six pieces or more, and smaller ones where it had
+  only some of a size's tables. Then `tablebases` is the most pieces up to which it
+  had all, at most five.
 - `moves`: the proof's length, as the walk counts it: no line takes more
   attacker moves.
 - `positions`: the number of moves written.
@@ -210,6 +222,16 @@ and takes it again only up to the counter at which the position was met, even
 where the win holds further. Of several as short it takes the first recorded.
 Releases before 0.10.0 also rejected a proof whose
 walk repeats a position along a line.
+
+## Incomplete tablebases
+
+Up to 0.10.0 `provari` did not tell which tables a proof takes. One found with only
+some of the tables of up to `tablebases` pieces has a move wherever a table was
+missing, and none where one ends a line. So it passes with the tables of its search,
+but may fail with more. In versions 2 and 3 a table that a checker lacks therefore
+decides nothing, and if the proof fails after that, the checker cannot tell whether
+it is wrong. [Written again](USAGE.md#checking-proofs), such a proof names its
+tables.
 
 ## Checking
 
