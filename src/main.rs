@@ -23,7 +23,7 @@
 //! SECONDS` reports how a search goes that often, 0 for never, in JSON lines
 //! for `--json` and `bench`. Results report the budgets a search had. The
 //! strongest evaluation there is guides the search: a provability model
-//! (`--model FILE`), else varifish's network (`--network FILE`), else
+//! (`--model FILE`), else the game's network (`--network FILE`), else
 //! a hand-crafted one. Searches whose command line names none take the
 //! game's own, found by name in the working directory or next to the program
 //! (`with_defaults`, `defaults`), and `--guide` names the guide
@@ -335,7 +335,7 @@ Main options:
                            and varibases' distances (.dtw.vbt) for the last two
   --tablebase-wins         stop proofs at tablebase wins instead of mating
   --tablebase-playout M    DTZ mate playout: auto, 0 (off), or max pieces
-  --network FILE           the game's network from varifish, to guide the search
+  --network FILE           the game's network, to guide the search
   --shorten                after a win, looks for shorter ones in the budget
   --checkpoint PATH        saves progress on pause/timeout and resumes from it
   --checkpoint-every S     also saves a checkpoint every S seconds while running

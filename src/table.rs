@@ -281,6 +281,22 @@ impl Table {
         Some(Known::of(head, tail))
     }
 
+    /// The work behind a position's entry as `put` got it, 0 without one.
+    #[inline(always)]
+    pub fn work(&self, hash: u64, filtering: bool) -> u64 {
+        if !self.may_hold(hash, filtering) {
+            return 0;
+        }
+        let check = check(hash);
+        let slots = &self.cluster(hash).slots;
+        let tail = slots.iter().find_map(|slot| {
+            let (head, tail) = (slot.head.load(Relaxed), slot.tail.load(Relaxed));
+            let held = head as u32 ^ if self.shared { mix(tail) } else { 0 };
+            (held == check).then_some(tail)
+        });
+        tail.map_or(0, |tail| u64::from(work_of(tail)))
+    }
+
     /// Whether the table holds anything of a position for `left` attacker moves
     /// left or for a number whose key shares its cluster (`bounded`).
     #[inline(always)]

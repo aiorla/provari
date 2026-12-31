@@ -445,9 +445,9 @@ impl Searched for variant::Antichess {
 
 /// Proves a position: `{"variant", "fen", "attacker": "white" or "black",
 /// "seconds", "nodes", "memory_mb", "most": attacker moves, "progress":
-/// seconds, "shorten": true, "threads"}`, all but the FEN optional (the game
-/// Atomic, the attacker by default the side to move, one thread by
-/// default), guided by the strongest guide loaded for the game. With
+/// seconds, "estimate": true, "shorten": true, "threads"}`, all but the FEN
+/// optional (the game Atomic, the attacker by default the side to move, one
+/// thread by default), guided by the strongest guide loaded for the game. With
 /// `shorten`, after a win it looks for shorter ones within the same budget,
 /// handing the page the proofs of wins shorter as written (`provari.found`,
 /// `Handoff`): the first win's at once, so that a page can show it, and
@@ -458,7 +458,9 @@ impl Searched for variant::Antichess {
 /// with when the last shorter win came (`mate_ms`), the proof of the best
 /// win kept for `take_proof`, which may be shorter than the last handed; or
 /// with `{"error"}` alone for a request it refuses, such as one for more
-/// memory than the browser gives.
+/// memory than the browser gives. With `estimate`, the progress lines and the
+/// reply tell what the search still needs, as with `--estimate both`, or
+/// nothing in a game without estimates.
 ///
 /// # Safety
 ///
@@ -553,6 +555,9 @@ fn search<R: Searched>(
     if let Some(most) = most {
         search.set_most(most);
     }
+    if request["estimate"].as_bool().unwrap_or(false) {
+        search.keep_estimate(true);
+    }
     if let Some(every) = request["progress"].as_f64() {
         if !(0.0..=1e9).contains(&every) {
             return Err("bad progress".into());
@@ -637,6 +642,12 @@ fn search<R: Searched>(
     if found.is_none() && result.get("refuted").is_none() && !line.is_empty() {
         result["line"] = json!(line);
         result["open"] = json!(open);
+    }
+    // And what it still needed, where the page asked for that.
+    if found.is_none()
+        && let Some(estimate) = search.estimate()
+    {
+        result["estimate"] = estimate.json();
     }
     if let Some((first, first_ms, mate_ms, shortening)) = shortened {
         result["first_mate"] = json!(first);

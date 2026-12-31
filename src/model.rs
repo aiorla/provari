@@ -2,14 +2,14 @@
 //! gets proven, from features the search has when it expands the position.
 //! Logistic, with one set of weights for the attacker's positions and one for
 //! the defender's. It may also read the network's first layer, as the
-//! network's dense layers read it.
+//! network's dense layers read it, and bring dense layers of its own.
 
 use std::fs;
 use std::path::Path;
 
 use serde_json::Value;
 
-use crate::nnue::Transformed;
+use crate::nnue::{Taught, Transformed};
 
 /// The features, all from the attacker's side, roughly within -3..3.
 pub const NAMES: [&str; FEATURES] = [
@@ -30,6 +30,8 @@ pub const NAMES: [&str; FEATURES] = [
     "fifty",
 ];
 pub const FEATURES: usize = 15;
+/// The first of them, those that the network's value gives.
+pub const NETWORK_FEATURES: usize = 3;
 /// The network's first layer: the side to move's half, then the other's.
 pub const LAYER: usize = 1024;
 
@@ -39,6 +41,9 @@ pub struct Model {
     /// Whether the network grades the plain moves with this model: the
     /// file's `grade`, true unless it says false.
     grade: bool,
+    /// Dense layers that give the network's value, its features `net`,
+    /// `net_ahead` and `net_behind`, in place of the network's own.
+    taught: Option<Taught>,
 }
 
 struct Weights {
@@ -56,7 +61,10 @@ impl Model {
     /// "weights": [...], "layer": [...]}, "defender": {...}}`, with the
     /// features named and ordered as `NAMES`; `layer`, the weights on the
     /// network's first layer, is optional, and `"grade": false` leaves the
-    /// plain moves ungraded by the network, as the model was fitted.
+    /// plain moves ungraded by the network, as the model was fitted. So is
+    /// `"layers": {"stacks": [...], "weights": "..."}`, dense layers of the
+    /// model's own (`Taught`): for each raw stack the place of its layers, or
+    /// null, and all layers in base64.
     pub fn load(path: &Path) -> Result<Model, String> {
         let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Model::from_text(&text)
@@ -107,11 +115,28 @@ impl Model {
                     .map_err(|_| "model: wrong number of weights")?,
             })
         };
+        let layers = &model["layers"];
+        let taught = match (layers["stacks"].as_array(), layers["weights"].as_str()) {
+            (Some(places), Some(weights)) => {
+                let place = |place: &Value| Some(place.as_u64()? as u16);
+                let bytes = from_base64(weights).ok_or("model: layers that are not base64")?;
+                let taught = Taught::new(places.iter().map(place).collect(), &bytes);
+                Some(taught.map_err(|e| format!("model: {e}"))?)
+            }
+            _ if layers.is_null() => None,
+            _ => return Err("model: layers without their stacks or weights".into()),
+        };
         Ok(Model {
             attacker: weights("attacker")?,
             defender: weights("defender")?,
             grade: model["grade"].as_bool().unwrap_or(true),
+            taught,
         })
+    }
+
+    /// The dense layers that take the place of the network's own.
+    pub fn taught(&self) -> Option<&Taught> {
+        self.taught.as_ref()
     }
 
     /// Whether the network grades the plain moves with this model.
@@ -128,9 +153,10 @@ impl Model {
         }
     }
 
-    /// Whether the model reads the network's first layer.
+    /// Whether the model reads the network's first layer, by itself or with
+    /// its dense layers.
     pub fn reads_layer(&self) -> bool {
-        self.attacker.layer.is_some() || self.defender.layer.is_some()
+        self.attacker.layer.is_some() || self.defender.layer.is_some() || self.taught.is_some()
     }
 
     /// The contribution of the network's first layer for this side, or 0 if
@@ -184,6 +210,49 @@ impl Model {
     }
 }
 
+/// The bytes that `text` encodes in base64, with or without its padding.
+pub fn from_base64(text: &str) -> Option<Vec<u8>> {
+    let digits = text.trim_end_matches('=').as_bytes();
+    let mut bytes = Vec::with_capacity(digits.len() / 4 * 3 + 2);
+    for group in digits.chunks(4) {
+        let mut bits = 0;
+        for &digit in group {
+            let value = match digit {
+                b'A'..=b'Z' => digit - b'A',
+                b'a'..=b'z' => digit - b'a' + 26,
+                b'0'..=b'9' => digit - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            };
+            bits = bits << 6 | u32::from(value);
+        }
+        let whole = group.len() * 6 / 8;
+        bits <<= 6 * (4 - group.len());
+        bytes.extend_from_slice(&bits.to_be_bytes()[1..1 + whole]);
+    }
+    Some(bytes)
+}
+
+/// Bytes in base64, as a model's file holds its layers.
+pub fn to_base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let mut all = [0; 4];
+        all[1..=group.len()].copy_from_slice(group);
+        let bits = u32::from_be_bytes(all);
+        for digit in 0..4 {
+            text.push(if digit <= group.len() {
+                char::from(DIGITS[(bits >> (18 - 6 * digit) & 63) as usize])
+            } else {
+                '='
+            });
+        }
+    }
+    text
+}
+
 /// A dot product in eight lanes, which the compiler turns into vector
 /// instructions where a single running sum would stay serial: input i goes to
 /// lane i % 8, each lane adds its terms in order, then the lanes are added in
@@ -226,8 +295,24 @@ fn dot(weights: &[f32; LAYER], layer: &Transformed) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{LAYER, dot};
+    use super::{LAYER, dot, from_base64, to_base64};
     use crate::nnue::tests::Random;
+
+    /// RFC 4648's examples, every byte there and back, and what is none.
+    #[test]
+    fn reads_base64() {
+        for (text, bytes) in [
+            ("Zm9vYmFy", "foobar"),
+            ("Zm9vYmE=", "fooba"),
+            ("Zm9vYg==", "foob"),
+        ] {
+            assert_eq!(from_base64(text).as_deref(), Some(bytes.as_bytes()));
+            assert_eq!(to_base64(bytes.as_bytes()), text);
+        }
+        let all: Vec<u8> = (0..=255).rev().collect();
+        assert_eq!(from_base64(&to_base64(&all)), Some(all));
+        assert_eq!(from_base64("Zm9v\nYmFy"), None);
+    }
 
     /// The dot product over all 1024 terms.
     fn dense(weights: &[f32; LAYER], layer: &[u8; LAYER]) -> f32 {

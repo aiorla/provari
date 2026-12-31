@@ -31,14 +31,14 @@ non-winning lines, enforce DTZ distance/50-move bounds, and play out winning
 DTZ endgames into self-contained proofs (`"tablebases": 0`) that check without
 tablebases; `--tablebase-wins` lets proofs end at tablebase wins instead. Each
 game's search is guided by varifish's network for the game (Chess960's by
-chess's), and Atomic's by provari's model too, each taken by its name from the
-working directory or next to the program, where `fetch.sh` puts them (`fetch.sh
-[DIR [WHAT...]]` also accepts individual names: `atomic`, `atomic-model`,
-`chess`, `3check`, `crazyhouse`, `antichess`; `--network FILE` names another);
-`--guide hand` searches without. In Atomic and Antichess, `--tablebases` also
-takes [varibases' tables](#distance-tables) of the moves to a win. Building
-with `--features antichess` adds the `serve` command, which keeps one Antichess
-search ready for another program.
+chess's), but Atomic's by provari's own network and model, each taken by its
+name from the working directory or next to the program, where `fetch.sh` puts
+them (`fetch.sh [DIR [WHAT...]]` also accepts individual names: `atomic`,
+`atomic-model`, `chess`, `3check`, `crazyhouse`, `antichess`; `--network FILE`
+names another); `--guide hand` searches without. In Atomic and Antichess,
+`--tablebases` also takes [varibases' tables](#distance-tables) of the moves to
+a win. Building with `--features antichess` adds the `serve` command, which
+keeps one Antichess search ready for another program.
 
 In standard chess, a search without a bound on the moves does not use the
 network if the root has seven pieces or fewer. With a bound, and in
@@ -125,7 +125,7 @@ without `--progress`, `--trace` or `--estimate` a search keeps none.
 | `--estimate live\|final\|both` | none | Estimates [what the search still needs](#estimating-what-a-search-still-needs): as it goes, once it stops without a win, or both. |
 | `--json` | off | Prints the result, and the progress, as JSON. |
 | `--guide model\|network\|hand\|none` | the strongest available | What guides the search. |
-| `--model FILE`, `--network FILE` | the game's own, by name in the working directory or next to the program | Another model or network. A game's network is varifish's for it, from varifish's `networks` release. Atomic's model comes from provari's, and belongs to one network. `data/networks.txt` names each game's, and `fetch.sh` downloads them; a search without its own says where to download it and searches without it (with the hand-crafted guide in Atomic). |
+| `--model FILE`, `--network FILE` | the game's own, by name in the working directory or next to the program | Another model or network. Atomic's network and model belong together and come from provari's `networks` release. Another game's network is varifish's for it, from varifish's release. `data/networks.txt` names each game's, and `fetch.sh` downloads them; a search without its own says where to download it and searches without it (with the hand-crafted guide in Atomic). |
 | `--seed S` | 0 | Varies the search, deterministically. |
 
 ### Estimating what a search still needs
@@ -158,13 +158,18 @@ likelier to be refuted.
 In JSON, the result (`final`) or the lines of `--progress` (`live`) have an
 `estimate`: the nodes until a tenth, half and nine tenths of such searches have
 ended (`low`, `left` and `high`, null where that is past the `horizon`), and the
-chances that the search is `won` or `refuted` within the `horizon`'s nodes.
+chances that the search is `won` or `refuted` within the `horizon`'s nodes. `wins`
+holds the chance of a win by the time that the search has doubled its nodes once,
+twice and so on, the last one at the `horizon`.
 
 - **What it tells from**: how the root's numbers grow, how many of the larger
   positions the search has settled, what the guide thinks of the positions, and
   the pieces on the board. It compares them with thousands of searches, of hard
   positions with a win and of ordinary ones from games, equal and lost ones
   among them. A single search can take much less or much more.
+- **In openings** hardly anything tells the positions that will be won from the
+  others. So each gets about their average chance, and the start position of
+  Antichess about one in ten within 10 billion nodes, though it needs far more.
 - **When there is none**: early in a search, while it shortens a win, for the
   other games and for Atomic with `--most`, and where the game's own guide
   doesn't guide the search, as in standard chess with few pieces. A search
@@ -405,9 +410,11 @@ shows them. With `UCI_ShowCurrLine` it also sends the line in UCI notation
 ## Evaluating positions
 
 `provari eval [--variant V] NETWORK < FENS` reads a FEN a line and prints the
-network's evaluation of each for the side to move. Atomic's is three quarters
-of varifish's, in the units its search counts in. Antichess also accepts
-networks pruned for provari. Chess960 uses the chess network.
+network's evaluation of each for the side to move. Atomic takes varifish's
+network here and prints three quarters of its evaluation, the units its search
+counts in. Provari's own Atomic network isn't meant for this, since its dense
+layers are in its model. Antichess also accepts networks pruned for provari.
+Chess960 uses the chess network.
 
 ## Proof files
 
@@ -426,8 +433,8 @@ module proves every game; a page's worker loads one game (`load`'s `game`,
 Atomic by default) and the files the build gives it:
 
 ```sh
-web/build.sh --network atomic=data/atomic-73d9477660ed.nnue \
-    --model data/model-bebea4fb6095.json --tablebases DIR \
+web/build.sh --network atomic=data/network-99b8fbd20e7d.nnue \
+    --model data/model-8180db4a2e5a.json --tablebases DIR \
     --network chess=data/chess-36f9fbc7c134.nnue \
     --network chess960=data/chess-36f9fbc7c134.nnue \
     --network 3check=data/3check-ae396b7e8123.nnue \

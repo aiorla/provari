@@ -8,7 +8,9 @@
 //! won to win it, and a disproof number, how many must fail to refute it. The
 //! search always descends into the child that looks cheapest to settle, within
 //! thresholds that keep it depth-first, and uses the 1+ε trick against
-//! thrashing. The variant scores a position's children before the search
+//! thrashing. In Antichess the attacker's move is picked by what it has taken
+//! so far too, so that a line that only gets longer gives way to another move
+//! (`patience`). The variant scores a position's children before the search
 //! descends: which are settled at once, and the starting numbers of the
 //! others, as its rules and its guide judge them.
 //!
@@ -85,6 +87,7 @@ use self::chess::{Shared, State, Step};
 use self::estimate::Signs;
 use self::learned::Kind;
 pub use self::learned::Marks;
+use self::patience::{Spent, Tried};
 use crate::board::{Move, Position};
 use crate::chess::{Play, ProbeOutcome, Rules};
 use crate::model::FEATURES;
@@ -146,8 +149,8 @@ fn turn(nodes: u64, won_at: u64) -> (bool, u64) {
 const BUSY_BITS: u32 = 18;
 
 /// How much a child's deciding number grows, in percent of it and by at least
-/// 1, for each other thread searching below it (`crowd`): at 8 threads, 1
-/// proved 1.31 times as fast as 10.
+/// a whole one, for each other thread searching below it (`crowd`): at 8
+/// threads, 1 proved 1.31 times as fast as 10.
 const SPREAD: u64 = 1;
 
 /// Together: the nodes a thread searches after reading what the others found
@@ -166,6 +169,7 @@ mod fitted;
 pub(crate) mod guide;
 mod learned;
 pub(crate) mod network;
+mod patience;
 
 pub use atomic::Guide;
 pub use estimate::Estimate;
@@ -276,7 +280,11 @@ pub struct Sampler<P = Position> {
     pub min_pieces: usize,
     /// How many to keep of the attacker's positions, and of the defender's.
     pub keep: usize,
-    seen: [u64; 2],
+    /// Whether to take only positions that the search expands for the first
+    /// time, as far as its table still knows.
+    pub first_only: bool,
+    /// How many positions it chose from, the defender's and the attacker's.
+    pub seen: [u64; 2],
     rng: u64,
     pub kept: [Vec<(P, usize)>; 2],
 }
@@ -287,6 +295,7 @@ impl<P: Board> Sampler<P> {
             max_depth,
             min_pieces,
             keep,
+            first_only: false,
             seen: [0; 2],
             rng: seed | 1,
             kept: [Vec::new(), Vec::new()],
@@ -570,6 +579,11 @@ pub struct Dfpn<'a, V: Rules = variant::Atomic> {
     stop: Option<&'a AtomicBool>,
     /// The node budget, checked at every node so that it repeats exactly.
     limit: u64,
+    /// The node at which one of the attacker's moves on the line gives way to
+    /// the next best (`patience`).
+    turn_ends: u64,
+    /// Lists for `Tried`, kept from one position to the next.
+    spare: Vec<Vec<Tried>>,
     /// The proofs filled their memory, which stopped the search.
     full: bool,
     /// The proofs taken at which they drop their mates in one, if before they
@@ -728,6 +742,8 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             deadline: settings.deadline,
             stop: settings.stop,
             limit: settings.limit,
+            turn_ends: u64::MAX,
+            spare: Vec::new(),
             full: false,
             drop_mates_at: settings.drop_mates_at,
             progress: None,
@@ -1178,10 +1194,17 @@ impl<'a, V: Rules> Dfpn<'a, V> {
     /// so that the next `solve` starts afresh: between solves, when no other
     /// thread shares the store.
     pub fn clear(&mut self) {
+        self.clear_but_lessons();
+        let store = Arc::get_mut(&mut self.store).expect("no thread searches between solves");
+        store.cells.clear();
+    }
+
+    /// As `clear`, but the next `solve` still goes by what this one was taught
+    /// (`learned`), for a position related to the one before.
+    pub fn clear_but_lessons(&mut self) {
         let store = Arc::get_mut(&mut self.store).expect("no thread searches between solves");
         store.table.clear();
         store.proofs.clear();
-        store.cells.clear();
         *store.mates_kept.get_mut() = V::DROPS_SHORT;
         *store.full.get_mut() = false;
         *store.short_drops.get_mut() = 0;
@@ -1397,7 +1420,9 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             remaining,
             &mut children,
         );
-        if let Some(sampler) = &mut self.sampler {
+        if let Some(sampler) = &mut self.sampler
+            && (known.is_none() || !sampler.first_only)
+        {
             sampler.offer(pos, attacking, self.path.len());
         }
         if children.is_empty() {
@@ -1430,8 +1455,21 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             && !attacking
             && children.iter().any(|c| c.is_open() && c.weight > 1);
         let dual_and = V::DUAL_AND && !attacking && V::dual_and_active(self);
+        // What the attacker's move that led here has taken so far, and what
+        // each of the attacker's moves here has.
+        let timed = V::PATIENCE > 0 && !attacking;
+        let mut spent = if timed {
+            Spent::unpack(self.table().work(key, self.filtering))
+        } else {
+            Spent::default()
+        };
+        let mut tried = if V::PATIENCE > 0 && attacking {
+            self.spare.pop().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let (value, best) = loop {
-            let (value, best, second, summed, dual_target) = if dual_and {
+            let (mut value, mut best, mut second, summed, dual_target) = if dual_and {
                 if !self.together {
                     if V::WEIGHTED_DEFENCE && has_weights {
                         combine_and_dual::<true>(
@@ -1462,7 +1500,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                         floor,
                         disproof_limit,
                         V::EPSILON,
-                        |child, d| self.crowded(child, d),
+                        |child, d| self.crowded(child, attacking, d),
                     )
                 } else {
                     combine_and_dual::<false>(
@@ -1472,7 +1510,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                         floor,
                         disproof_limit,
                         V::EPSILON,
-                        |child, d| self.crowded(child, d),
+                        |child, d| self.crowded(child, attacking, d),
                     )
                 }
             } else if !self.together {
@@ -1485,15 +1523,28 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             } else {
                 let (v, b, s, st) = if V::WEIGHTED_DEFENCE && !attacking && has_weights {
                     combine::<true>(&children, attacking, depth, damp, floor, |child, d| {
-                        self.crowded(child, d)
+                        self.crowded(child, attacking, d)
                     })
                 } else {
                     combine::<false>(&children, attacking, depth, damp, floor, |child, d| {
-                        self.crowded(child, d)
+                        self.crowded(child, attacking, d)
                     })
                 };
                 (v, b, s, st, None)
             };
+            let still_open =
+                (1..INFINITY).contains(&value.numbers.proof) && value.numbers.disproof != 0;
+            if timed && still_open {
+                spent.highest = spent.highest.max(value.numbers.proof);
+            } else if V::PATIENCE > 0 && still_open {
+                if tried.is_empty() {
+                    tried.extend(children.iter().map(|child| {
+                        Tried::new(self.spent(child), child.value.numbers.proof, V::PATIENCE)
+                    }));
+                }
+                (best, second) = self.pick(&children, &tried);
+                value.numbers.proof = children[best].value.numbers.proof;
+            }
             let numbers = value.numbers;
             if depth == 0 {
                 self.root = (numbers.proof, numbers.disproof);
@@ -1502,6 +1553,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                 || numbers.disproof == 0
                 || numbers.proof >= proof_limit
                 || numbers.disproof >= disproof_limit
+                || self.nodes >= self.turn_ends
                 || self.stopped
             {
                 break (value, best);
@@ -1535,12 +1587,20 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                 self.path.pop();
                 self.open(pos, remaining, &mut children, step);
                 self.path.push(hash);
+                tried.clear();
                 continue;
             }
             let current = children[best].value.numbers;
+            let mut most = widen(second, V::EPSILON);
+            let turn_ends = self.turn_ends;
+            if V::PATIENCE > 0 && attacking {
+                let turn;
+                (most, turn) = tried[best].turn(most, V::PATIENCE);
+                self.turn_ends = turn_ends.min(self.nodes.saturating_add(turn));
+            }
             let (child_proof, child_disproof) = if attacking {
                 (
-                    proof_limit.min(widen(second, V::EPSILON)),
+                    proof_limit.min(most),
                     floored_damped_share(
                         disproof_limit,
                         numbers.disproof,
@@ -1606,6 +1666,15 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                 self.mid(&next, child_proof, child_disproof)
             };
             value.began = began;
+            if V::PATIENCE > 0 && attacking {
+                self.turn_ends = turn_ends;
+                let mut spent = self.spent(&children[best]);
+                spent.nodes = spent
+                    .nodes
+                    .max(tried[best].spent.nodes + self.nodes - before);
+                spent.highest = spent.highest.max(tried[best].spent.highest);
+                tried[best] = Tried::new(spent, value.numbers.proof, V::PATIENCE);
+            }
             if V::LEARNS {
                 let plain = opened.is_some_and(|first| best >= first);
                 let nodes = self.nodes - before;
@@ -1625,6 +1694,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             if self.together && !self.stopped && self.nodes - read >= REFRESH_AFTER {
                 read = self.nodes;
                 closed_child |= self.refresh(pos, &mut children);
+                tried.clear();
             }
             if V::WEIGHTED_DEFENCE && !attacking && has_weights && closed_child {
                 has_weights = normalize_open_weights(&mut children);
@@ -1694,13 +1764,55 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                 value
             };
             let began = if V::LEARNS { self.began(level) } else { 0 };
-            self.store(key, counter, Value { began, ..kept }, work);
+            if timed && self.together {
+                // Other threads may have added to it since.
+                let now = Spent::unpack(self.table().work(key, self.filtering));
+                spent.nodes = spent.nodes.max(now.nodes);
+                spent.highest = spent.highest.max(now.highest);
+            }
+            spent.nodes += work;
+            self.keep(key, counter, Value { began, ..kept }, spent);
         }
         if self.heavy < u64::MAX {
             self.follow(hash, self.nodes - start, value.numbers);
         }
+        if V::PATIENCE > 0 && attacking {
+            tried.clear();
+            self.spare.push(tried);
+        }
         self.buffers[level] = children;
         value
+    }
+
+    /// What an open child has taken so far (`patience`), with its parent last
+    /// on the line.
+    fn spent(&self, child: &Child) -> Spent {
+        if !child.is_open() || child.group {
+            return Spent::default();
+        }
+        let remaining = self.remaining(self.path.len());
+        let key = self.key(child.hash, remaining);
+        Spent::unpack(self.table().work(key, self.filtering))
+    }
+
+    /// The attacker's move to go on with (`patience`), of two alike the one that
+    /// seems better, and what the next best counts as.
+    fn pick(&self, children: &[Child], tried: &[Tried]) -> (usize, u32) {
+        let (mut best, mut score, mut first, mut second) = (0, 0, u32::MAX, u32::MAX);
+        for (index, (child, tried)) in children.iter().zip(tried).enumerate() {
+            let worth = if self.together {
+                self.crowded(child, true, tried.worth)
+            } else {
+                tried.worth
+            };
+            if worth < first || worth == first && child.score > score {
+                second = first;
+                (best, score, first) = (index, child.score, worth);
+            } else {
+                second = second.min(worth);
+            }
+        }
+        (best, second.min(INFINITY))
     }
 
     /// `mid` for the chosen child of a position on the part of the line that is
@@ -1780,14 +1892,17 @@ impl<'a, V: Rules> Dfpn<'a, V> {
     }
 
     /// Together: a child's deciding number as this thread sees it, grown for
-    /// each other thread searching below it (`crowd`). The plain moves'
-    /// group is never searched below, so none is.
-    fn crowded(&self, child: &Child, deciding: u32) -> u32 {
+    /// each other thread searching below it (`crowd`), by at least a whole one
+    /// where the attacker's choice counts in finer units
+    /// (`Rules::whole_proof`). The plain moves' group is never searched below,
+    /// so none is.
+    fn crowded(&self, child: &Child, attacking: bool, deciding: u32) -> u32 {
         if child.group {
             return deciding;
         }
+        let whole = if attacking { V::whole_proof(self) } else { 1 };
         let busy = self.store.busy[busy_slot(child.hash)].load(Relaxed);
-        crowd(deciding, busy)
+        crowd(deciding, whole, busy)
     }
 
     /// The depth of a child's position on the current line, if it repeats
@@ -1998,11 +2113,21 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         }
     }
 
-    /// Stores a value with the work that found it, which decides how long
-    /// the table keeps it. Out of line, with the table's `put` in it: the
-    /// other way round costs the search's loops more instructions.
-    #[inline(never)]
+    /// Stores a value with the work that found it (`keep`).
+    #[inline(always)]
     fn store(&mut self, hash: u64, counter: u32, value: Value, work: u64) {
+        let spent = Spent {
+            nodes: work,
+            highest: 0,
+        };
+        self.keep(hash, counter, value, spent);
+    }
+
+    /// Stores a value with what its position has taken so far, whose nodes
+    /// decide how long the table keeps it. Out of line, with the table's `put`
+    /// in it: the other way round costs the search's loops more instructions.
+    #[inline(never)]
+    fn keep(&mut self, hash: u64, counter: u32, value: Value, spent: Spent) {
         let known = if value.numbers.disproof != 0 {
             Known::Open {
                 proof: value.numbers.proof,
@@ -2024,6 +2149,10 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                     u32::from(!self.exact && counter > 0)
                 },
             }
+        };
+        let work = match V::PATIENCE {
+            0 => spent.nodes,
+            _ => spent.pack(),
         };
         self.filtering = self.table().put(hash, known, work, self.filtering);
         self.puts += usize::from(self.together);
@@ -2355,7 +2484,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                 children[level.best].value.numbers = numbers;
             }
             // An attacker's move weighs 1, as does every move of most games.
-            let (value, ..) = combine::<true>(
+            let (mut value, ..) = combine::<true>(
                 &children,
                 level.attacking,
                 depth as u32,
@@ -2363,6 +2492,12 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                 level.floor,
                 |_, deciding| deciding,
             );
+            // Picked by more than its number, a move may have a larger one than
+            // the others (`patience`).
+            let taken = children[level.best].value.numbers.proof;
+            if V::PATIENCE > 0 && level.attacking && taken < INFINITY {
+                value.numbers.proof = taken;
+            }
             below = Some(value.numbers);
         }
         below.map_or(self.root, |numbers| (numbers.proof, numbers.disproof))
@@ -2978,15 +3113,17 @@ fn combine<const WEIGHTED: bool>(
     )
 }
 
-/// A deciding number grown by `SPREAD` percent of it, and at least 1, for
-/// each of `busy` threads searching below its position, as Kaneko's virtual
-/// numbers count them (2010), and kept below infinity, which would read as
-/// settled. A settled position's stays as it is.
-fn crowd(deciding: u32, busy: u16) -> u32 {
+/// A deciding number grown by `SPREAD` percent of it, and by at least `whole`,
+/// a whole one in its units, for each of `busy` threads searching below its
+/// position, as Kaneko's virtual numbers count them (2010), and kept below
+/// infinity, which would read as settled. A settled position's stays as it is.
+fn crowd(deciding: u32, whole: u32, busy: u16) -> u32 {
     if busy == 0 || deciding == 0 || deciding >= INFINITY {
         return deciding;
     }
-    let each = (u64::from(deciding) * SPREAD).div_ceil(100).max(1);
+    let each = (u64::from(deciding) * SPREAD)
+        .div_ceil(100)
+        .max(u64::from(whole));
     let crowded = u64::from(deciding) + each * u64::from(busy);
     crowded.min(u64::from(INFINITY - 1)) as u32
 }
@@ -4284,16 +4421,21 @@ mod tests {
     /// thread is below, stays as it is.
     #[test]
     fn crowding_grows_a_busy_number() {
-        assert_eq!(crowd(40, 0), 40);
-        assert_eq!(crowd(40, 1), 41);
-        assert_eq!(crowd(40, 3), 43);
-        assert_eq!(crowd(1, 2), 3);
-        assert_eq!(crowd(250, 1), 253);
-        assert_eq!(crowd(250, 2), 256);
-        assert_eq!(crowd(0, 3), 0);
-        assert_eq!(crowd(INFINITY, 3), INFINITY);
-        assert_eq!(crowd(INFINITY - 1, 1), INFINITY - 1);
-        assert_eq!(crowd(INFINITY / 2, 100), INFINITY - 1);
+        assert_eq!(crowd(40, 1, 0), 40);
+        assert_eq!(crowd(40, 1, 1), 41);
+        assert_eq!(crowd(40, 1, 3), 43);
+        assert_eq!(crowd(1, 1, 2), 3);
+        assert_eq!(crowd(250, 1, 1), 253);
+        assert_eq!(crowd(250, 1, 2), 256);
+        assert_eq!(crowd(0, 1, 3), 0);
+        assert_eq!(crowd(INFINITY, 1, 3), INFINITY);
+        assert_eq!(crowd(INFINITY - 1, 1, 1), INFINITY - 1);
+        assert_eq!(crowd(INFINITY / 2, 1, 100), INFINITY - 1);
+        // In units 16 times finer, by at least a whole one.
+        assert_eq!(crowd(40, 16, 3), 88);
+        assert_eq!(crowd(1_600, 16, 1), 1_616);
+        assert_eq!(crowd(4_000, 16, 1), 4_040);
+        assert_eq!(crowd(0, 16, 3), 0);
     }
 
     /// Together, a child is chosen, and its parent numbered, by the
@@ -4325,7 +4467,7 @@ mod tests {
         let (value, best, second, _) =
             combine::<false>(&children, true, 0, 1, 1, |child, deciding| {
                 looked.push(deciding);
-                crowd(deciding, if child.hash == 10 { 2 } else { 0 })
+                crowd(deciding, 1, if child.hash == 10 { 2 } else { 0 })
             });
         assert_eq!((value.numbers.proof, value.numbers.disproof), (11, 13));
         assert_eq!((best, second), (1, 12));
@@ -4333,7 +4475,7 @@ mod tests {
         // Defending, the disproof numbers decide.
         let (value, best, second, _) =
             combine::<false>(&children, false, 0, 1, 1, |child, deciding| {
-                crowd(deciding, u16::from(child.hash == 30))
+                crowd(deciding, 1, u16::from(child.hash == 30))
             });
         assert_eq!((value.numbers.proof, value.numbers.disproof), (51, 2));
         assert_eq!((best, second), (2, 5));
@@ -4505,6 +4647,51 @@ mod tests {
         search.line_len = depth + 1;
     }
 
+    /// A small search beside another says the same of a position again, with
+    /// others looked at in between, and the other goes on as if alone.
+    #[test]
+    fn a_look_beside_a_search_starts_afresh() {
+        let [root, other, defending] = [
+            "r1b1kb1r/pp1p1qp1/2n1p3/1B3P1p/3PP3/2P5/PP4PP/R2QK2R w KQkq - 0 1",
+            "rnbqkbnr/ppp1pppp/3p4/8/8/5N2/PPPPPPPP/RNBQKB1R w KQkq - 0 2",
+            "rnbqkbnr/pppppppp/8/8/8/5N2/PPPPPPPP/RNBQKB1R b KQkq - 1 1",
+        ]
+        .map(|fen| from_fen(fen).unwrap().to_atomic());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let twice = |between: &mut dyn FnMut(&Dfpn)| {
+            let mut search = Dfpn::new(&root, None, Guide::Hand, deadline, split(4, 0));
+            let mut numbers = [None; 2];
+            for (limit, numbers) in [500, 1000].into_iter().zip(&mut numbers) {
+                search.set_limit(limit);
+                search.stopped = false;
+                assert_eq!(search.solve(&root), None);
+                *numbers = search.root_numbers;
+                between(&search);
+            }
+            (numbers, search.nodes)
+        };
+        let mut looks = Vec::new();
+        let beside = twice(&mut |search| {
+            let mut side = search.beside().unwrap();
+            for (pos, attacker) in
+                [&root, &other, &defending, &other, &root].map(|pos| (pos, shakmaty::Color::White))
+            {
+                side.clear();
+                side.set_attacker(attacker);
+                (side.nodes, side.record) = (0, true);
+                side.set_limit(256);
+                side.solve(pos);
+                let recorded = side.recorded.take().expect("the features");
+                looks.push((side.root_numbers, side.nodes, recorded));
+            }
+        });
+        assert_eq!(beside, twice(&mut |_| ()));
+        let (first, second) = looks.split_at(5);
+        assert_eq!(first, second);
+        assert_eq!((&first[0], &first[1]), (&first[4], &first[3]));
+        assert!(first.iter().all(|look| look.1 == 256));
+    }
+
     /// The root's numbers rebuilt from the line combine each position's other
     /// children with the numbers below, from the deepest position's child as
     /// it was chosen up, as `combine` does: the attacker's least proof number
@@ -4527,6 +4714,15 @@ mod tests {
         assert_eq!(search.root_now(), (7, 14));
         search.buffers[0][1] = open(7, INFINITY - 2);
         assert_eq!(search.root_now(), (7, INFINITY - 1));
+        // Antichess's attacker counts as the move it went on with, unless that
+        // one has failed.
+        let mut search =
+            Dfpn::<crate::variant::Antichess>::for_rules(shakmaty::Color::White, (16, 8), 1)
+                .unwrap();
+        descend(&mut search, true, (1, 1), vec![open(50, 9), open(7, 10)]);
+        assert_eq!(search.root_now(), (50, 19));
+        search.buffers[0][0] = open(INFINITY, 0);
+        assert_eq!(search.root_now(), (7, 10));
     }
 
     /// Against a king with few pieces, where the search damps its sums, the
@@ -4789,12 +4985,26 @@ mod tests {
                 "layer": weights(crate::model::LAYER, 2e-4),
             })
         };
-        let model = serde_json::json!({
+        let mut model = serde_json::json!({
             "features": crate::model::NAMES,
             "attacker": side(-0.5),
             "defender": side(0.5),
         });
-        let model = crate::model::Model::from_text(&model.to_string()).unwrap();
+        // The model alone, then with dense layers of its own.
+        for taught in [false, true] {
+            if taught {
+                let (stacks, weights) = crate::nnue::tests::taught();
+                let weights = crate::model::to_base64(&weights);
+                model["layers"] = serde_json::json!({"stacks": stacks, "weights": weights});
+            }
+            let model = crate::model::Model::from_text(&model.to_string()).unwrap();
+            assert_eq!(model.taught().is_some(), taught);
+            values_from_scratch(&model, network);
+        }
+    }
+
+    /// Searches five positions with a debug build's assertions.
+    fn values_from_scratch(model: &crate::model::Model, network: &crate::nnue::Network) {
         let mut nodes = 0;
         for fen in [
             "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -4807,7 +5017,7 @@ mod tests {
             let mut search = Dfpn::new(
                 &root,
                 None,
-                Guide::Model(&model, Some(network)),
+                Guide::Model(model, Some(network)),
                 Instant::now() + Duration::from_secs(600),
                 split(4, 0),
             );

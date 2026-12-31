@@ -10,11 +10,13 @@
 //! say. Chess engines correct their evaluations by the pawn structure, by each
 //! side's pieces and by the last moves in the same way.
 //!
-//! - *Antichess* has two cells for a position: one for the attacker's
-//!   placement and the defender's material, one for the reverse.
-//! - *Atomic* and *chess* have three: for the last two moves, for the last
+//! - *Antichess* has three cells for a position: for the attacker's
+//!   placement and the defender's material, for the reverse, and for the last
+//!   two moves.
+//! - *Atomic* and *chess* have three too: for the last two moves, for the last
 //!   move and what stands around the defender's king, and for the defender's
-//!   pieces.
+//!   pieces. Atomic has a fourth, for the last move and where the attacker's
+//!   pieces and pawns stand.
 //!
 //! In chess the first lessons mislead, so a search only learns at first and
 //! acts on it later (`Rules::LEARNS_AFTER`). It also makes no new position look
@@ -35,7 +37,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use super::{Child, Dfpn, Numbers, Value};
 use crate::board::Move;
 use crate::chess::Rules;
-use crate::chess::position::{Placement, Siege};
+use crate::chess::position::{Sides, Siege};
 use crate::table::{large, prefetch, zero};
 
 /// The cells are 2 to this many, 4 MB. After 60M nodes an Antichess search
@@ -43,8 +45,8 @@ use crate::table::{large, prefetch, zero};
 /// cells 56%. In searches of a million nodes the number makes no difference.
 const BITS: u32 = 20;
 
-/// The nodes a visit to a position takes, at least, to teach.
-const WORTH: u64 = 8;
+/// The same for a small search's (`Cells::few`).
+const FEW: u32 = 14;
 
 /// How far a settled position's balance counts as moved, in 1024ths of an
 /// octave: a factor of 2^20.
@@ -112,16 +114,28 @@ impl Marks for () {
     }
 }
 
-/// Antichess: each side's placement, Black's first, with the other's material.
-/// The move adds nothing to them there.
-impl Marks for [Placement; 2] {
-    type Places = [u32; 2];
-    const FIRST: i32 = 4;
+/// The place that a key mixed well finds a cell by.
+#[inline(always)]
+fn place(key: u64) -> u32 {
+    (key >> (64 - 8 - BITS)) as u32
+}
+
+/// The key of the last two moves, for a kind that is mixed already.
+#[inline(always)]
+fn moves(last: u64, before: u64, kind: u64) -> u64 {
+    last ^ before.rotate_left(16) ^ kind
+}
+
+/// Antichess: each side's placement, Black's first, with the other's material,
+/// and the last two moves.
+impl Marks for Sides {
+    type Places = [u32; 3];
+    const FIRST: i32 = 3;
 
     #[inline(always)]
-    fn places(&self, _: &Self, kind: Kind) -> [u32; 2] {
-        [0, 1].map(|side| {
-            let (own, other) = (&self[side], &self[1 - side]);
+    fn places(&self, before: &Sides, kind: Kind) -> [u32; 3] {
+        let [black, white] = [0, 1].map(|side| {
+            let (own, other) = (&self.placements[side], &self.placements[1 - side]);
             let which = (2 * kind as usize + side) as u64;
             let material = other
                 .material
@@ -129,39 +143,51 @@ impl Marks for [Placement; 2] {
                 .wrapping_mul(0x9E37_79B9_7F4A_7C15);
             let mixed =
                 (own.squares ^ material ^ material >> 32).wrapping_mul(0xD6E8_FEB8_6659_FD93);
-            (mixed >> (64 - 8 - BITS)) as u32
-        })
+            place(mixed)
+        });
+        let kind = (kind as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        [black, white, place(moves(self.last, before.last, kind))]
     }
 }
 
-/// Atomic: the last two moves, the last move with what stands around the
-/// defender's king, and the defender's pieces.
-impl Marks for Siege {
-    type Places = [u32; 3];
+/// Atomic and chess: the last two moves, the last move with what stands
+/// around the defender's king, the defender's pieces and, with a fourth cell,
+/// the last move with where the attacker stands.
+impl<const CELLS: usize> Marks for Siege<CELLS> {
+    type Places = [u32; CELLS];
     const FIRST: i32 = 2;
 
     #[inline(always)]
-    fn places(&self, before: &Siege, kind: Kind) -> [u32; 3] {
+    fn places(&self, before: &Siege<CELLS>, kind: Kind) -> [u32; CELLS] {
         // The keys are mixed already: this only keeps the kinds apart.
         let kind = (kind as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        [
-            self.last ^ before.last.rotate_left(16) ^ kind,
+        let keys = [
+            moves(self.last, before.last, kind),
             self.last ^ self.around ^ kind.rotate_left(21),
             self.pieces ^ kind.rotate_left(42),
-        ]
-        .map(|key| (key >> (64 - 8 - BITS)) as u32)
+            self.last.rotate_left(8) ^ self.army ^ kind.rotate_left(53),
+        ];
+        std::array::from_fn(|cell| place(keys[cell]))
     }
 }
 
 /// What the positions searched have taught. A cell holds the mean of its
 /// lessons in its low half, in 1024ths of an octave, how many they are in the
-/// next byte, and the last byte of the hash of what it is of above them.
-pub(super) struct Cells(Vec<AtomicU32>);
+/// next byte, and the last byte of the hash of what it is of above them. With
+/// them, the mask that a place's hash finds its cell by.
+pub(super) struct Cells(Vec<AtomicU32>, usize);
 
 impl Cells {
     /// The cells of a game that learns, all untaught, and none for another.
     pub(super) fn new(learns: bool) -> Result<Cells, TryReserveError> {
-        Ok(Cells(large(if learns { 1 << BITS } else { 0 })?))
+        let cells = large(if learns { 1 << BITS } else { 0 })?;
+        Ok(Cells(cells, (1 << BITS) - 1))
+    }
+
+    /// Few cells, for a search of a few hundred nodes, which take no time to
+    /// clear.
+    pub(super) fn few() -> Result<Cells, TryReserveError> {
+        Ok(Cells(large(1 << FEW)?, (1 << FEW) - 1))
     }
 
     pub(super) fn clear(&mut self) {
@@ -200,7 +226,7 @@ impl Cells {
     /// The cell of a place: the last byte of its hash tells it from the others
     /// that share the cell.
     fn at(&self, place: u32) -> &AtomicU32 {
-        &self.0[(place >> 8) as usize]
+        &self.0[(place >> 8) as usize & self.1]
     }
 
     /// The mean of what a place was taught, and how many lessons.
@@ -405,7 +431,7 @@ impl<R: Rules> Dfpn<'_, R> {
     /// for so many nodes, how far its balance has moved since it began.
     #[inline(always)]
     pub(super) fn learn(&mut self, level: usize, kind: Kind, nodes: u64, value: Value) {
-        if nodes >= WORTH && value.began != 0 && !self.stopped {
+        if nodes >= R::TEACHES_FROM && value.began != 0 && !self.stopped {
             self.teach(level, kind, value);
         }
     }
@@ -442,16 +468,16 @@ mod tests {
 
     use super::super::{Board as _, Child, Dfpn, Numbers, Value};
     use super::{
-        Cells, Kind, LAST, Lessons, MOST, Marks, SETTLED, USUAL, WORTH, began, log, number, start,
+        Cells, Kind, LAST, Lessons, MOST, Marks, SETTLED, USUAL, began, log, number, start,
     };
     use crate::board::{Move, from_fen};
     use crate::chess::position::Siege;
-    use crate::chess::position::{Anti, Placement, Position};
+    use crate::chess::position::{Anti, Position, Sides};
     use crate::chess::{Play as _, Rules, Take, parse_fen};
     use crate::variant;
 
     /// Antichess's marks, whose cells the tests of a cell's lessons teach.
-    type Sides = [Placement; 2];
+    const CELLS: i32 = <Sides as Marks>::CELLS;
     const FIRST: i32 = <Sides as Marks>::FIRST;
 
     /// Small numbers come back from their logarithms as they were, large
@@ -482,22 +508,24 @@ mod tests {
     }
 
     /// A cell goes towards what its lessons say, by less each time, and the
-    /// same lesson again and again brings two cells to say it together.
+    /// same lesson again and again brings a position's cells to say it
+    /// together.
     #[test]
     fn cells_learn_what_they_are_taught() {
         let cells = Cells::new(true).unwrap();
-        let (one, two) = (5 << 8 | 1, 9 << 8 | 7);
+        let places = [5 << 8 | 1, 9 << 8 | 7, 11 << 8 | 7];
+        let one = places[0];
         assert_eq!(cells.read(one), (0, 0));
         cells.teach::<Sides>(one, 8000);
-        assert_eq!(cells.read(one), (8000 / (2 * FIRST), 1));
+        assert_eq!(cells.read(one), (8000 / (CELLS * FIRST), 1));
         for _ in 0..200 {
-            let told = cells.read(one).0 + cells.read(two).0;
-            for place in [one, two] {
+            let told = cells.say::<Sides>(&places);
+            for place in places {
                 cells.teach::<Sides>(place, -6000 - told);
             }
         }
-        let told = cells.read(one).0 + cells.read(two).0;
-        assert!((told + 6000).abs() <= 2 * LAST, "{told}");
+        let told = cells.say::<Sides>(&places);
+        assert!((told + 6000).abs() <= CELLS * LAST, "{told}");
         assert_eq!(cells.read(one).1, LAST - FIRST);
         // What a cell holds is bounded.
         for _ in 0..1000 {
@@ -523,12 +551,14 @@ mod tests {
             assert_eq!(cells.read(held), (mean, left));
         }
         cells.teach::<Sides>(comes, -8000);
-        assert_eq!(cells.read(comes), (-8000 / (2 * FIRST), 1));
+        assert_eq!(cells.read(comes), (-8000 / (CELLS * FIRST), 1));
         assert_eq!(cells.read(held), (0, 0));
     }
 
     /// The proof and disproof number the children in the next tests start with.
     const GIVEN: (u32, u32) = (40, 60);
+    /// The nodes of a visit in them that just teaches.
+    const WORTH: u64 = <variant::Antichess as Rules>::TEACHES_FROM;
 
     /// The new children of the attacker's position `pos` after moves of this
     /// kind.
@@ -671,14 +701,51 @@ mod tests {
         }
     }
 
+    /// Antichess's cells: each side's placement with the other's material, and
+    /// the last two moves, wherever the rest stands. Each kind of move has cells
+    /// of its own.
+    #[test]
+    fn antichess_tells_its_positions_apart() {
+        let places = |board: &str, line: &str, kind| {
+            let root: <variant::Antichess as Rules>::Pos =
+                parse_fen(&format!("{board} w - - 0 1")).unwrap();
+            let mut pos = Position::<Anti>::of(&root);
+            let (mut before, mut sides) = (Sides::default(), pos.sides());
+            for uci in line.split(' ') {
+                let square = |at: &str| at.parse().unwrap();
+                let m = Move::normal(square(&uci[..2]), square(&uci[2..]));
+                (before, sides) = (sides, pos.sides_after(&sides, m));
+                pos = pos.play(m);
+            }
+            sides.places(&before, kind)
+        };
+        let board = "1n6/3p4/8/8/8/8/P6P/6N1";
+        let told = places(board, "a2a3 b8c6 g1h3", Kind::Attack);
+        let same = |board, line| {
+            let other = places(board, line, Kind::Attack);
+            [0, 1, 2].map(|cell| other[cell] == told[cell])
+        };
+        assert_eq!(same(board, "a2a4 b8c6 g1h3"), [true, false, true]);
+        assert_eq!(same(board, "a2a3 b8a6 g1h3"), [false, true, false]);
+        assert_eq!(same(board, "g1h3 b8c6 a2a3"), [true, true, false]);
+        // A move that takes is another one, and so is what is left.
+        let taken = "1n6/3p4/8/8/8/7p/P6P/6N1";
+        assert_eq!(same(taken, "a2a3 b8c6 g1h3"), [true, true, false]);
+        let kinds = [Kind::Defence, Kind::Attack, Kind::Plain];
+        let all = kinds.map(|kind| places(board, "a2a3 b8c6 g1h3", kind));
+        let all = all.concat().into_iter().collect::<HashSet<_>>();
+        assert_eq!(all.len(), 9);
+    }
+
     /// Atomic's cells: the last two moves, the last move with what stands
-    /// around the defender's king, and the defender's pieces, wherever the
-    /// rest stands. Each kind of move has cells of its own.
+    /// around the defender's king, the defender's pieces, and the last move
+    /// with where the attacker stands, wherever the rest stands. Each kind of
+    /// move has cells of its own.
     #[test]
     fn atomic_tells_its_positions_apart() {
         let places = |line: &str, kind| {
             let mut pos = from_fen("rn2k3/3p4/8/8/8/8/P6P/1N2K2R w - - 0 1").unwrap();
-            let (mut before, mut siege) = (Siege::default(), pos.siege(Color::Black));
+            let (mut before, mut siege) = (Siege::<4>::default(), pos.siege(Color::Black));
             for uci in line.split(' ') {
                 let square = |at: &str| at.parse().unwrap();
                 let m = Move::normal(square(&uci[..2]), square(&uci[2..]));
@@ -690,15 +757,15 @@ mod tests {
         let told = places("a2a3 b8c6 h2h3", Kind::Attack);
         let same = |line| {
             let other = places(line, Kind::Attack);
-            [0, 1, 2].map(|cell| other[cell] == told[cell])
+            [0, 1, 2, 3].map(|cell| other[cell] == told[cell])
         };
-        assert_eq!(same("a2a4 b8c6 h2h3"), [true, true, true]);
-        assert_eq!(same("a2a3 b8a6 h2h3"), [false, true, false]);
-        assert_eq!(same("a2a3 b8c6 h2h4"), [false, false, true]);
-        assert_eq!(same("a2a3 d7d5 h1g1 b8c6 h2h3"), [true, false, true]);
+        assert_eq!(same("a2a4 b8c6 h2h3"), [true, true, true, false]);
+        assert_eq!(same("a2a3 b8a6 h2h3"), [false, true, false, true]);
+        assert_eq!(same("a2a3 b8c6 h2h4"), [false, false, true, false]);
+        assert_eq!(same("a2a3 d7d5 h1g1 b8c6 h2h3"), [true, false, true, false]);
         let kinds = [Kind::Defence, Kind::Attack, Kind::Plain];
         let all = kinds.map(|kind| places("a2a3 b8c6 h2h3", kind)).concat();
-        assert_eq!(all.into_iter().collect::<HashSet<_>>().len(), 9);
+        assert_eq!(all.into_iter().collect::<HashSet<_>>().len(), 12);
     }
 
     /// A position that a search visits keeps the balance it began at, and has

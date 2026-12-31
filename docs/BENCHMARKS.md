@@ -207,7 +207,7 @@ Leave `--tablebase-wins` off in both.
 
 ## Atomic
 
-[high200](https://github.com/aiorla/provari/blob/v0.8.0/data/high200.jsonl)
+[high200](../data/high200.jsonl)
 contains 200 positions with White to move. Atomic-Stockfish evaluated each
 at +15 or higher after at least 100 million nodes without finding mate.
 The selection favours positions that were hard for the screening engine.
@@ -215,18 +215,18 @@ Some may overlap with positions used to tune provari.
 
 Each program searched each position once per limit on an Apple M2, with
 four workers, 1 GB per search and Syzygy tables through five pieces.
-On 12 December 2026, provari 0.8.0 used the tables for guidance and played
+On 31 December 2026, provari 0.12.0 used the tables for guidance and played
 every win to the end. Every proof passed `provari check` without tables. The
 other rows count mate claims from the original October 2026 engine runs.
 
 | Program | 1 s | 10 s | 60 s |
 |---|---:|---:|---:|
-| **provari 0.8.0** | **13** | **26** | **37** |
+| **provari 0.12.0** | **19** | **39** | **57** |
 | [varifish](https://github.com/aiorla/varifish) 0.1.0 | 5 | 8 | 15 |
 | Atomic-Stockfish (38255c52) | 4 | 8 | 14 |
 | Multi-Variant Stockfish (3851b9df) | 4 | 9 | 16 |
 
-To repeat provari's row, use the 0.8.0 network and model next to the
+To repeat provari's row, use the 0.12.0 network and model next to the
 program. Replace `DIR` with the folder containing the Atomic WDL and DTZ files.
 
 ```sh

@@ -948,7 +948,9 @@ fn written_proofs_are_valid() {
         for proof in [&written, &earlier] {
             let line = check_proof("proof", &proof.bytes, None);
             assert_eq!(line["valid"], true, "{line}");
-            assert_eq!(line["moves"], length, "{line}");
+            // The walk can find a shorter win than the search did.
+            assert!(proof.header.moves <= length, "{line}");
+            assert_eq!(line["moves"], proof.header.moves, "{line}");
             assert_eq!(line["won_positions"], proof.walked, "{line}");
         }
         common::check_longest_line(&search, &root, length, &written);

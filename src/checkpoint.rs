@@ -29,7 +29,7 @@ use crate::table::{LEAST_CLUSTERS, Table};
 
 /// Checkpoint wire schema version. Bump whenever serialized internals change, or what
 /// they mean.
-pub const SCHEMA: u64 = 7;
+pub const SCHEMA: u64 = 9;
 
 /// Fast streaming zstd compression level: skips zero/redundant bytes quickly
 /// with a small workspace (~2–4 MB) even for multi-gigabyte tables.

@@ -3,8 +3,8 @@
 # provari looks for each by its name in the working directory, then next to
 # the program; data/fetch.sh fetches them all. `--network` and `--model`
 # name others.
-atomic atomic-73d9477660ed.nnue 73d9477660ede7cd044db5db80c4bfed935c9933e8f188613e8afb5c2c7c1f84 https://github.com/aiorla/varifish/releases/download/networks/atomic-73d9477660ed.nnue
-atomic-model model-bebea4fb6095.json bebea4fb6095d4e421df1a6abc23072d9169c299329f225d1289d4c5fdbd88c8 https://github.com/aiorla/provari/releases/download/networks/model-bebea4fb6095.json
+atomic network-99b8fbd20e7d.nnue 99b8fbd20e7db15ff6c68a7253102407a66b78fef3998b2349f78e83ccdf679f https://github.com/aiorla/provari/releases/download/networks/network-99b8fbd20e7d.nnue
+atomic-model model-8180db4a2e5a.json 8180db4a2e5a09dee54fa544f4cd4665ba444797190bea74010a0c97df69afa6 https://github.com/aiorla/provari/releases/download/networks/model-8180db4a2e5a.json
 chess chess-36f9fbc7c134.nnue 36f9fbc7c134e5ab557ab187d80c688d64079380a2994bc875cd9733206df261 https://github.com/aiorla/varifish/releases/download/networks/chess-36f9fbc7c134.nnue
 3check 3check-ae396b7e8123.nnue ae396b7e8123fd3923ecf781ef5b58b368303f404d41a7e5bc278d9941129dd1 https://github.com/aiorla/varifish/releases/download/networks/3check-ae396b7e8123.nnue
 crazyhouse crazyhouse-b39a7a9b9831.nnue b39a7a9b9831241fda4df559e151a754779adfa4801e78b873ef50656fb7f3ab https://github.com/aiorla/varifish/releases/download/networks/crazyhouse-b39a7a9b9831.nnue

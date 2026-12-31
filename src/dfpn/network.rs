@@ -18,7 +18,7 @@ use super::{Child, Dfpn, Value};
 use crate::board::Move;
 use crate::chess::position::Position;
 use crate::chess::{Aid, Rules, Start, Started};
-use crate::nnue::{Accumulator, Evaluated, Network, RefreshCache, Transformed};
+use crate::nnue::{Accumulator, Evaluated, Network, RefreshCache, Taught, Transformed};
 use crate::proofs::Proof;
 use crate::table::{Zeroed, large};
 use crate::tablebase::{Refutation, Syzygy, wdl_wins};
@@ -277,31 +277,43 @@ impl<K: Evaluated> Frames<K> {
     }
 
     /// Looks up `(eval, extra)` by `key` in the shared cache, or computes and
-    /// caches it after materializing `line[level]` and `transformed`.
+    /// caches it after materializing `line[level]` and `transformed`. The
+    /// value comes from the network's dense layers, or from `taught` ones if
+    /// given, with whether the side to move defends.
     #[inline(always)]
     pub(super) fn value_with(
         &mut self,
         network: &Network<K::Net>,
+        taught: Option<(&Taught, bool)>,
         level: usize,
         pos: &Position<K>,
         key: u64,
         extra: impl FnOnce(&Transformed) -> u32,
     ) -> (i32, u32) {
+        let from_scratch = || match taught {
+            Some((taught, defends)) => taught.evaluate(network, pos, defends),
+            None => network.evaluate(pos),
+        };
         if key != 0
             && let Some(evals) = &self.evals
             && let Some((eval, extra_val)) = evals.get_with(key)
         {
             self.defer(level, pos);
-            debug_assert_eq!(eval, network.evaluate(pos));
+            debug_assert_eq!(eval, from_scratch());
             return (eval, extra_val);
         }
         self.ensure(network, level, pos);
         let frame = &self.line[level];
         let transformed = self.transformed.get_or_insert_with(Box::default);
         network.transform_at(frame, pos, transformed);
-        let value = network.output_at(transformed, frame, pos);
+        let value = match taught {
+            Some((taught, defends)) => {
+                taught.output_for(network, transformed, frame, pos.turn(), defends)
+            }
+            None => network.output_at(transformed, frame, pos),
+        };
         let extra_val = extra(transformed);
-        debug_assert_eq!(value, network.evaluate(pos));
+        debug_assert_eq!(value, from_scratch());
         debug_assert!(transformed.values == network.evaluate_layer(pos));
         if key != 0 {
             let evals = self.evals.get_or_insert_with(|| Arc::new(EvalCache::new()));
@@ -319,7 +331,8 @@ impl<K: Evaluated> Frames<K> {
         level: usize,
         pos: &Position<K>,
     ) -> i32 {
-        self.value_with(network, level, pos, pos.key(), |_| 0).0
+        self.value_with(network, None, level, pos, pos.key(), |_| 0)
+            .0
     }
 }
 

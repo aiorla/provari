@@ -20,7 +20,7 @@ const MAGNITUDE: f32 = 0.25;
 /// units all positions that the model is sure enough to win, up to 38% of the
 /// attacker's, started at that least number, and the search could not tell a
 /// good position from a much better one.
-const FINER: f32 = 16.0;
+pub(super) const FINER: f32 = 16.0;
 
 /// `x.round()`. WebAssembly has no instruction for it and calls a library
 /// function, slowly; there, `round_by_truncation`.

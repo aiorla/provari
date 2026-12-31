@@ -48,8 +48,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use shakmaty::{
-    Bitboard, CastlingMode, Chess, Color, EnPassantMode, FromSetup, KnownOutcome, Move, MoveList,
-    Outcome, Position, PositionError, Role, Setup, Square,
+    Bitboard, ByRole, CastlingMode, Chess, Color, EnPassantMode, FromSetup, KnownOutcome, Move,
+    MoveList, Outcome, Position, PositionError, Role, Setup, Square, attacks,
     fen::Fen,
     packed::PackedSetup,
     variant::{Antichess, Atomic, Crazyhouse, ThreeCheck, Variant},
@@ -884,6 +884,49 @@ fn after<P: Position + Clone>(pos: &P, m: Move) -> P {
     next
 }
 
+/// Whether the side to move has a legal step of its king onto an empty square: one
+/// that no piece attacks once the king has left. A check that leaves one is no mate,
+/// which spares the list of the replies to most checks.
+fn steps_away<P: Position>(pos: &P) -> bool {
+    let (board, side) = (pos.board(), pos.turn());
+    let Some(king) = board.king_of(side) else {
+        return false;
+    };
+    let occupied = board.occupied();
+    let left = occupied.without(king);
+    (attacks::king_attacks(king) & !occupied)
+        .into_iter()
+        .any(|to| pos.king_attackers(to, !side, left).is_empty())
+}
+
+/// Which of a position's moves may win at once, told before they are played: all but
+/// the quiet ones that give no check. A quiet move that gives one attacks the king
+/// from where it lands, or uncovers a line by leaving a square that the king sees
+/// along it. In Atomic it may also be a king that wards checks off by touching the
+/// other one, which sees that square too.
+fn may_win<P: Position>(pos: &P) -> impl Fn(Move) -> bool + use<P> {
+    let (board, side) = (pos.board(), pos.turn());
+    let king = board.king_of(!side);
+    // What the other side's king sees as a piece of each role, which is where such a
+    // piece attacks it from.
+    let sees = ByRole::new_with(|role: Role| {
+        king.map_or(Bitboard::FULL, |king| {
+            attacks::attacks(king, role.of(!side), board.occupied())
+        })
+    });
+    move |m| match m {
+        Move::Normal {
+            role,
+            from,
+            capture: None,
+            to,
+            promotion: None,
+        } => sees[role].contains(to) || sees.queen.contains(from),
+        Move::Put { role, to } => sees[role].contains(to),
+        _ => true,
+    }
+}
+
 /// A position's hash, word by word: quicker than the standard library's
 /// hasher, and a collision costs only time, as the tables compare whole
 /// positions.
@@ -1087,15 +1130,19 @@ impl<P: Position + Clone> Walker<'_, P> {
     }
 
     /// Whether the attacker's move just played, reaching `next`, won at
-    /// once. Only a check mates, and what a variant says of a position does
-    /// not wait for the count, so the replies of other positions are not
-    /// listed. An Antichess move never wins at once: the game is won by the
-    /// side to move, here the defender.
+    /// once. Only a check that the king cannot step away from mates, and what
+    /// a variant says of a position does not wait for the count, so the
+    /// replies of other positions are not listed. An Antichess move never
+    /// wins at once: the game is won by the side to move, here the defender.
     fn won_at_once(&self, next: &P, check: bool) -> bool {
         if self.antichess {
             return false;
         }
-        let moves = if check { next.legal_moves().len() } else { 1 };
+        let moves = if check && !steps_away(next) {
+            next.legal_moves().len()
+        } else {
+            1
+        };
         self.stands(next, moves) == Game::Won(self.attacker)
     }
 
@@ -1168,6 +1215,18 @@ impl<P: Position + Clone> Walker<'_, P> {
     /// A position with the attacker to move, with `budget` attacker moves to
     /// spend.
     fn attacks(&mut self, pos: &P, budget: u32) -> Result<Found, String> {
+        let counter = self.counter(pos);
+        let setup = uncounted(pos);
+        let place = place(if self.images { image(setup) } else { setup });
+        // The shortest win, and of those as short the one that holds furthest, in
+        // version 2 the first. A position with a win is open, and within the 50-move
+        // limit wherever the win may be taken, so neither is asked before.
+        let known = std::iter::successors(self.proven.get(&place), |proven| proven.more.as_deref())
+            .filter(|proven| u32::from(proven.up_to) >= counter && proven.length <= budget)
+            .min_by_key(|proven| (proven.length, self.images.then_some(Reverse(proven.holds))));
+        if let Some(proven) = known {
+            return Ok((proven.length, proven.holds.into()));
+        }
         let legal = pos.legal_moves();
         match self.stands(pos, legal.len()) {
             // Won even if this reply took the counter past the last one.
@@ -1175,19 +1234,8 @@ impl<P: Position + Clone> Walker<'_, P> {
             Game::Open => {}
             _ => return Err(format!("{}: the game ends before the win", show(pos))),
         }
-        let counter = self.counter(pos);
         if counter > LAST_COUNTER {
             return Err(format!("{}: past the 50-move limit", show(pos)));
-        }
-        let setup = uncounted(pos);
-        let place = place(if self.images { image(setup) } else { setup });
-        // The shortest win, and of those as short the one that holds furthest, in
-        // version 2 the first.
-        let known = std::iter::successors(self.proven.get(&place), |proven| proven.more.as_deref())
-            .filter(|proven| u32::from(proven.up_to) >= counter && proven.length <= budget)
-            .min_by_key(|proven| (proven.length, self.images.then_some(Reverse(proven.holds))));
-        if let Some(proven) = known {
-            return Ok((proven.length, proven.holds.into()));
         }
         if self.won.is_multiple_of(1024)
             && self
@@ -1199,7 +1247,7 @@ impl<P: Position + Clone> Walker<'_, P> {
         if self.won >= self.most as u64 {
             return Err(format!("cannot check: more than {} positions", self.most));
         }
-        let found = self.proves(pos, legal, budget)?;
+        let found = self.proves(pos, &legal, budget)?;
         self.won += 1;
         let (length, holds) = found;
         let proven = Proven {
@@ -1225,56 +1273,53 @@ impl<P: Position + Clone> Walker<'_, P> {
 
     /// An attacker position not proven before: settled where it can be,
     /// else by its move.
-    fn proves(&mut self, pos: &P, legal: MoveList, budget: u32) -> Result<Found, String> {
+    fn proves(&mut self, pos: &P, legal: &MoveList, budget: u32) -> Result<Found, String> {
         if self.verdict(pos)? == Some(Wdl::Win) {
             return Ok((0, 0));
         }
         if budget == 0 {
             return Err(format!("{}: its line has no move left", show(pos)));
         }
-        let mut moves = Vec::with_capacity(legal.len());
-        for m in legal {
-            let next = after(pos, m);
-            let check = next.is_check();
-            if self.won_at_once(&next, check) {
-                return Ok((1, LAST_COUNTER));
-            }
-            moves.push((next, number(m), check));
-        }
-        // The checks first, each group by square number, sorted by their
-        // places rather than moving the positions: each key holds the check
-        // (0 for one), the square number and the place.
-        // A square number takes 16 bits, a place 9.
+        // The checks first, each group by square number: each key holds the check
+        // (0 for one), the square number and the place in the list. A square number
+        // takes 16 bits, a place 9.
         let mut order = [0u32; 512];
-        let order = &mut order[..moves.len()];
-        for (at, (key, &(_, number, check))) in order.iter_mut().zip(&moves).enumerate() {
-            *key = u32::from(!check) << 25 | number << 9 | at as u32;
+        let order = &mut order[..legal.len()];
+        let may_win = may_win(pos);
+        for (at, (key, &m)) in order.iter_mut().zip(legal).enumerate() {
+            let mut check = false;
+            if !self.antichess && may_win(m) {
+                let next = after(pos, m);
+                check = next.is_check();
+                if self.won_at_once(&next, check) {
+                    return Ok((1, LAST_COUNTER));
+                }
+            }
+            *key = u32::from(!check) << 25 | number(m) << 9 | at as u32;
         }
         order.sort_unstable();
-        for &key in &*order {
-            let (next, _, check) = &moves[(key & 0x1ff) as usize];
-            if !check {
-                break;
-            }
-            if let Some((length, holds)) = self.wins_in_two(next)?
+        let reached = |key: u32| after(pos, legal[(key & 0x1ff) as usize]);
+        for &key in order.iter().take_while(|&&key| key >> 25 == 0) {
+            let next = reached(key);
+            if let Some((length, holds)) = self.wins_in_two(&next)?
                 && length <= budget
             {
-                return Ok((length, self.through(next, holds)));
+                return Ok((length, self.through(&next, holds)));
             }
         }
-        let next = if moves.len() == 1 {
-            moves.swap_remove(0).0
+        let next = if let [only] = *order {
+            reached(only)
         } else {
             let index = *self
                 .indices
                 .get(self.read)
                 .ok_or("the proof's moves run out")? as usize;
             self.read += 1;
-            let count = moves.len();
-            if index >= count {
+            let Some(&key) = order.get(index) else {
+                let count = order.len();
                 return Err(format!("{}: move {index} of {count}", show(pos)));
-            }
-            moves.swap_remove((order[index] & 0x1ff) as usize).0
+            };
+            reached(key)
         };
         let (length, holds) = self.defends(&next, budget - 1)?;
         Ok((1 + length, self.through(&next, holds)))
@@ -1283,7 +1328,9 @@ impl<P: Position + Clone> Walker<'_, P> {
     /// Whether a check, reaching `pos`, leaves the defender lost at once
     /// whatever it does: lost by the tables, or every defence reaching a
     /// tablebase win or a position where a move wins at once; and the
-    /// check's length then, with the counter up to which that holds.
+    /// check's length then, with the counter up to which that holds. Its lists of
+    /// moves stay out of the frames of the walk, which a long line stacks up.
+    #[inline(never)]
     fn wins_in_two(&self, pos: &P) -> Result<Option<Found>, String> {
         let replies = pos.legal_moves();
         if !self.open(pos, replies.len()) {
@@ -1304,8 +1351,10 @@ impl<P: Position + Clone> Walker<'_, P> {
             }
             // Captures first: most wins at once are, and they are quick to
             // tell, where a mate takes the replies.
-            let captures = answers.iter().filter(|m| m.is_capture());
-            let quiet = answers.iter().filter(|m| !m.is_capture());
+            let may_win = may_win(&next);
+            let answers = answers.iter().filter(|&&answer| may_win(answer));
+            let captures = answers.clone().filter(|m| m.is_capture());
+            let quiet = answers.filter(|m| !m.is_capture());
             let wins = captures.chain(quiet).any(|&answer| {
                 let last = after(&next, answer);
                 let check = last.is_check();
@@ -2032,6 +2081,78 @@ mod tests {
         assert!(!whole(&sixteen));
         let later = crazyhouse("4k3/8/8/8/8/8/8/4K3[PPPPPPPPPPPPPPPP] w - - 30 40");
         assert_eq!(uncounted(&sixteen), uncounted(&later));
+    }
+
+    /// What the walk leaves out can't win at once, along random games: each move that
+    /// gives check or wins is one that `may_win` tells, and a king `steps_away` just
+    /// where shakmaty lists such a step.
+    #[test]
+    fn no_win_at_once_is_left_out() {
+        use shakmaty::variant::{Atomic, Crazyhouse, ThreeCheck};
+        use shakmaty::{Move, Role};
+
+        /// Plays from `root`, and counts all moves, those told, and the checks that a
+        /// king's move gives.
+        fn along<P: Game>(root: &str) -> [usize; 3] {
+            let root: P = parse_fen(root).unwrap();
+            let mut state = 0x2545_F491_4F6C_DD1D_u64;
+            let mut seen = [0; 3];
+            for _ in 0..100 {
+                let mut pos = root.clone();
+                for _ in 0..80 {
+                    let legal = pos.legal_moves();
+                    if pos.outcome().is_known() || legal.is_empty() {
+                        break;
+                    }
+                    let may_win = super::may_win(&pos);
+                    for &m in &legal {
+                        let next = super::after(&pos, m);
+                        let replies = next.legal_moves();
+                        let stands = super::game(&next, replies.len());
+                        let (check, told) = (next.is_check(), may_win(m));
+                        let at = || format!("{m:?} in {}", super::show(&pos));
+                        let wins = check || stands == super::Game::Won(pos.turn());
+                        assert!(told || !wins, "{}", at());
+                        // After the third check shakmaty lists no reply.
+                        if next.variant_outcome().is_unknown() {
+                            let steps = replies.iter().any(|m| match m {
+                                Move::Normal { role, capture, .. } => {
+                                    *role == Role::King && capture.is_none()
+                                }
+                                _ => false,
+                            });
+                            assert_eq!(super::steps_away(&next), steps, "{}", at());
+                        }
+                        let met = [true, told, check && m.role() == Role::King];
+                        for (count, met) in seen.iter_mut().zip(met) {
+                            *count += usize::from(met);
+                        }
+                    }
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    pos.play_unchecked(legal[(state % legal.len() as u64) as usize]);
+                }
+            }
+            seen
+        }
+        let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let castling = "r3k2r/8/8/3pP3/8/8/8/R3K2R w KQkq d6 0 1";
+        // Kings that touch, which in Atomic wards off the checks of the pieces around.
+        let touching = "3r4/P1p5/8/3kK2q/2Q5/8/5P1p/3R4 w - - 0 1";
+        let checks = "r3k2r/8/8/3pP3/8/8/8/R3K2R w KQkq d6 3+3 0 1";
+        let pockets = "r3k2r/8/8/3pP3/8/8/8/R3K2R[QRBNPqrbnp] w KQkq d6 0 1";
+        for [moves, told, kings] in [
+            along::<Chess>(start),
+            along::<Chess>(castling),
+            along::<Atomic>(start),
+            along::<Atomic>(castling),
+            along::<Atomic>(touching),
+            along::<ThreeCheck>(checks),
+            along::<Crazyhouse>(pockets),
+        ] {
+            assert!(kings > 0 && moves > 3 * told / 2, "{kings} {told} {moves}");
+        }
     }
 
     /// Antichess's outcome read from the count of legal moves is shakmaty's,

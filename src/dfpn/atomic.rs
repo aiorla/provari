@@ -46,7 +46,8 @@ use shakmaty::{Color, variant::Atomic};
 
 use super::atomic_ab::{self, AbScratch, ProbeCache};
 use super::chess::dtz_playout_budget;
-use super::guide::{GuideStep, perturb_band, perturb_model_step, seed_unit};
+use super::guide::{FINER, GuideStep, perturb_band, perturb_model_step, seed_unit};
+use super::learned::Cells;
 use super::network::{EvalCache, Frames};
 use super::{Child, Dfpn, LAST, Numbers, Store, Value, before, lock, mated, proof_through};
 use crate::board::{Atom, Effect, Move, Position};
@@ -56,9 +57,9 @@ use crate::distances::{self, Settled, Tablebases, settle};
 use crate::model::{FEATURES, Model};
 use crate::moves::{self, Mover};
 use crate::nnue::{Accumulator, Network, Transformed};
-use crate::proofs::Proof;
+use crate::proofs::{Proof, Proofs};
 use crate::search::{Key, Status, status};
-use crate::table::Known;
+use crate::table::{Known, Table};
 use crate::tablebase::{Refutation, Tablebase, wdl_wins};
 use crate::variant;
 
@@ -457,7 +458,7 @@ impl Rules for variant::Atomic {
     type Pos = Atomic;
     type Board = Position;
     type Aid = Aids;
-    type Marks = Siege;
+    type Marks = Siege<4>;
     const NAME: &'static str = "atomic";
     const EPSILON: u32 = 8;
     const WEIGHTED_DEFENCE: bool = true;
@@ -466,20 +467,31 @@ impl Rules for variant::Atomic {
     const HISTORY: bool = true;
     const GROUP: Option<u32> = Some(QUIET);
     const SHORTCUT: bool = true;
+    // Every visit. A new position's first look at its moves is one, and with
+    // only the visits of 8 nodes and more long searches took 14% more nodes.
+    const TEACHES_FROM: u64 = 1;
 
     #[inline(always)]
-    fn marks(pos: &Position, attacker: Color) -> Siege {
+    fn marks(pos: &Position, attacker: Color) -> Siege<4> {
         pos.siege(!attacker)
     }
 
     #[inline(always)]
-    fn marks_after(pos: &Position, attacker: Color, before: Siege) -> impl Fn(Move) -> Siege {
+    fn marks_after(pos: &Position, attacker: Color, before: Siege<4>) -> impl Fn(Move) -> Siege<4> {
         pos.siege_after(!attacker, before)
     }
 
     #[inline(always)]
     fn dual_and_active(search: &Dfpn<'_, Self>) -> bool {
         search.var.aid.guide.network().is_some()
+    }
+
+    #[inline(always)]
+    fn whole_proof(search: &Dfpn<'_, Self>) -> u32 {
+        match search.var.aid.guide {
+            Guide::Model(..) => FINER as u32,
+            _ => 1,
+        }
     }
 
     #[inline(always)]
@@ -664,6 +676,24 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         )
     }
 
+    /// A small search beside this one, with the same guide, tables and
+    /// network evaluations, to look at many positions one after another with a
+    /// few hundred nodes each: its own memory is so small that forgetting a
+    /// position (`clear`) takes no time.
+    pub fn beside(&self) -> Result<Dfpn<'a>, TryReserveError> {
+        let shared = Shared {
+            // This search's, which clearing the other would empty.
+            probes: None,
+            ..Aids::shared(&self.var.aid)
+        };
+        let table = Table::with_clusters(1 << 10, false)?;
+        let proofs = Proofs::with_places(1 << 12, false)?;
+        let mut search = Dfpn::from_tables(self.attacker, shared, self.deadline, table, proofs, 1)?;
+        let store = Arc::get_mut(&mut search.store).expect("one thread has it");
+        store.cells = Cells::few()?;
+        Ok(search)
+    }
+
     /// As `try_new`, for `threads` threads that search together, sharing the
     /// table and the proofs: this search is one of them, and starts the
     /// others for each `solve`, each with a seed of its own.
@@ -787,17 +817,15 @@ impl<'a> Dfpn<'a, variant::Atomic> {
             Guide::Network(network) => (Some(self.var.aid.frames.value(network, level, pos)), 0.0),
             Guide::Model(model, Some(network)) => {
                 let key = pos.hash() ^ (u64::from(attacking) * 0x9E37_79B9_7F4A_7C15);
-                let (value, extra) =
-                    self.var
-                        .aid
-                        .frames
-                        .value_with(network, level, pos, key, |layer| {
-                            if model.reads_layer() {
-                                model.layer_score(attacking, layer).to_bits()
-                            } else {
-                                0
-                            }
-                        });
+                let taught = model.taught().map(|taught| (taught, !attacking));
+                let frames = &mut self.var.aid.frames;
+                let (value, extra) = frames.value_with(network, taught, level, pos, key, |layer| {
+                    if model.reads_layer() {
+                        model.layer_score(attacking, layer).to_bits()
+                    } else {
+                        0
+                    }
+                });
                 (Some(value), f32::from_bits(extra))
             }
             Guide::None | Guide::Hand | Guide::Model(_, None) => (None, 0.0),

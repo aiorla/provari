@@ -8,7 +8,10 @@
 //! back: a line has `id`, `fen` and optional `most` (100 by default), and may
 //! give `nodes` and `seconds` for its budget and `proof` for the file of its
 //! proof. Each search forgets what earlier searches learned unless `--share`
-//! keeps it until the proofs fill half their room. `--threads N` searches each
+//! keeps it until the proofs fill half their room. With `lessons` true a line's
+//! search keeps only what the ones before taught it, not their table and
+//! proofs: that pays where the position is related to the last one, such as
+//! another reply to the same move. `--threads N` searches each
 //! position with N threads sharing that memory. `--network FILE` guides the
 //! search by varifish's Antichess network or Fairy-Stockfish's, and
 //! `--tablebases DIR[:DIR]` opens varibases' tables of distances to a win
@@ -22,7 +25,7 @@ use serde_json::{Value, json};
 use provari::STACK;
 use provari::antichess::aid::Guide as Network;
 use provari::antichess::search::{
-    DEFAULT_MEMORY_MB, DEFAULT_MOST, Dfpn, limits, most, root, search_next,
+    DEFAULT_MEMORY_MB, DEFAULT_MOST, Dfpn, Keep, limits, most, root, search_next,
 };
 
 use super::Options;
@@ -182,8 +185,18 @@ fn answer(dfpn: &mut Dfpn, request: &Value, options: &Options) -> Result<Value, 
                 .ok_or_else(|| format!("seconds {raw} is not a number of seconds"))?,
         ),
     };
-    let (mut result, proof) =
-        search_next(dfpn, &pos, most, options.share, || limits(nodes, seconds));
+    let lessons = match &request["lessons"] {
+        Value::Null => false,
+        raw => raw
+            .as_bool()
+            .ok_or_else(|| format!("lessons {raw} is not true or false"))?,
+    };
+    let keep = match (options.share, lessons) {
+        (true, _) => Keep::All,
+        (false, true) => Keep::Lessons,
+        (false, false) => Keep::Nothing,
+    };
+    let (mut result, proof) = search_next(dfpn, &pos, most, keep, || limits(nodes, seconds));
     result["id"] = json!(id);
     if let (Some(path), Some(proof)) = (request["proof"].as_str(), &proof) {
         provari::chess::format::save(Path::new(path), &proof.bytes)?;

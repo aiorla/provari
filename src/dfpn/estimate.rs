@@ -252,7 +252,7 @@ impl Signs {
 }
 
 /// What a search still needs, as far as its signs tell (`Dfpn::estimate`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Estimate {
     /// The nodes until a tenth of the searches with such signs have ended,
     /// won or refuted, half of them, and nine tenths. None if that takes them
@@ -266,6 +266,10 @@ pub struct Estimate {
     /// refuted.
     pub won: f64,
     pub refuted: f64,
+    /// How likely it is won by the time that its nodes have doubled once,
+    /// twice and so on, the last time as far as the estimate looks: from
+    /// these a page tells how likely a win is within a time.
+    pub wins: Vec<f64>,
 }
 
 impl Estimate {
@@ -279,6 +283,7 @@ impl Estimate {
             "horizon": self.horizon,
             "won": round(self.won),
             "refuted": round(self.refuted),
+            "wins": self.wins.iter().map(|&chance| round(chance)).collect::<Vec<_>>(),
         })
     }
 }
@@ -339,6 +344,7 @@ impl Model {
         let ordinary = self.ordinary.chance(signs, size, 0);
         let (mut first, mut second) = (1.0 - ordinary, ordinary);
         let (mut won, mut refuted) = (0.0, 0.0);
+        let mut wins = Vec::new();
         let mut ahead = 0;
         while (ahead as f64) < doublings {
             let width = (doublings - ahead as f64).min(1.0);
@@ -350,6 +356,7 @@ impl Model {
             won -= first * (-known).exp_m1();
             won += ended * win / (win + lose);
             refuted += ended * lose / (win + lose);
+            wins.push(won);
             first *= (-known).exp();
             second -= ended;
             for (share, end) in &mut ends {
@@ -367,6 +374,7 @@ impl Model {
             horizon: left(doublings),
             won,
             refuted,
+            wins,
         }
     }
 }
@@ -495,6 +503,12 @@ mod tests {
         near(Some(estimate.horizon), HORIZON - n);
         assert!((estimate.won - (1.0 - n / HORIZON)).abs() < 1e-6);
         assert!(estimate.refuted < 1e-6);
+        // The nodes double 13 times and a bit until the horizon.
+        assert_eq!(estimate.wins.len(), 14);
+        for (won, doublings) in estimate.wins[..13].iter().zip(1..) {
+            assert!((won - (1.0 - 0.5f64.powi(doublings))).abs() < 1e-6);
+        }
+        assert_eq!(estimate.wins.last(), Some(&estimate.won));
         // Ordinary ones: a quarter go on after each, as many won as refuted.
         let estimate = steady(1.0 - none, none, 0.5, 0.5).estimate(&signs, nodes);
         near(estimate.left, n * (2f64.sqrt() - 1.0));
@@ -510,6 +524,7 @@ mod tests {
         assert_eq!(estimate.horizon, 3 * nodes);
         near(estimate.left, nodes as f64);
         assert_eq!(estimate.high, None);
+        assert_eq!(estimate.wins.len(), 2);
         assert!((estimate.won - 0.75).abs() < 1e-6);
     }
 
@@ -529,6 +544,8 @@ mod tests {
                     let end = |end: Option<u64>| end.unwrap_or(u64::MAX);
                     assert!(end(estimate.low) <= end(estimate.left), "{estimate:?}");
                     assert!(end(estimate.left) <= end(estimate.high), "{estimate:?}");
+                    assert!(estimate.wins.is_sorted(), "{estimate:?}");
+                    assert_eq!(estimate.wins.last(), Some(&won), "{estimate:?}");
                 }
             }
         }

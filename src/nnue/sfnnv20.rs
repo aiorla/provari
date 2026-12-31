@@ -654,6 +654,29 @@ impl Board {
         (pawns & self.white, pawns & !self.white)
     }
 
+    /// The squares that each square's piece threatens.
+    fn rows(&self) -> [u64; 64] {
+        let occupied = Bitboard(self.occupied());
+        let [_, pawns, knights, bishops, rooks, ..] = self.roles;
+        let lesser = pawns | knights | bishops | rooks;
+        std::array::from_fn(|square| self.row_with(square, occupied, lesser))
+    }
+
+    /// The rows of a side's threats and pawn pairs, given the squares that each
+    /// piece threatens.
+    fn threats(&self, side: usize, rows: &[u64; 64], out: &mut List) {
+        let orient = orientation(side, self.king(side));
+        for from in squares(self.occupied()) {
+            for to in squares(rows[from]) {
+                let (attacker, attacked) = (self.squares[from], self.squares[to]);
+                let row = threat(side, orient, attacker, from, to, attacked);
+                out.push_if(row, (row as usize) < THREATS);
+            }
+        }
+        let (white, black) = self.pawns();
+        pairs(side, orient, white | black, white, black, THREATS, out);
+    }
+
     /// The squares a square's piece threatens, using precomputed `occupied` and
     /// `lesser` (`pawn | knight | bishop | rook`) bitboards.
     #[inline(always)]
@@ -836,6 +859,129 @@ struct Stack {
     w1: Vec<i8>,
     b2: i32,
     w2: [i8; LAST],
+}
+
+impl Stack {
+    /// The dense layers' value of a first layer, in varifish's units.
+    #[inline(always)]
+    fn value(&self, transformed: &Transformed) -> i32 {
+        let mut sums = self.b0;
+        first_layer(&self.w0, transformed, &mut sums);
+        let total = later_layers(self, &sums);
+        // The layers count 128 * 64 * 2 to one, where the evaluation counts
+        // 600 * 16; then its sixteenths.
+        ((i64::from(total) * (600 * 16) / (128 * 64 * 2)) as i32) / 16
+    }
+}
+
+/// Dense layers that take the place of the network's own in Atomic's
+/// provability model: taught to foretell what a short search says of a
+/// position, on the network's first layer as it is. There are two for each of
+/// its layer stacks, the first for the attacker's positions, the second for
+/// the defender's.
+pub struct Taught {
+    stacks: Vec<Stack>,
+    /// For each raw stack the place of its layers, or none where the
+    /// network's own stay, as for positions too rare to teach any.
+    stored: [Option<u16>; 2 * STACKS],
+}
+
+impl Taught {
+    /// Reads the layers that a model's file holds: one after another in
+    /// `bytes`, each as a network's file has them, with their places by raw
+    /// stack.
+    pub fn new(stored: Vec<Option<u16>>, bytes: &[u8]) -> Result<Taught, String> {
+        let mut file = Reader::new(bytes);
+        let mut stacks = Vec::new();
+        while !file.is_empty() {
+            stacks.push(placed(read_stack(&mut file, INPUTS)?, INPUTS));
+        }
+        let stored: [Option<u16>; 2 * STACKS] = stored
+            .try_into()
+            .map_err(|_| "an unexpected number of layer stacks")?;
+        let missing = |&place: &u16| usize::from(place) >= stacks.len();
+        if stored.iter().flatten().any(missing) {
+            return Err("a layer stack that the file lacks".into());
+        }
+        Ok(Taught { stacks, stored })
+    }
+
+    /// Which of the raw stacks, two for each of the network's, a position with
+    /// `us` to move uses.
+    #[inline(always)]
+    pub fn stack(accumulator: &Accumulator, us: Color, defends: bool) -> usize {
+        2 * accumulator.board.stack(us as usize) + usize::from(defends)
+    }
+
+    /// The value of a position for its side to move, `us`, which attacks or
+    /// `defends`, in the units of Atomic's search. The layers were taught on
+    /// the first layer of `network`.
+    #[inline(always)]
+    pub fn output_for<K: Inputs>(
+        &self,
+        network: &Network<K>,
+        transformed: &Transformed,
+        accumulator: &Accumulator,
+        us: Color,
+        defends: bool,
+    ) -> i32 {
+        let stack = Taught::stack(accumulator, us, defends);
+        let value = match self.stored[stack] {
+            Some(place) => self.stacks[usize::from(place)].value(transformed),
+            None => network.value_of(stack / 2, transformed),
+        };
+        let (numerator, denominator) = Atom::UNITS;
+        (i64::from(value) * numerator / denominator) as i32
+    }
+
+    /// The same, computed from scratch.
+    pub fn evaluate<P: Evaluated>(
+        &self,
+        network: &Network<P::Net>,
+        pos: &Position<P>,
+        defends: bool,
+    ) -> i32 {
+        let mut accumulator = Accumulator::default();
+        network.refresh(pos, &mut accumulator);
+        let mut transformed = Transformed::default();
+        network.transform_at(&accumulator, pos, &mut transformed);
+        self.output_for(network, &transformed, &accumulator, pos.turn(), defends)
+    }
+}
+
+/// The rows of a first layer: the threats', the pawn pairs' and the pieces', in
+/// their order in a file, of `HALF` weights each.
+pub const ROWS: usize = THREATS + PAIRS + BLOCKS * BLOCK;
+
+/// The rows that each side's first layer sums for a position of Atomic, for a
+/// trainer, and the raw stack (`Taught::stack`) of its side to move as the
+/// attacker.
+pub fn inputs(pos: &Position<Atom>, rows: &mut [Vec<u32>; 2]) -> usize {
+    let board = Board::of(pos);
+    let threatened = board.rows();
+    for (side, rows) in rows.iter_mut().enumerate() {
+        let mut list = List::new();
+        board.threats(side, &threatened, &mut list);
+        let (king, block) = (board.king(side), board.block(side));
+        let start = (THREATS + PAIRS + block * BLOCK) as u32;
+        for square in squares(board.occupied()) {
+            let row = piece_square(side, king, square, board.squares[square]);
+            list.push_if(start + row, true);
+        }
+        rows.clear();
+        rows.extend_from_slice(list.as_slice());
+    }
+    2 * board.stack(pos.turn() as usize)
+}
+
+/// A side's first layer from its rows, for a trainer.
+pub fn sum_rows(weights: &[i8], biases: &[i16; HALF], rows: &[u32], out: &mut [i16; HALF]) {
+    assert!(
+        rows.iter()
+            .all(|&row| (row as usize) < weights.len() / HALF)
+    );
+    // SAFETY: every row lies inside `weights`.
+    unsafe { change_rows(weights, biases, out, &[], rows) }
 }
 
 impl<K: Inputs> Network<K> {
@@ -1089,13 +1235,7 @@ impl<K: Inputs> Network<K> {
     /// attacked squares, the threats and pairs summed, and the piece-square
     /// sums from the cache, if there is one.
     fn restart(&self, accumulator: &mut Accumulator, mut cache: Option<&mut RefreshCache>) {
-        let board = &accumulator.board;
-        let occupied = Bitboard(board.occupied());
-        let lesser =
-            board.roles[PAWN] | board.roles[KNIGHT] | board.roles[BISHOP] | board.roles[ROOK];
-        for square in 0..64 {
-            accumulator.rows[square] = accumulator.board.row_with(square, occupied, lesser);
-        }
+        accumulator.rows = accumulator.board.rows();
         for side in 0..2 {
             self.sum_threats(side, accumulator);
             self.restart_piece_squares(side, accumulator, cache.as_deref_mut());
@@ -1105,28 +1245,12 @@ impl<K: Inputs> Network<K> {
     /// A side's threats' and pairs' sums from scratch, from the rows of
     /// attacked squares.
     fn sum_threats(&self, side: usize, accumulator: &mut Accumulator) {
-        let board = &accumulator.board;
-        let orient = orientation(side, board.king(side));
         let mut rows = List::new();
-        for from in squares(board.occupied()) {
-            for to in squares(accumulator.rows[from]) {
-                let (attacker, attacked) = (board.squares[from], board.squares[to]);
-                let row = threat(side, orient, attacker, from, to, attacked);
-                rows.push_if(row, (row as usize) < THREATS);
-            }
-        }
-        let (white, black) = board.pawns();
-        pairs(
-            side,
-            orient,
-            white | black,
-            white,
-            black,
-            THREATS,
-            &mut rows,
-        );
-        // SAFETY: `threat()` and `pairs()` only push rows below
-        // `THREATS + PAIRS`, matching `self.threats.len()`.
+        accumulator
+            .board
+            .threats(side, &accumulator.rows, &mut rows);
+        // SAFETY: `threats` only pushes rows below `THREATS + PAIRS`,
+        // matching `self.threats.len()`.
         unsafe {
             change_rows(
                 &self.threats,
@@ -1284,13 +1408,7 @@ impl<K: Inputs> Network<K> {
     /// `output_of` in varifish's own units.
     #[inline(always)]
     fn value_of(&self, stack: usize, transformed: &Transformed) -> i32 {
-        let stack = &self.stacks[usize::from(self.stored[stack])];
-        let mut sums = stack.b0;
-        first_layer(&stack.w0, transformed, &mut sums);
-        let total = later_layers(stack, &sums);
-        // The layers count 128 * 64 * 2 to one, where the evaluation counts
-        // 600 * 16; then its sixteenths.
-        ((i64::from(total) * (600 * 16) / (128 * 64 * 2)) as i32) / 16
+        self.stacks[usize::from(self.stored[stack])].value(transformed)
     }
 
     /// The first layer as the dense layers read it, into `out`, with `us`
@@ -3356,6 +3474,91 @@ pub(crate) mod tests {
         let transformer = transformer_hash(HALF, if own { 0 } else { K::WORD });
         let vectors = own.then_some((vectors_hash::<K>(), K::VECTORS));
         file_with(transformer, K::STACKS, rows, vectors)
+    }
+
+    /// Taught layers as a model's file holds them, with the weights of the
+    /// test network's stacks: every third of the 192 for the attacker, and
+    /// for the defender the same ones in the opposite order. The last band of
+    /// pieces keeps the network's own.
+    pub(crate) fn taught() -> (Vec<Option<u16>>, Vec<u8>) {
+        let file = start_of::<Atom>();
+        let size = 4 + 4 * (FC0 + FC1 + 1) + FC0 * HALF + FC1 * 2 * FC0 + LAST;
+        let stacks = file[file.len() - STACKS / 3 * size..].chunks_exact(size);
+        let places = (0..2 * STACKS as u16).map(|raw| {
+            let kept = usize::from(raw) < 2 * STACKS / 8 * 7;
+            kept.then_some(raw / 6 * 2 + raw % 2)
+        });
+        let pairs = stacks.clone().zip(stacks.rev());
+        let bytes = pairs.flat_map(|(attacker, defender)| [attacker, defender].concat());
+        (places.collect(), bytes.collect())
+    }
+
+    /// A trainer sums a position's rows to what the network's first layer has,
+    /// and finds the position's stack.
+    #[test]
+    fn a_trainers_rows_are_the_networks() {
+        let network = network();
+        let weights = [&network.threats[..], &network.piece_squares[..]].concat();
+        assert_eq!(weights.len(), ROWS * HALF);
+        let mut rows = [Vec::new(), Vec::new()];
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/1P4pp/8/2pP4/8/8/p5PP/R3K2R b KQkq - 0 1",
+            "8/1p4pp/2pk4/8/P6P/7B/1PP5/6K1 w - - 1 20",
+        ] {
+            let pos: Position = from_fen(fen).unwrap();
+            let mut accumulator = Accumulator::default();
+            network.refresh(&pos, &mut accumulator);
+            let raw = inputs(&pos, &mut rows);
+            assert_eq!(raw, Taught::stack(&accumulator, pos.turn(), false));
+            for side in 0..2 {
+                let mut sums = [0; HALF];
+                sum_rows(&weights, &network.biases, &rows[side], &mut sums);
+                for (n, sum) in sums.into_iter().enumerate() {
+                    let own = accumulator.threats[side][n]
+                        .wrapping_add(accumulator.piece_squares[side][n]);
+                    assert_eq!(sum, own, "{fen}");
+                }
+            }
+        }
+    }
+
+    /// Taught layers have a stack for the side to move that attacks and one
+    /// for the side that defends, leave the others to the network, and are
+    /// read whole or not at all.
+    #[test]
+    fn taught_layers_tell_who_attacks() {
+        let (places, bytes) = taught();
+        let network = network();
+        let layers = Taught::new(places.clone(), &bytes).unwrap();
+        assert!(layers.stacks[1].w0 == layers.stacks[126].w0);
+        let mut own = 0;
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/1P4pp/8/2pP4/8/8/p5PP/R3K2R b KQkq - 0 1",
+            "8/1p4pp/2pk4/8/P6P/7B/1PP5/6K1 w - - 1 20",
+        ] {
+            let pos: Position = from_fen(fen).unwrap();
+            let mut accumulator = Accumulator::default();
+            network.refresh(&pos, &mut accumulator);
+            let mut transformed = Transformed::default();
+            network.transform_at(&accumulator, &pos, &mut transformed);
+            for defends in [false, true] {
+                let stack = Taught::stack(&accumulator, pos.turn(), defends);
+                let value = match places[stack] {
+                    Some(place) => layers.stacks[usize::from(place)].value(&transformed) * 3 / 4,
+                    None => {
+                        own += 1;
+                        network.evaluate(&pos)
+                    }
+                };
+                assert_eq!(layers.evaluate(network, &pos, defends), value, "{fen}");
+            }
+        }
+        assert_eq!(own, 2);
+        assert!(Taught::new(places.clone(), &bytes[..bytes.len() - 1]).is_err());
+        assert!(Taught::new(places.clone(), &bytes[..bytes.len() / 2]).is_err());
+        assert!(Taught::new(places[1..].to_vec(), &bytes).is_err());
     }
 
     /// The test network, read once.

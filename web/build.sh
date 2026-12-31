@@ -9,10 +9,11 @@
 # 5-piece ones take 0.4 GB), and varifish's network for each other game
 # given. Into web/dist, or into the directory given.
 #
-# --network GAME=FILE gives a game's network: varifish's for `atomic`,
-# `chess`, `3check`, `crazyhouse` or `antichess`, as its releases carry it,
-# and chess's for `chess960`; --model FILE gives Atomic's provability model,
-# fitted to its network. A game without a network is searched without one.
+# --network GAME=FILE gives a game's network: provari's own for `atomic`, or
+# varifish's for `chess`, `3check`, `crazyhouse` or `antichess`, as its
+# releases carry it, and chess's for `chess960`; --model FILE gives Atomic's
+# provability model, which belongs to its network. A game without a network is
+# searched without one.
 #
 # With --share DIR, a folder served beside the one built (another engine's
 # build, as varifish's for a game), a file whose bytes that folder already

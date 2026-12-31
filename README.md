@@ -25,13 +25,13 @@ verified bound N in White moves.
 | Challenge, 300 s per search | varibases | **26 / 28** | **23 / 28** | **25 / 28** |
 | | Syzygy | 22 / 28 | 13 / 28 | 22 / 28 |
 
-Earlier comparisons used provari 0.8.0 in Atomic and December 2026
-development builds in standard chess and Antichess.
+The comparisons with other programs used provari 0.12.0 in Atomic and
+December 2026 development builds in standard chess and Antichess.
 
 | Variant | Suite | Time per position | provari proofs | Best rival tested |
 | --- | --- | ---: | ---: | --- |
 | Standard chess | [matetrack #10+](docs/BENCHMARKS.md#standard-chess) | 10 s | **2,407 / 2,472** | 2,162 verified mate bounds · The Huntsman 1 |
-| Atomic | [high200](docs/BENCHMARKS.md#atomic) | 60 s | **37 / 200** | 16 mate claims · Multi-Variant Stockfish |
+| Atomic | [high200](docs/BENCHMARKS.md#atomic) | 60 s | **57 / 200** | 16 mate claims · Multi-Variant Stockfish |
 | Antichess | [antichess-e3-v1](docs/BENCHMARKS.md#antichess-v1) | 10 min | **68 / 100** | 53 win claims · [varifish] |
 
 Each search used one thread. These Atomic and Antichess runs used Syzygy
@@ -45,7 +45,7 @@ came from tablebase scores. [Full results and settings](docs/BENCHMARKS.md)
 
 ## Usage
 
-In [this Atomic position][example], a **903-byte proof** shows that
+In [this Atomic position][example], a **590-byte proof** shows that
 **1. dxe5** wins within **11 moves**. After finding a win, `--shorten`
 uses the remaining search budget to look for a shorter one.
 
@@ -97,8 +97,9 @@ With [Rust](https://rustup.rs), run `cargo build --release` and
   The Stockfish developers).
 - Standard chess and Chess960 use Stockfish’s NNUE, trained on
   [Leela Chess Zero data][lc0] under the [ODbL].
-- Atomic uses varifish’s network, trained on self-play data labelled by
-  networks derived from Belzedar’s `atomic_run3b_e202_l05`.
+- Atomic’s network is varifish’s, taught further on positions from provari’s
+  own searches. varifish trained it on self-play data labelled by networks
+  derived from Belzedar’s `atomic_run3b_e202_l05`.
 - The other varifish networks use games played and scored by [Fairy-Stockfish]
   with networks by nishibuya (Three-check), Belzedar (Crazyhouse) and
   Fabian Fichter (Antichess). Antichess also used varifish self-play.

@@ -10,6 +10,7 @@
 // proves, each proof passing both checkers, and a thread that traps must say
 // so to the page. A search that the page stops must reply at once, its
 // threads' workers closing, as each must once its search ends.
+// Searches that find no win must estimate the same of what they still need.
 // It reports the speeds, and checks that the worker gives a browser without
 // relaxed SIMD the plain build. The build runs in the worker, as a page runs
 // it, under Node (node.mjs).
@@ -212,6 +213,15 @@ const tables = join(dist, atomic.tables_folder || "tables");
 
 const moves = (proof) => zstdDecompressSync(proof.subarray(proof.indexOf(10) + 1));
 const same = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+/** Whether two estimates agree but for the last digits of the builds' logarithms, or there is neither. */
+const alike = (a, b) => {
+  if (a === undefined || b === undefined) return a === b;
+  const near = (x, y, off) => x === y || (x !== null && y !== null && Math.abs(x - y) <= off);
+  return ["low", "left", "high", "horizon"].every((key) => near(a[key], b[key], 1 + 1e-6 * b[key])) &&
+    near(a.won, b.won, 0.0011) && near(a.refuted, b.refuted, 0.0011) &&
+    a.wins.length === b.wins.length && a.wins.every((chance, i) => near(chance, b.wins[i], 0.0011));
+};
+const chance = (estimate) => estimate === undefined ? "none" : estimate.won;
 const scratch = mkdtempSync(join(tmpdir(), "provari-compare-"));
 // A build without tables is checked against native searches without them.
 const withTables = atomic.tables.length > 0 ? ["--tablebases", tables] : [];
@@ -241,15 +251,16 @@ const rates = [];
 const proven = [];
 for (const [i, fen] of positions.entries()) {
   // A search cut short gives the line it stopped on, which it keeps while it
-  // reports: here every 1,000 seconds, so never.
-  const ours = must(await request("prove", { request: { fen, nodes, memory_mb: memory, progress: 1000 } }));
+  // reports: here every 1,000 seconds, so never. And what it still needs.
+  const search = { fen, nodes, memory_mb: memory, progress: 1000, estimate: true };
+  const ours = must(await request("prove", { request: search }));
   const proof = ours.proof;
   if (ours.found) proven.push(fen);
   const nativeProof = join(scratch, `native-${i}.pvr`);
   const theirs = run("prove", fen, "--json", "--progress", "1000", "--nodes", String(nodes), "--memory", String(memory),
-    ...inputs, "--proofs", nativeProof);
+    "--estimate", "final", ...inputs, "--proofs", nativeProof);
   const agree = ours.found === theirs.found && ours.nodes === theirs.nodes && (ours.mate ?? null) === (theirs.mate ?? null) &&
-    same(ours.line ?? [], theirs.line ?? []);
+    same(ours.line ?? [], theirs.line ?? []) && alike(ours.estimate, theirs.estimate);
   let checks = "";
   if (proof) {
     const webProof = join(scratch, `web-${i}.pvr`);
@@ -271,7 +282,8 @@ for (const [i, fen] of positions.entries()) {
   ok &&= agree;
   rates.push(ours.ms / theirs.ms);
   console.log(`${i}: found ${ours.found}/${theirs.found}, nodes ${ours.nodes}/${theirs.nodes}, ` +
-    `mate ${ours.mate}/${theirs.mate}, ${ours.ms}/${theirs.ms} ms${checks}`);
+    `mate ${ours.mate}/${theirs.mate}, estimate ${chance(ours.estimate)}/${chance(theirs.estimate)}, ` +
+    `${ours.ms}/${theirs.ms} ms${checks}`);
 }
 // Searches limited to wins in at most so many attacker moves.
 for (const [fen, most] of [[positions[1], 13], [positions[1], 9], [positions[2], 20]]) {
@@ -599,11 +611,16 @@ for (const [game, fens] of Object.entries(GAMES)) {
   };
   const won = [];
   for (const [i, fen] of fens.entries()) {
-    const ours = must(await ask("prove", { request: { fen, nodes, memory_mb: memory, progress: 1000 } }));
+    // The page can ask for an estimate in any game. The program refuses it
+    // where there is none.
+    const search = { fen, nodes, memory_mb: memory, progress: 1000, estimate: true };
+    const ours = must(await ask("prove", { request: search }));
     const nativeProof = join(scratch, `native-${game}-${i}.pvr`);
-    const native = theirs(fen, "--progress", "1000", "--proofs", nativeProof);
+    const estimate = ["chess", "antichess"].includes(game) ? ["--estimate", "final"] : [];
+    const native = theirs(fen, "--progress", "1000", "--proofs", nativeProof, ...estimate);
     const agree = ours.found === native.found && ours.nodes === native.nodes &&
-      (ours.mate ?? null) === (native.mate ?? null) && same(ours.line ?? [], native.line ?? []);
+      (ours.mate ?? null) === (native.mate ?? null) && same(ours.line ?? [], native.line ?? []) &&
+      alike(ours.estimate, native.estimate);
     let checks = "";
     if (ours.proof) {
       won.push(fen);
@@ -636,7 +653,7 @@ for (const [game, fens] of Object.entries(GAMES)) {
     }
     ok &&= agree;
     console.log(`${game} ${i}: found ${ours.found}/${native.found}, nodes ${ours.nodes}/${native.nodes}, ` +
-      `mate ${ours.mate}/${native.mate}${checks}`);
+      `mate ${ours.mate}/${native.mate}, estimate ${chance(ours.estimate)}/${chance(native.estimate)}${checks}`);
   }
   if (won.length === 0) {
     ok = false;

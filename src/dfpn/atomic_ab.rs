@@ -406,7 +406,8 @@ fn ab_eval(
     computed: &mut usize,
 ) -> i32 {
     let pos = scratch.pos[ply].expect("ab pos set");
-    let key = eval_cache_key_for(search, pos.hash(), pos.turn() == search.attacker);
+    let attacking = pos.turn() == search.attacker;
+    let key = eval_cache_key_for(search, pos.hash(), attacking);
     if let Some(val) = search.var.aid.frames.cached_value(key) {
         return val;
     }
@@ -421,7 +422,14 @@ fn ab_eval(
     }
     *computed = (*computed).max(ply);
     network.transform_at(&scratch.acc[ply], &pos, &mut scratch.transformed);
-    let val = network.output_at(&scratch.transformed, &scratch.acc[ply], &pos);
+    let (layer, frame) = (&scratch.transformed, &scratch.acc[ply]);
+    if let super::atomic::Guide::Model(model, _) = search.var.aid.guide
+        && let Some(taught) = model.taught()
+    {
+        // As the guide, whose values the cache holds.
+        return taught.output_for(network, layer, frame, pos.turn(), !attacking);
+    }
+    let val = network.output_at(layer, frame, &pos);
     debug_assert_eq!(val, network.evaluate(&pos));
     val
 }

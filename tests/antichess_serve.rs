@@ -1,6 +1,6 @@
 //! `provari serve --variant antichess` answers each request line with one line, and searches
-//! each position from nothing, or with `--share` from what earlier searches
-//! learned.
+//! each position from nothing, with `lessons` from what earlier searches taught
+//! it, or with `--share` from their table and proofs too.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -143,6 +143,30 @@ fn answers_each_search_from_nothing() {
     assert!(server.ask(&json!({"id": "black", "fen": black}).to_string())["error"].is_string());
     server.finish();
     std::fs::remove_dir_all(&dir).expect("the scratch directory goes");
+}
+
+#[test]
+fn keeps_what_earlier_searches_taught_for_a_request_that_asks_for_it() {
+    let mut server = Server::start();
+    let mut ask = |lessons: Value| {
+        server.ask(&json!({"id": "d6", "fen": D6, "most": 14, "lessons": lessons}).to_string())
+    };
+    let first = ask(Value::Null);
+    assert_eq!(first["found"], true);
+
+    // The proofs are gone, so the win has to be found again, but another way.
+    let taught = ask(json!(true));
+    assert_eq!(taught["found"], true);
+    assert_eq!(
+        (&first["lessons"], &taught["lessons"]),
+        (&Value::Null, &json!(true))
+    );
+    assert_ne!(taught["nodes"], first["nodes"]);
+    assert!(taught["nodes"].as_u64().expect("nodes") > 100);
+
+    assert_eq!(ask(json!(false))["nodes"], first["nodes"]);
+    assert!(ask(json!("yes"))["error"].is_string());
+    server.finish();
 }
 
 #[test]

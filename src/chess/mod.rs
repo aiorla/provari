@@ -467,6 +467,11 @@ pub trait Rules: Sized + 'static {
     /// The 1+ε trick's ε, as its inverse: a child may run until it is this
     /// share dearer than the second best (`dfpn::widen`).
     const EPSILON: u32 = 4;
+    /// The nodes that each unit of a proof number usually takes. An attacker's
+    /// move that has used more for each unit of its highest number counts as
+    /// harder, and gives way to the next best (`dfpn::patience`). 0 where nodes
+    /// don't count.
+    const PATIENCE: u64 = 0;
     /// Whether defender children may carry persistent multiplicative weights
     /// (`Child::weight`) from shallow refutation probes. Monomorphized away
     /// for variants that leave it `false`.
@@ -481,6 +486,13 @@ pub trait Rules: Sized + 'static {
     #[inline(always)]
     fn dual_and_active(_search: &Dfpn<'_, Self>) -> bool {
         Self::DUAL_AND
+    }
+
+    /// How much of a proof number a whole one is: more than 1 where the search
+    /// counts them in finer units.
+    #[inline(always)]
+    fn whole_proof(_search: &Dfpn<'_, Self>) -> u32 {
+        1
     }
 
     /// Loads cached persistent defence weights onto newly scored `children` at
@@ -576,6 +588,9 @@ pub trait Rules: Sized + 'static {
     type Marks: Marks;
     /// Whether the game's search learns.
     const LEARNS: bool = <Self::Marks as Marks>::CELLS > 0;
+    /// The nodes a visit to a position takes, at least, to teach a search
+    /// that learns.
+    const TEACHES_FROM: u64 = 8;
     /// The nodes after which a search acts on what it has learned. Until then
     /// it only learns.
     const LEARNS_AFTER: u64 = 0;
@@ -854,25 +869,26 @@ impl Rules for variant::Antichess {
     type Pos = shakmaty::variant::Antichess;
     type Board = position::Position<position::Anti>;
     type Aid = crate::antichess::aid::Aids;
-    type Marks = [position::Placement; 2];
+    type Marks = position::Sides;
     const NAME: &'static str = "antichess";
     const HISTORY: bool = true;
     const GROUP: Option<u32> = Some(QUIET);
     const EARLY_REFUTATION: bool = true;
     const LENDS: bool = true;
+    const PATIENCE: u64 = 64;
 
     #[inline(always)]
-    fn marks(pos: &Self::Board, _: Color) -> [position::Placement; 2] {
-        pos.placements()
+    fn marks(pos: &Self::Board, _: Color) -> position::Sides {
+        pos.sides()
     }
 
     #[inline(always)]
     fn marks_after(
         pos: &Self::Board,
         _: Color,
-        before: [position::Placement; 2],
-    ) -> impl Fn(Move) -> [position::Placement; 2] {
-        move |m| pos.placements_after(&before, m)
+        before: position::Sides,
+    ) -> impl Fn(Move) -> position::Sides {
+        move |m| pos.sides_after(&before, m)
     }
 
     #[inline(always)]

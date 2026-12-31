@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "provari"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "memmap2",
  "serde_json",

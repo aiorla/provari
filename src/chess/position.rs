@@ -225,10 +225,20 @@ pub struct Placement {
     pub material: u64,
 }
 
-/// How the defender stands, as far as the search tells its positions apart by
-/// it to learn (`dfpn::learned`): each part one key.
+/// What the search tells Antichess's positions apart by to learn
+/// (`dfpn::learned`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Siege {
+pub struct Sides {
+    /// Each side's placement, Black's first.
+    pub placements: [Placement; 2],
+    /// The move that led there, as a siege's.
+    pub last: u64,
+}
+
+/// How the defender stands, as far as the search tells its positions apart by
+/// it to learn (`dfpn::learned`), in so many cells: each part one key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Siege<const CELLS: usize = 3> {
     /// The move that led there: its piece, its square and whether it took one.
     /// 0 at a root.
     pub last: u64,
@@ -236,6 +246,8 @@ pub struct Siege {
     pub around: u64,
     /// The defender's pieces but its pawns.
     pub pieces: u64,
+    /// The attacker's pieces and pawns, where there is a fourth cell for them.
+    pub army: u64,
 }
 
 /// The part of a siege's keys of a piece, by its code, on a square.
@@ -244,6 +256,12 @@ fn part(code: u8, square: Square) -> u64 {
     let place = u64::from(code) << 6 | square as u64;
     let mixed = place.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     (mixed ^ mixed >> 32).wrapping_mul(0xD6E8_FEB8_6659_FD93)
+}
+
+/// The key of a move that brings a piece, by its code, to a square.
+#[inline(always)]
+fn arrival(code: u8, to: Square, takes: bool) -> u64 {
+    part(code | u8::from(takes) << 4, to).rotate_left(32)
 }
 
 /// The square of a king and those next to it.
@@ -2510,12 +2528,44 @@ impl<K: Kind> Position<K> {
         sides
     }
 
+    /// Each side's placement, the move that led here not known.
+    pub fn sides(&self) -> Sides {
+        Sides {
+            placements: self.placements(),
+            last: 0,
+        }
+    }
+
+    /// The same after a legal move that drops nothing.
+    #[inline(always)]
+    pub fn sides_after(&self, before: &Sides, m: Move) -> Sides {
+        let placed = match m.promotion() {
+            Some(role) => code(role.of(self.turn)),
+            None => self.squares[m.from() as usize],
+        };
+        let takes = self.occupied.contains(m.to()) || m.is_en_passant();
+        Sides {
+            placements: self.placements_after(&before.placements, m),
+            last: arrival(placed, m.to(), takes),
+        }
+    }
+
     /// How `defender` stands, the move that led here not known.
-    pub fn siege(&self, defender: Color) -> Siege {
+    pub fn siege<const CELLS: usize>(&self, defender: Color) -> Siege<CELLS> {
         Siege {
             last: 0,
             around: self.parts(self.occupied & next_to(self.king_of(defender))),
             pieces: self.parts(self.but_pawns(defender)),
+            army: self.parts(self.army::<CELLS>(defender)),
+        }
+    }
+
+    /// The attacker's pieces and pawns, where they have a cell.
+    fn army<const CELLS: usize>(&self, defender: Color) -> Bitboard {
+        if CELLS > 3 {
+            self.colors[side(!defender)]
+        } else {
+            Bitboard::EMPTY
         }
     }
 
@@ -2537,9 +2587,14 @@ impl<K: Kind> Position<K> {
     /// How `defender` stands after each legal move that leaves it its king,
     /// from how it stands now.
     #[inline(always)]
-    pub fn siege_after(&self, defender: Color, before: Siege) -> impl Fn(Move) -> Siege {
+    pub fn siege_after<const CELLS: usize>(
+        &self,
+        defender: Color,
+        before: Siege<CELLS>,
+    ) -> impl Fn(Move) -> Siege<CELLS> {
         let king = self.king_of(defender);
         let (near, own) = (next_to(king), self.but_pawns(defender));
+        let army = self.army::<CELLS>(defender);
         move |m| {
             let (from, to) = (m.from(), m.to());
             if !m.is_normal() || self.occupied.contains(to) || king == Some(from) {
@@ -2555,6 +2610,7 @@ impl<K: Kind> Position<K> {
                 last: arrives.rotate_left(32),
                 around: before.around ^ among(near, from, leaves) ^ among(near, to, arrives),
                 pieces: before.pieces ^ among(own, from, leaves ^ arrives),
+                army: before.army ^ among(army, from, leaves ^ arrives),
             }
         }
     }
@@ -2562,35 +2618,44 @@ impl<K: Kind> Position<K> {
     /// The same after a move that takes, castles, promotes or drops a piece, or
     /// of the king.
     #[inline(never)]
-    fn siege_after_other(&self, defender: Color, before: &Siege, m: Move) -> Siege {
+    fn siege_after_other<const CELLS: usize>(
+        &self,
+        defender: Color,
+        before: &Siege<CELLS>,
+        m: Move,
+    ) -> Siege<CELLS> {
         let king = self.king_of(defender);
         let (near, own) = (next_to(king), self.but_pawns(defender));
+        let attackers = self.army::<CELLS>(defender);
         let (to, dropped) = (m.to(), Self::dropped(m));
         let placed = match dropped.or(m.promotion()) {
             Some(role) => code(role.of(self.turn)),
             None => self.squares[m.from() as usize],
         };
-        let arrives = |takes| part(placed | u8::from(takes) << 4, to);
         if dropped.is_none() && Self::castles(m) {
             let siege = self.play(m).siege(defender);
             return Siege {
-                last: arrives(false).rotate_left(32),
+                last: arrival(placed, to, false),
                 ..siege
             };
         }
         let (emptied, takes) = K::emptied(self, m);
-        let (mut around, mut pieces) = (before.around, before.pieces);
-        for square in emptied & (near | own) {
+        let (mut around, mut pieces, mut army) = (before.around, before.pieces, before.army);
+        for square in emptied & (near | own | attackers) {
             let gone = part(self.squares[square as usize], square);
             around ^= if near.contains(square) { gone } else { 0 };
             pieces ^= if own.contains(square) { gone } else { 0 };
+            army ^= if attackers.contains(square) { gone } else { 0 };
         }
         // What takes a piece in Atomic is gone itself.
         if !(K::OWN_MOVES && takes) {
-            let stands = arrives(false);
+            let stands = part(placed, to);
             around ^= if near.contains(to) { stands } else { 0 };
             if self.turn == defender && placed & 7 != PAWN {
                 pieces ^= stands;
+            }
+            if CELLS > 3 && self.turn != defender {
+                army ^= stands;
             }
             if king == Some(m.from()) && dropped.is_none() {
                 let left = self.occupied & !emptied & !Bitboard::from_square(to);
@@ -2598,9 +2663,10 @@ impl<K: Kind> Position<K> {
             }
         }
         Siege {
-            last: arrives(takes).rotate_left(32),
+            last: arrival(placed, to, takes),
             around,
             pieces,
+            army,
         }
     }
 
@@ -3868,7 +3934,8 @@ pub(crate) mod tests {
                                 if K::ANTI || child.by(defender, Role::King).is_empty() {
                                     continue;
                                 }
-                                let siege = own.siege_after(defender, own.siege(defender))(short);
+                                let siege =
+                                    own.siege_after(defender, own.siege::<4>(defender))(short);
                                 let stands = Siege { last: 0, ..siege };
                                 assert_eq!(stands, child.siege(defender), "{at} {m:?}");
                             }

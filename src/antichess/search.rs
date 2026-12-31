@@ -164,6 +164,10 @@ impl Dfpn {
         self.search.clear();
     }
 
+    pub fn clear_but_lessons(&mut self) {
+        self.search.clear_but_lessons();
+    }
+
     /// The shortest proof kept of a position, by its key (`rules::key`), that
     /// holds at `counter` within `budget` White moves: none for a finished
     /// game or one the tables settled, which are not kept.
@@ -335,26 +339,40 @@ fn at_counter(pos: &Antichess, counter: u32) -> Result<Antichess, String> {
         .map_err(|error| format!("{}: {error}", rules::fen(pos)))
 }
 
-/// `search` of a position from nothing: what the search learned from earlier
-/// positions is forgotten first, so that no search depends on those before.
-/// With `share` it is kept instead, its proofs and table guiding this search
-/// too, until the proofs fill half their room. `limits` gives the search its
-/// budget once it starts.
+/// What `search_next` keeps of the searches before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    /// Nothing, so that no search depends on those before.
+    Nothing,
+    /// What they taught (`dfpn::learned`), for a position related to theirs.
+    Lessons,
+    /// Their table and proofs too, until the proofs fill half their room.
+    All,
+}
+
+/// `search` of a position after others. `limits` gives the search its budget
+/// once it starts.
 pub fn search_next(
     dfpn: &mut Dfpn,
     pos: &Antichess,
     most: u32,
-    share: bool,
+    keep: Keep,
     limits: impl FnOnce() -> Limits,
 ) -> (Json, Option<Written>) {
     let half_full = dfpn.proofs_len() > dfpn.proofs_capacity() / 2;
-    if dfpn.nodes > 0 && (!share || half_full) {
-        dfpn.clear();
+    if dfpn.nodes > 0 {
+        match keep {
+            Keep::All if !half_full => {}
+            Keep::Lessons => dfpn.clear_but_lessons(),
+            _ => dfpn.clear(),
+        }
     }
     let before = dfpn.proofs_len();
     let (mut result, proof) = search(dfpn, pos, most, limits());
-    if share {
-        result["proofs_before"] = json!(before);
+    match keep {
+        Keep::Nothing => {}
+        Keep::Lessons => result["lessons"] = json!(true),
+        Keep::All => result["proofs_before"] = json!(before),
     }
     (result, proof)
 }

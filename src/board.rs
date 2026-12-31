@@ -953,7 +953,7 @@ mod tests {
                             let after = ours.play(m);
                             if after.king(defender).is_some() {
                                 let siege = siege_after(m);
-                                let expected = after.siege(defender);
+                                let expected = after.siege::<4>(defender);
                                 assert_eq!(Siege { last: 0, ..siege }, expected, "{m:?}");
                             }
                         }
