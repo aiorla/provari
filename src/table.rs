@@ -29,6 +29,7 @@ use self::compact::Compact;
 use std::collections::TryReserveError;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{self, Read, Write};
+use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// What the table knows about a position.
@@ -240,13 +241,20 @@ impl Table {
     }
 
     /// Has six entries share each line from now on, in the same memory, for a
-    /// table that holds none yet. Of no use after an error.
-    pub(crate) fn compact(&mut self) -> Result<(), TryReserveError> {
-        let lines = self.clusters.len();
-        // The old lines go first, so that the memory is never taken twice.
-        self.clusters = Clusters::Compact(Vec::new());
-        self.clusters = Clusters::Compact(large(lines)?);
-        Ok(())
+    /// table that holds none yet. In a browser new lines would come on top of
+    /// the old ones, whose memory its allocator doesn't reuse for them, and
+    /// pass WebAssembly's 4 GB.
+    pub(crate) fn compact(&mut self) {
+        let Clusters::Full(lines) = &mut self.clusters else {
+            return;
+        };
+        let mut lines = ManuallyDrop::new(std::mem::take(lines));
+        let (start, count, room) = (lines.as_mut_ptr(), lines.len(), lines.capacity());
+        // SAFETY: the memory is a vector's, which gives it up, and both kinds of
+        // lines have the same size and alignment (`compact`). They are atomic
+        // integers, so that any bytes are values of theirs, here still zeros.
+        let lines = unsafe { Vec::from_raw_parts(start.cast(), count, room) };
+        self.clusters = Clusters::Compact(lines);
     }
 
     /// Has each refutation on any line keep all 64 bits of its key from now on,
@@ -641,8 +649,7 @@ impl Table {
             return Err("damaged checkpoint table: invalid cluster width".into());
         }
         if !skip_apply && width > self.clusters.slots() {
-            self.compact()
-                .map_err(|error| format!("no memory for the checkpoint's table: {error}"))?;
+            self.compact();
         }
         let mut index = 0usize;
         let mut pair = [0u8; 16];
@@ -937,7 +944,7 @@ impl Filter {
 
 #[cfg(test)]
 mod tests {
-    use super::{BOUNDS, Known, Table, bound, bounded, check};
+    use super::{BOUNDS, Clusters, Known, Table, bound, bounded, check};
 
     /// A hash whose check bits, and so whose filter bit, are `check`.
     fn hash(check: u64) -> u64 {
@@ -949,7 +956,7 @@ mod tests {
     fn made(clusters: usize, shared: bool, compact: bool) -> Table {
         let mut table = Table::with_clusters(clusters, shared).unwrap();
         if compact {
-            table.compact().unwrap();
+            table.compact();
         }
         table
     }
@@ -981,6 +988,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The compact lines are where the clusters were, as a browser has no
+    /// memory for both.
+    #[test]
+    fn compact_lines_take_the_clusters_place() {
+        let place = |table: &Table| match &table.clusters {
+            Clusters::Full(lines) => (lines.as_ptr().cast::<u8>(), lines.len()),
+            Clusters::Compact(lines) => (lines.as_ptr().cast::<u8>(), lines.len()),
+        };
+        let mut table = made(1000, true, false);
+        let before = place(&table);
+        table.compact();
+        assert!(matches!(table.clusters, Clusters::Compact(_)));
+        assert_eq!(place(&table), before);
     }
 
     /// A refutation that keeps its whole key counts for no other position with

@@ -471,10 +471,11 @@ impl Searched for variant::Antichess {
 /// --progress` prints them, and replies as `provari prove --json` prints,
 /// with when the last shorter win came (`mate_ms`), the proof of the best
 /// win kept for `take_proof`, which may be shorter than the last handed; or
-/// with `{"error"}` alone for a request it refuses, such as one for more
-/// memory than the browser gives. With `estimate`, the progress lines and the
-/// reply tell what the search still needs, as with `--estimate both`, or
-/// nothing in a game without estimates.
+/// with `{"error"}` alone for a request it refuses. Where the browser gives
+/// less memory than asked for, the search takes what there is, and fewer
+/// threads if that is little (`given`): `memory_mb` in its progress lines and
+/// its reply tells how much. With `estimate`, they tell what the search still
+/// needs, as with `--estimate both`, or nothing in a game without estimates.
 ///
 /// # Safety
 ///
@@ -536,8 +537,8 @@ fn search<R: Searched>(
             }
         }
     };
-    let memory = usize::try_from(request["memory_mb"].as_u64().unwrap_or(256))
-        .map_err(|_| "bad memory_mb")?;
+    // No more than WebAssembly's memory holds.
+    let asked = request["memory_mb"].as_u64().unwrap_or(256).min(4096) as usize;
     let most = match request["most"].as_u64() {
         Some(most) => Some(R::bound(u32::try_from(most).map_err(|_| "bad most")?)?),
         None => None,
@@ -556,16 +557,15 @@ fn search<R: Searched>(
     let deadline = started + Duration::from_secs_f64(seconds);
     // As `provari prove --threads`: threads search as many times the nodes in
     // the time, and share the memory.
-    let needed = dfpn::proofs_needed(Some(seconds * threads as f64), nodes);
+    let needed = |threads: usize| dfpn::proofs_needed(Some(seconds * threads as f64), nodes);
+    let refused = "This browser has no memory left for a search.";
+    let (memory, threads) = given(asked, threads, needed).ok_or(refused)?;
+    let needed = needed(threads);
     let split = dfpn::split(memory, needed);
-    let mut search = R::search(inputs, &root, deadline, split, threads)
-        .and_then(|mut search| {
-            if dfpn::cramped(memory, needed) {
-                search.compact_table()?;
-            }
-            Ok(search)
-        })
-        .map_err(|_| format!("This browser cannot give a search {memory} MB."))?;
+    let mut search = R::search(inputs, &root, deadline, split, threads).map_err(|_| refused)?;
+    if dfpn::cramped(memory, needed) {
+        search.compact_table();
+    }
     search.set_attacker(attacker);
     search.set_stop(&STOP);
     search.set_tablebase_wins(tablebase_wins);
@@ -586,7 +586,9 @@ fn search<R: Searched>(
         }
         search.set_progress_sink(
             Duration::from_secs_f64(every),
-            Box::new(|line| {
+            Box::new(move |line| {
+                let mut line = line.clone();
+                line["memory_mb"] = json!(memory);
                 let line = line.to_string();
                 // SAFETY: the page reads the bytes before this returns.
                 unsafe { progress(line.as_ptr(), line.len()) };
@@ -647,7 +649,11 @@ fn search<R: Searched>(
         result["most"] = json!(most);
     }
     if search.proofs_full() {
-        result["error"] = json!("the proofs filled their memory: give more memory");
+        result["error"] = json!(if memory < asked {
+            "the proofs filled all the memory this browser gives"
+        } else {
+            "the proofs filled their memory: give more memory"
+        });
     }
     if let Some((proof, disproof)) = search.root_numbers
         && found.is_none()
@@ -688,6 +694,65 @@ fn search<R: Searched>(
     result["ms"] = json!(started.elapsed().as_millis() as u64);
     Ok((result, file))
 }
+
+/// The memory and the threads that a search gets of those it asks for: as
+/// much memory as the browser gives, up to `asked` megabytes, and only as
+/// many threads as leave its tables more than their stacks take. `needed`
+/// tells the proofs' megabytes that its budget needs with so many threads.
+fn given(
+    asked: usize,
+    mut threads: usize,
+    needed: impl Fn(usize) -> usize,
+) -> Option<(usize, usize)> {
+    // From the least up: the allocator grows the memory by no more than it
+    // lacks only until the browser has refused it once, and by whole tables
+    // from then on.
+    let most = |threads| {
+        (STEP_MB..asked)
+            .step_by(STEP_MB)
+            .chain([asked])
+            .take_while(|&memory| fits(dfpn::split(memory, needed(threads)), threads))
+            .last()
+    };
+    let mut memory = most(threads);
+    while threads > 1 && memory < Some(asked.min(THREAD_MB.saturating_mul(threads))) {
+        threads -= threads.div_ceil(16);
+        memory = most(threads);
+    }
+    Some((memory?, threads))
+}
+
+/// The steps in which a search tries how much memory it gets, in megabytes.
+const STEP_MB: usize = 16;
+
+/// Whether this module's memory has room for a search: tables of these
+/// megabytes, the other threads' stacks and its proof's writing. They are set
+/// aside together and let go again, which takes no time, as nothing is
+/// written there.
+fn fits((table, proofs): (usize, usize), threads: usize) -> bool {
+    let writing = ((table + proofs) / 4).min(WRITING_MB);
+    let others = std::iter::repeat_n(THREAD_MB, threads - 1);
+    let mut parts = Vec::new();
+    [table, proofs]
+        .into_iter()
+        .chain(others)
+        .chain([writing])
+        .all(|megabytes| {
+            let mut part = Vec::<u8>::new();
+            let fits = part.try_reserve_exact(megabytes << 20).is_ok();
+            // Used, so that the compiler leaves none of them out.
+            parts.push(std::hint::black_box(part));
+            fits
+        })
+}
+
+/// A thread's megabytes beside the tables: its stack (`crate::STACK`) and its
+/// buffers.
+const THREAD_MB: usize = (crate::STACK >> 20) + 2;
+
+/// The most megabytes set aside for writing a proof, enough for about two
+/// million positions.
+const WRITING_MB: usize = 128;
 
 /// Hands the page a shorter win's proof.
 fn hand(file: &[u8]) {

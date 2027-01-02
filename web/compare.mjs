@@ -9,7 +9,9 @@
 // build proves, each in a worker of its own. Threads must prove again what one thread
 // proves, each proof passing both checkers, and a thread that traps must say
 // so to the page. A search that the page stops must reply at once, its
-// threads' workers closing, as each must once its search ends.
+// threads' workers closing, as each must once its search ends. The largest
+// search a page asks for must get all its memory, in every game, and where
+// the browser has less, as much as there is.
 // Searches that find no win must estimate the same of what they still need.
 // It reports the speeds, and checks that the worker gives a browser without
 // relaxed SIMD the plain build. The build runs in the worker, as a page runs
@@ -141,26 +143,34 @@ const positions = [
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
+
+/** Asks a worker as a page does, each answer by its request's id, and passes what else it says to `heard`. */
+function asker(worker, heard) {
+  const pending = new Map();
+  let next = 0;
+  worker.onmessage = ({ data }) => {
+    if (data.id === undefined) {
+      heard(data);
+      return;
+    }
+    const { resolve, reject } = pending.get(data.id);
+    pending.delete(data.id);
+    if (data.error === undefined) resolve(data.result);
+    else reject(new Error(data.error));
+  };
+  return (type, payload = {}) =>
+    new Promise((resolve, reject) => {
+      const id = next++;
+      pending.set(id, { resolve, reject });
+      worker.postMessage({ id, type, ...payload });
+    });
+}
+
 // The proofs a shortening search hands over, one for each shorter win.
 const handed = [];
 // The worker, as a page starts it, answering requests by id.
 const page = new BrowserWorker(new URL("./worker.js", import.meta.url));
-const pending = new Map();
-let next = 0;
-page.onmessage = ({ data }) => {
-  if (data.found !== undefined) handed.push(data.found);
-  if (data.id === undefined) return;
-  const { resolve, reject } = pending.get(data.id);
-  pending.delete(data.id);
-  if (data.error === undefined) resolve(data.result);
-  else reject(new Error(data.error));
-};
-const request = (type, payload = {}) =>
-  new Promise((resolve, reject) => {
-    const id = next++;
-    pending.set(id, { resolve, reject });
-    page.postMessage({ id, type, ...payload });
-  });
+const request = asker(page, ({ found }) => found !== undefined && handed.push(found));
 const must = (reply) => {
   if (reply.error) throw new Error(reply.error);
   return reply;
@@ -573,23 +583,8 @@ assert.deepEqual(["atomic", ...Object.keys(GAMES)].sort(), games, "search cases 
 for (const [game, fens] of Object.entries(GAMES)) {
   const files = manifest.games[game];
   const worker = new BrowserWorker(new URL("./worker.js", import.meta.url));
-  const asked = new Map();
   const shorter = [];
-  let id = 0;
-  worker.onmessage = ({ data }) => {
-    if (data.found !== undefined) shorter.push(data.found);
-    if (data.id === undefined) return;
-    const { resolve, reject } = asked.get(data.id);
-    asked.delete(data.id);
-    if (data.error === undefined) resolve(data.result);
-    else reject(new Error(data.error));
-  };
-  const ask = (type, payload = {}) =>
-    new Promise((resolve, reject) => {
-      const at = id++;
-      asked.set(at, { resolve, reject });
-      worker.postMessage({ id: at, type, ...payload });
-    });
+  const ask = asker(worker, ({ found }) => found !== undefined && shorter.push(found));
   await loadGame(ask, game);
   const guide = ["network", "model"]
     .filter((file) => files[file] !== undefined)
@@ -687,6 +682,42 @@ for (const [game, fens] of Object.entries(GAMES)) {
   ok &&= proven;
   console.log(`${game} 2 threads: found ${together.found}, mate ${together.mate}, ${proven ? "valid" : "WRONG"}`);
   await worker.terminate();
+}
+// The largest search a page asks for on a computer with eight cores, without a
+// limit, as there: it must fit within WebAssembly's 4 GB in every game, beside
+// its network, its threads and a proof's writing. In a browser with less to
+// give it takes what there is. Each has a worker of its own, as on a page.
+const less = join(scratch, "worker.js");
+writeFileSync(less, `{
+  const { Memory } = WebAssembly;
+  WebAssembly.Memory = function (size) {
+    return new Memory({ ...size, maximum: Math.min(size.maximum, 1024 * 16) });
+  };
+}
+${worker}`);
+for (const [game, fens] of Object.entries({ atomic: ["rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"], ...GAMES })) {
+  for (const [most, script] of [[4096, new URL("./worker.js", import.meta.url)], [1024, pathToFileURL(less)]]) {
+    const word = new Int32Array(new SharedArrayBuffer(4));
+    const worker = new BrowserWorker(script);
+    let said = null;
+    // Stopped at its first progress line.
+    const ask = asker(worker, ({ progress }) => {
+      if (progress === undefined) return;
+      said = progress.memory_mb;
+      Atomics.store(word, 0, 1);
+    });
+    await ask("load", { base, manifest: selected, game, search: true, stop: word.buffer });
+    const largest = { fen: fens.at(-1), seconds: 3.2e7, memory_mb: 3060, threads: 7, progress: 0.25 };
+    const ours = must(await ask("prove", { request: largest }));
+    const fits = most === 4096
+      ? ours.memory_mb === 3060 && ours.threads === 7
+      : ours.memory_mb >= 128 && ours.memory_mb < most && ours.threads > 1;
+    const right = fits && ours.nodes > 0 && said === ours.memory_mb;
+    ok &&= right;
+    console.log(`${game} asks for 3060 MB and 7 threads of at most ${most} MB: got ${ours.memory_mb} MB and ` +
+      `${ours.threads ?? 1}, ${right ? "right" : "WRONG"}`);
+    await worker.terminate();
+  }
 }
 const mean = Math.exp(rates.reduce((sum, r) => sum + Math.log(r), 0) / rates.length);
 console.log(`${ok ? "all agree" : "DISAGREEMENT"}; the browser build takes x${mean.toFixed(2)} the native time`);

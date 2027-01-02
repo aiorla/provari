@@ -579,8 +579,8 @@ const handlers = {
     try {
       await grow(Number.isInteger(threads) && threads > 1 ? threads - 1 : 0);
       const result = json(provari.prove(...put(text({ ...request, variant }))));
-      // A request refused before any search, as for more memory than the
-      // browser gives, has no result.
+      // A request refused before any search, as where the browser gives no
+      // memory for one, has no result.
       if (result.found === undefined) throw new Error(result.error);
       const proof = result.found ? take(provari.take_proof()) : null;
       return { result: { ...result, proof }, transfer: proof ? [proof.buffer] : [] };

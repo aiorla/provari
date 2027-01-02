@@ -1,6 +1,6 @@
 [package]
 name = "provari"
-version = "0.13.1"
+version = "0.13.2"
 edition = "2024"
 publish = false
 description = "A chess solver written in Rust that produces verifiable proofs of forced wins. Supports Atomic, Antichess, Chess960, Crazyhouse and Three-check."

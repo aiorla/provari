@@ -850,12 +850,11 @@ impl<'a, V: Rules> Dfpn<'a, V> {
     /// Has the table hold half again as many entries in its memory, for a
     /// search that is very short of it (`cramped`), where the game allows it
     /// (`Rules::COMPACT_TABLE`). Only before the first search.
-    pub fn compact_table(&mut self) -> Result<(), TryReserveError> {
-        if !V::COMPACT_TABLE {
-            return Ok(());
+    pub fn compact_table(&mut self) {
+        if V::COMPACT_TABLE {
+            let store = Arc::get_mut(&mut self.store).expect("no thread searches yet");
+            store.table.compact();
         }
-        let store = Arc::get_mut(&mut self.store).expect("no thread searches yet");
-        store.table.compact()
     }
 
     /// Searches for a win of `attacker`, who need not be the side to move.
@@ -4542,9 +4541,9 @@ mod tests {
         let mut anti = Dfpn::<Antichess>::for_rules(White, memory, 1).unwrap();
         let mut atomic = together(&Atomic::default(), 1, memory);
         assert_eq!(read_back(atomic.table()), 32769);
-        chess.compact_table().unwrap();
-        anti.compact_table().unwrap();
-        atomic.compact_table().unwrap();
+        chess.compact_table();
+        anti.compact_table();
+        atomic.compact_table();
         assert_eq!(read_back(chess.table()), 32769);
         assert_eq!(read_back(anti.table()), 32769);
         assert_eq!(read_back(atomic.table()), 32784);
@@ -4569,7 +4568,7 @@ mod tests {
             for (threads, compact) in [(2, false), (4, false), (4, true)] {
                 let mut search = together(&root, threads, split(4, 0));
                 if compact {
-                    search.compact_table().unwrap();
+                    search.compact_table();
                 }
                 assert!(search.solve(&root).is_some(), "{fen} with {threads}");
                 assert!(!search.stopped && !search.proofs_full());

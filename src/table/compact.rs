@@ -5,7 +5,7 @@
 
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering::Relaxed};
 
-use super::{Known, Zeroed};
+use super::{Cluster, Known, Zeroed};
 use crate::dfpn::INFINITY;
 
 pub(super) const SLOTS: usize = 6;
@@ -20,7 +20,10 @@ pub(super) struct Compact {
 // SAFETY: only atomic integers, whose default is zero.
 unsafe impl Zeroed for Compact {}
 
-const _: () = assert!(size_of::<Compact>() == 64);
+// A table's clusters become compact lines where they are (`Table::compact`).
+const _: () = assert!(
+    size_of::<Compact>() == size_of::<Cluster>() && align_of::<Compact>() == align_of::<Cluster>()
+);
 
 /// Keep a leading one and B more bits. Round up so a number that
 /// met its parent's threshold still meets it on the next visit.

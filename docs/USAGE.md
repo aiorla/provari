@@ -491,7 +491,9 @@ that a browser fetches it once for both. `manifest.json`
 names each game's files under `games`. The threads share memory, which
 browsers allow only on a cross-origin isolated page (served with
 `Cross-Origin-Opener-Policy: same-origin` and
-`Cross-Origin-Embedder-Policy: require-corp`). The build needs clang for
+`Cross-Origin-Embedder-Policy: require-corp`). Where the browser has less memory
+than a search asks for, the search takes what there is and says how much
+(`memory_mb`). The build needs clang for
 zstd's C code, `rustup target add wasm32-wasip1-threads` and
 `rustup component add llvm-tools`. `node web/compare.mjs` checks that the
 manifest lists the same games as the native engine's `UCI_Variant`, then

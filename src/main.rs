@@ -787,7 +787,7 @@ impl Inputs {
             options.threads,
         )?;
         if options.cramped() {
-            search.compact_table()?;
+            search.compact_table();
         }
         self.equip(&mut search);
         ready(&mut search, root, attacker, options);
@@ -814,7 +814,7 @@ impl Inputs {
             options.threads,
         )?;
         if options.cramped() {
-            search.compact_table()?;
+            search.compact_table();
         }
         self.equip(&mut search);
         ready(&mut search, root, attacker, options);
