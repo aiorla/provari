@@ -408,8 +408,12 @@ fn ab_eval(
     let pos = scratch.pos[ply].expect("ab pos set");
     let attacking = pos.turn() == search.attacker;
     let key = eval_cache_key_for(search, pos.hash(), attacking);
-    if let Some(val) = search.var.aid.frames.cached_value(key) {
-        return val;
+    let taught = match search.var.aid.guide {
+        super::atomic::Guide::Model(model, _) => model.taught(),
+        _ => None,
+    };
+    if let Some(output) = search.var.aid.frames.cached_value(key) {
+        return taught.map_or(output, |taught| taught.value_of(output));
     }
     for i in (*computed + 1)..=ply {
         let (left, right) = scratch.acc.split_at_mut(i);
@@ -423,11 +427,9 @@ fn ab_eval(
     *computed = (*computed).max(ply);
     network.transform_at(&scratch.acc[ply], &pos, &mut scratch.transformed);
     let (layer, frame) = (&scratch.transformed, &scratch.acc[ply]);
-    if let super::atomic::Guide::Model(model, _) = search.var.aid.guide
-        && let Some(taught) = model.taught()
-    {
+    if let Some(taught) = taught {
         // As the guide, whose values the cache holds.
-        return taught.output_for(network, layer, frame, pos.turn(), !attacking);
+        return taught.value_of(taught.output_for(network, layer, frame, pos.turn(), !attacking));
     }
     let val = network.output_at(layer, frame, &pos);
     debug_assert_eq!(val, network.evaluate(&pos));
@@ -1341,5 +1343,44 @@ mod tests {
         assert_eq!(cold.nodes, warm.nodes);
         assert_eq!(cold.root_numbers, warm.root_numbers);
         assert_eq!(cold.line(), warm.line());
+    }
+
+    /// A second output that counts for nothing changes no search, and neither
+    /// does a cache that holds all that the network said before.
+    #[test]
+    fn a_second_output_without_weight_changes_no_search() {
+        use std::time::Duration;
+
+        use crate::clock::Instant;
+        use crate::dfpn::Guide;
+
+        let with = crate::model::foretelling(0.0);
+        let mut without = with.clone();
+        without["foretold"] = serde_json::Value::Null;
+        let models = [with, without];
+        let models = models.map(|file| crate::model::Model::from_text(&file.to_string()).unwrap());
+        for fen in [
+            "rnb1kbnr/pp2p1pp/2pq1p2/3p2N1/4P3/2N5/PPPP1PPP/R1BQKB1R w KQkq - 0 1",
+            "r1bqkbnr/1p1p2pp/p1n2p2/1B2p3/3PP3/2P2N2/PP3PPP/R1BQK2R w KQkq - 0 1",
+        ] {
+            let root = crate::position(fen).unwrap();
+            let runs = models.iter().flat_map(|model| {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                let guide = Guide::Model(model, Some(crate::nnue::tests::network()));
+                let mut search = Dfpn::new(&root, None, guide, deadline, crate::dfpn::split(8, 0));
+                // The look-ahead weighs a defender's moves, here the root's.
+                search.set_attacker(!Position::of(&root).turn());
+                search.set_limit(2_000);
+                let runs = [(); 2].map(|()| {
+                    search.clear();
+                    search.nodes = 0;
+                    (search.solve(&root), search.nodes, search.root_numbers)
+                });
+                assert!(search.var.aid.ab.is_some());
+                runs
+            });
+            let runs: Vec<_> = runs.collect();
+            assert!(runs.iter().all(|run| *run == runs[0]), "{fen}: {runs:?}");
+        }
     }
 }

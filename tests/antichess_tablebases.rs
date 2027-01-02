@@ -6,6 +6,7 @@ mod common;
 mod tables;
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -17,14 +18,14 @@ use shakmaty::{Color, Position as _, Role};
 use provari::antichess::{format, rules};
 use provari::chess::check::check_proof;
 use provari::chess::format::from_search;
-use provari::chess::position::Anti;
+use provari::chess::position::{Anti, Position};
 use provari::dfpn::Dfpn;
-use provari::distances::varibases::{Kind, Order, PART, counts, file_name};
+use provari::distances::varibases::{Kind, counts, file_name};
 use provari::distances::{Entry, Tablebases};
 use provari::variant;
 
 use tables::{
-    Packed, Random, at_counter, by_moves, file, folder, natural, opened, quickest, wander,
+    ByRule, Files, Random, at_counter, by_moves, folder, holding, late, opened, quickest, wander,
     wandering,
 };
 
@@ -127,6 +128,7 @@ fn a_search_ends_in_them_and_its_proof_does_not() {
             let at = rules::fen(&root);
             let (found, length) = search(&root, pos.turn(), need, 100);
             assert_eq!(length, Some(need), "{at}");
+            assert!(common::check_line_kept(&found, &root, need), "{at}");
             assert_eq!(written(&found, &root, need), need, "{at}");
             assert_eq!(search(&root, pos.turn(), need - 1, 100).1, None, "{at}");
             assert_eq!(search(&root, !pos.turn(), 100, 100).1, None, "{at}");
@@ -145,6 +147,106 @@ fn a_search_ends_in_them_and_its_proof_does_not() {
         }
     }
     assert!(longest > 15, "{longest}");
+}
+
+#[test]
+fn a_late_win_goes_by_the_rule() {
+    let least = [100; 3];
+    late::<Anti>(
+        &mut Random(0x10e6_3a1e_0000_0009),
+        least,
+        |tables, root, attacker, most| {
+            let mut search = Dfpn::<variant::Antichess>::for_rules(attacker, (4, 12), 1).unwrap();
+            search.aid().set_tablebases(tables);
+            search.set_bound(Some(most));
+            // It may visit each position after the root's moves.
+            search.set_limit(50);
+            let length = search.solve(root)?;
+            let written = from_search(&search, root, length, None).unwrap();
+            let line = check_proof("proof", &written.bytes, None);
+            assert_eq!(line["valid"], true, "{}: {line}", rules::fen(root));
+            Some(written.header.moves)
+        },
+    );
+}
+
+/// What the tables tell of a late win goes on in the endings that it leads to. So they tell
+/// nothing of it without those endings' own, or where one of these can't be read. And a
+/// refinement keeps to what wins at the counter that its proof comes to.
+#[test]
+fn a_late_win_needs_the_endings_after_it() {
+    let by_rule = ByRule::<Anti>::new();
+    let mut random = Random(0x10e6_3a1e_0000_000a);
+    let (pos, entry) = loop {
+        let pos = at_counter::<Anti>(&random.position("RRvK"), 85);
+        let entry = by_rule.entry(&pos);
+        if matches!(entry, Entry::Win(_)) && TABLES.probe(&pos) != Some(entry) {
+            break (Position::<Anti>::of(&pos), entry);
+        }
+    };
+    let dtw = folder::<Anti>("tables-before");
+    let opened = |name: &str, files: &Files| {
+        let dirs = [dtw.clone(), holding::<Anti>(name, files)];
+        let tables = Tablebases::<Anti>::open(&dirs).unwrap();
+        let told = (
+            tables.names_by_rule().collect::<Vec<_>>(),
+            tables.by_rule(&pos),
+        );
+        (dirs, told)
+    };
+    let all = ["KvR", "RRvK"].to_vec();
+    let (dirs, told) = opened("tables-after", &by_rule.files);
+    assert_eq!(told, (all.clone(), Some(entry)));
+    for (at, (name, bytes)) in by_rule.files.iter().enumerate() {
+        let of_king = name.starts_with("KvR");
+        let mut files = by_rule.files.clone();
+        files[at].1 = bytes[..bytes.len() - 64].to_vec();
+        let (cut, told) = opened(&format!("tables-cut-{at}"), &files);
+        assert_eq!(told, (all.clone(), None), "{name}");
+        files.remove(at);
+        let (fewer, told) = opened(&format!("tables-fewer-{at}"), &files);
+        let left = if of_king { Vec::new() } else { vec!["KvR"] };
+        assert_eq!(told, (left, None), "{name}");
+        for dir in [&cut[1], &fewer[1]] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    let run = |args: &[&str], dirs: &[PathBuf]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_provari"));
+        command.current_dir(&dirs[0]).args(args);
+        command.args(["--guide", "hand", "--memory", "16", "--tablebases"]);
+        let output = command.arg(std::env::join_paths(dirs).unwrap()).output();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    let root = "8/4R2R/8/8/8/8/1k6/8 b - - 85 1";
+    let prove = [
+        "prove",
+        root,
+        "--variant",
+        "antichess",
+        "--attacker",
+        "white",
+    ];
+    run(
+        &[&prove[..], &["--proofs", "proof.pvr"]].concat(),
+        &dirs[..1],
+    );
+    let refine = [
+        "refine",
+        "proof.pvr",
+        "--out",
+        "again.pvr",
+        "--nodes",
+        "1000",
+    ];
+    run(&refine, &dirs);
+    let proof = std::fs::read(dtw.join("again.pvr")).unwrap();
+    assert_eq!(check_proof("proof", &proof, None)["valid"], true);
+    for dir in dirs {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[test]
@@ -173,6 +275,7 @@ fn shortening_goes_on_from_a_win_around_the_fifty_moves() {
             last = shorter;
         });
         assert!(end.shortest, "{fen}: {last} moves");
+        assert!(common::check_line_kept(&search, &root, last), "{fen}");
     }
 }
 
@@ -252,10 +355,10 @@ fn a_damaged_table_is_refused() {
     let with_line = |line_: &str| [line_.as_bytes(), &bytes[line..]].concat();
     let damaged = "the table is damaged";
     let (other, new) = (
-        "varibases 1 losechess KvR dtw",
-        "varibases 2 antichess KvR dtw",
+        "varibases 2 losechess KvR dtw",
+        "varibases 3 antichess KvR dtw",
     );
-    let outcomes = "varibases 1 antichess KvR wdl";
+    let outcomes = "varibases 2 antichess KvR wdl";
     for (bytes, error) in [
         (bytes[..bytes.len() - 64].to_vec(), damaged),
         (bytes[..bytes.len() - 1].to_vec(), damaged),
@@ -268,10 +371,13 @@ fn a_damaged_table_is_refused() {
             with_line(outcomes),
             "this is the table KvR.antichess.wdl.vbt",
         ),
-        (with_line(new), &format!("{new:?} is new to this program")),
+        (
+            with_line(new),
+            "its format is version 3, and this program reads version 2",
+        ),
         // Nor does an ending count twice, with the sides the other way around.
         (
-            with_line("varibases 1 antichess RvK dtw"),
+            with_line("varibases 2 antichess RvK dtw"),
             "no ending is RvK",
         ),
     ] {
@@ -282,8 +388,8 @@ fn a_damaged_table_is_refused() {
     std::fs::remove_file(fewer.join(name("RBvK"))).unwrap();
     let error = Tablebases::<Anti>::open(std::slice::from_ref(&fewer)).err();
     assert_eq!(error.unwrap(), "the table of RPvK needs that of RBvK too");
-    // One that two folders hold is read from the first. Tables that only tell
-    // who wins are passed over.
+    // One that two folders hold is read from the first. Those of other kinds are
+    // read later, where the 50-move rule matters.
     std::fs::write(dir.join(of_kind("KvR", Kind::Wdl)), "").unwrap();
     let both = Tablebases::<Anti>::open(&[dir.clone(), fewer.clone()]).unwrap();
     assert_eq!(both.names(), TABLES.names());
@@ -297,55 +403,6 @@ fn a_damaged_table_is_refused() {
     for dir in [dir, fewer] {
         let _ = std::fs::remove_dir_all(dir);
     }
-}
-
-/// A large table is packed in parts, and a position's value comes from its own.
-/// This one is written by hand: all positions of a part have one value.
-#[test]
-fn each_part_of_a_large_table_is_read() {
-    let ending = "KQRBvN";
-    let order = Order::new(&natural(ending), None).unwrap();
-    let count = order.positions().div_ceil(PART);
-    // In how many moves the side to move wins.
-    let moves = |to_move: usize, part: usize| 1 + count * to_move + part;
-    let dir = folder::<Anti>("tables-parts");
-    // And so are those that its captures lead to.
-    for ending in [
-        "KQvN", "KRvN", "KBvN", "QRvN", "QBvN", "RBvN", "KQRvN", "KQBvN", "KRBvN", "QRBvN", ending,
-    ] {
-        let (counts, groups) = (counts(ending).unwrap(), natural(ending));
-        let positions = Order::new(&groups, None).unwrap().positions();
-        let sides = [0, 1].map(|to_move| {
-            let parts = (0..positions).step_by(PART).enumerate().map(|(at, from)| {
-                let value = 2 * moves(to_move, at) as u16 + 1;
-                Packed::new([(value, PART.min(positions - from))])
-            });
-            (groups.clone(), parts.collect())
-        });
-        let path = dir.join(file_name("antichess", &counts, Kind::Dtw));
-        std::fs::write(path, file("antichess", &counts, &sides)).unwrap();
-    }
-    let tables = Tablebases::<Anti>::open(std::slice::from_ref(&dir)).unwrap();
-    let mut random = Random(0x10e6_3a1e_0000_0005);
-    let mut seen = vec![0; 2 * count];
-    while seen.contains(&0) || seen.iter().sum::<u32>() < 1000 {
-        let pos = random.position(ending);
-        if takes(&pos) {
-            continue;
-        }
-        let board = pos.board();
-        let first = Color::from_white((board.kings() & board.white()).any());
-        let number = order.number(first.is_black(), |side, kind| {
-            let color = if side == 0 { first } else { !first };
-            board.by_piece(Role::ALL[kind].of(color)).0
-        });
-        let (to_move, at) = (usize::from(pos.turn() != first), number / PART);
-        let win = Entry::Win(2 * moves(to_move, at) as u32);
-        assert_eq!(tables.probe(&pos), Some(win), "{}", rules::fen(&pos));
-        seen[count * to_move + at] += 1;
-    }
-    assert_eq!(count, 3);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// `provari prove` ends a search in them, writes a proof that needs none, and
@@ -387,32 +444,67 @@ fn the_program_takes_them() {
     assert!(error.contains("used 27 tables of distances"), "{error}");
     let output = run(&part, &with);
     assert!(output.status.success(), "{output:?}");
+    // The tables that go by the 50-move rule can have a folder of their own, and count too.
+    let others = dir.join("others");
+    std::fs::create_dir(&others).unwrap();
+    let [wdl, dtz, dtw50] = [Kind::Wdl, Kind::Dtz, Kind::Dtw50].map(|kind| {
+        let name = file_name("antichess", &counts("KvR").unwrap(), kind);
+        others.join(name)
+    });
+    std::fs::write(wdl, "").unwrap();
+    std::fs::write(dtz, "").unwrap();
+    let error = |output: Output| String::from_utf8_lossy(&output.stderr).into_owned();
+    let alone = error(run(&part, &["--tablebases", "others"]));
+    assert!(alone.contains("no antichess table tells"), "{alone}");
+    let folders = std::env::join_paths([".", "others"]).unwrap();
+    let both = ["--tablebases", folders.to_str().unwrap()];
+    // Two of the three kinds are of no use.
+    assert!(run(&part, &both).status.success());
+    assert!(run(&part, &with).status.success());
+    std::fs::write(dtw50, "").unwrap();
+    assert!(run(&part, &both).status.success());
+    let without = error(run(&part, &with));
+    assert!(
+        without.contains("used 28 tables of distances to a win, KvR.dtw50 among them"),
+        "{without}"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A folder may hold Syzygy's tables too, and a GUI's one setting opens both.
+/// A folder may hold Syzygy's tables too, and a GUI's one setting opens both. Beside tables
+/// that are of no use without those of distances, it opens Syzygy's alone.
 #[test]
 fn a_folder_may_hold_syzygys_too() {
     let dir = folder::<Anti>("tables-shared");
-    std::fs::write(dir.join("KRPvKP.gtbw"), [0; 16]).unwrap();
-    let mut engine = Command::new(env!("CARGO_BIN_EXE_provari"))
-        .arg("uci")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
+    let others = dir.join("others");
+    std::fs::create_dir(&others).unwrap();
+    std::fs::write(others.join("KvR.antichess.wdl.vbt"), "").unwrap();
+    for (dir, opened) in [
+        (
+            &dir,
+            "antichess up to 5 pieces, 27 antichess tables of distances to a win",
+        ),
+        (&others, "antichess up to 5 pieces"),
+    ] {
+        std::fs::write(dir.join("KRPvKP.gtbw"), [0; 16]).unwrap();
+        let mut engine = Command::new(env!("CARGO_BIN_EXE_provari"))
+            .arg("uci")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut commands = engine.stdin.take().unwrap();
+        writeln!(
+            commands,
+            "setoption name SyzygyPath value {}",
+            dir.display()
+        )
         .unwrap();
-    let mut commands = engine.stdin.take().unwrap();
-    writeln!(
-        commands,
-        "setoption name SyzygyPath value {}",
-        dir.display()
-    )
-    .unwrap();
-    writeln!(commands, "quit").unwrap();
-    let output = engine.wait_with_output().unwrap();
-    let said = String::from_utf8_lossy(&output.stdout);
-    let both = "antichess up to 5 pieces, 27 antichess tables of distances to a win";
-    assert!(said.contains(both), "{said}");
+        writeln!(commands, "quit").unwrap();
+        let output = engine.wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(said.lines().any(|line| line.ends_with(opened)), "{said}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

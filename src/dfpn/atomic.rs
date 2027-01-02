@@ -46,20 +46,22 @@ use shakmaty::{Color, variant::Atomic};
 
 use super::atomic_ab::{self, AbScratch, ProbeCache};
 use super::chess::dtz_playout_budget;
-use super::guide::{FINER, GuideStep, perturb_band, perturb_model_step, seed_unit};
+use super::guide::{
+    FINER, GuideStep, model_factors, perturb_band, perturb_model_step, seed_unit, today,
+};
 use super::learned::Cells;
 use super::network::{EvalCache, Frames};
 use super::{Child, Dfpn, LAST, Numbers, Store, Value, before, lock, mated, proof_through};
 use crate::board::{Atom, Effect, Move, Position};
 use crate::chess::position::{Listed, Siege};
 use crate::chess::{Aid, Entry, ProbeOutcome, Rules, Take};
-use crate::distances::{self, Settled, Tablebases, settle};
+use crate::distances::{self, Settled, Tablebases};
 use crate::model::{FEATURES, Model};
 use crate::moves::{self, Mover};
 use crate::nnue::{Accumulator, Network, Transformed};
-use crate::proofs::{Proof, Proofs};
+use crate::proofs::Proof;
 use crate::search::{Key, Status, status};
-use crate::table::{Known, Table};
+use crate::table::Known;
 use crate::tablebase::{Refutation, Tablebase, wdl_wins};
 use crate::variant;
 
@@ -252,8 +254,12 @@ impl Aid<variant::Atomic> for Aids {
         }
     }
 
-    fn distance(state: &Self::State<'_>, pos: &Position) -> Option<distances::Entry> {
-        state.distances?.probe_position(pos)
+    fn distance(
+        state: &Self::State<'_>,
+        pos: &Position,
+        by_rule: bool,
+    ) -> Option<distances::Entry> {
+        state.distances?.entry(pos, by_rule)
     }
 
     const STEPS: bool = true;
@@ -375,20 +381,18 @@ fn settle_distance(
     remaining: u32,
 ) -> Option<Value> {
     let tables = search.var.aid.distances?;
-    let entry = tables.probe_position(pos)?;
     // To one of Syzygy's wins it can take fewer moves.
     let budget = if search.ends_at_syzygy() {
         u32::MAX
     } else {
         remaining
     };
-    let value = match settle(entry, attacking, pos.halfmoves(), budget)? {
-        Settled::Won { need, .. } if need <= remaining => Value::WON,
-        Settled::Won { .. } => return None,
-        Settled::Refuted => Value::DRAWN,
-    };
+    let settled = tables.settle(pos, attacking, budget)?;
+    if matches!(settled, Settled::Won { need, .. } if need > remaining) {
+        return None;
+    }
     search.var.aid.hits += 1;
-    Some(value)
+    Some(settled.into())
 }
 
 fn settle_syzygy(
@@ -464,6 +468,7 @@ impl Rules for variant::Atomic {
     const WEIGHTED_DEFENCE: bool = true;
     const DUAL_AND: bool = true;
     const DROPS_SHORT: bool = true;
+    const COMPACT_TABLE: bool = true;
     const HISTORY: bool = true;
     const GROUP: Option<u32> = Some(QUIET);
     const SHORTCUT: bool = true;
@@ -512,6 +517,11 @@ impl Rules for variant::Atomic {
         children: &mut [Child],
     ) -> ProbeOutcome {
         atomic_ab::probe_defence_weights(search, pos, disproof_limit, work, children)
+    }
+
+    fn view(search: &Dfpn<'_, Self>, root: &Position) -> i32 {
+        let network = search.var.aid.guide.network();
+        network.map_or(0, |network| network.evaluate(root))
     }
 
     fn status(root: &Atomic, attacker: Color) -> Status {
@@ -686,12 +696,7 @@ impl<'a> Dfpn<'a, variant::Atomic> {
             probes: None,
             ..Aids::shared(&self.var.aid)
         };
-        let table = Table::with_clusters(1 << 10, false)?;
-        let proofs = Proofs::with_places(1 << 12, false)?;
-        let mut search = Dfpn::from_tables(self.attacker, shared, self.deadline, table, proofs, 1)?;
-        let store = Arc::get_mut(&mut search.store).expect("one thread has it");
-        store.cells = Cells::few()?;
-        Ok(search)
+        self.small_search(shared, Cells::few()?)
     }
 
     /// As `try_new`, for `threads` threads that search together, sharing the
@@ -813,19 +818,26 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         plain: u32,
     ) -> Option<GuideStep> {
         let level = self.path.len();
+        // What the model foretells of the proof number.
+        let mut foretold = None;
         let (value, layer_score) = match self.var.aid.guide {
             Guide::Network(network) => (Some(self.var.aid.frames.value(network, level, pos)), 0.0),
             Guide::Model(model, Some(network)) => {
                 let key = pos.hash() ^ (u64::from(attacking) * 0x9E37_79B9_7F4A_7C15);
                 let taught = model.taught().map(|taught| (taught, !attacking));
                 let frames = &mut self.var.aid.frames;
-                let (value, extra) = frames.value_with(network, taught, level, pos, key, |layer| {
-                    if model.reads_layer() {
-                        model.layer_score(attacking, layer).to_bits()
-                    } else {
-                        0
-                    }
-                });
+                let (output, extra) =
+                    frames.value_with(network, taught, level, pos, key, |layer, _| {
+                        if model.reads_layer() {
+                            model.layer_score(attacking, layer).to_bits()
+                        } else {
+                            0
+                        }
+                    });
+                foretold = model
+                    .foretold()
+                    .map(|foretold| (foretold, foretold.log(attacking, output)));
+                let value = taught.map_or(output, |(taught, _)| taught.value_of(output));
                 (Some(value), f32::from_bits(extra))
             }
             Guide::None | Guide::Hand | Guide::Model(_, None) => (None, 0.0),
@@ -862,7 +874,17 @@ impl<'a> Dfpn<'a, variant::Atomic> {
                 } else {
                     perturb_model_step(step, seed_unit(pos.hash(), self.seed))
                 };
-                Some(GuideStep::Model(step))
+                let mut factors = model_factors(attacking, step);
+                if foretold.is_some() || self.sampler.is_some() {
+                    let today = today(children, attacking, factors[0]);
+                    if let Some(sampler) = &mut self.sampler {
+                        sampler.today = today;
+                    }
+                    if let Some((foretold, log)) = foretold {
+                        factors[0] *= foretold.correction(attacking, today, log);
+                    }
+                }
+                Some(GuideStep::Model { step, factors })
             }
         }
     }
@@ -1080,6 +1102,14 @@ impl<'a> Dfpn<'a, variant::Atomic> {
                 winning: true,
                 ..child(Value::WON, false)
             };
+        }
+        #[cfg(feature = "known")]
+        if !attacking
+            && let Some(value) = self.external(hash, counter, remaining, || {
+                super::Board::tag(&pos.play_to(m, hash))
+            })
+        {
+            return child(value, false);
         }
         // Most children are new: one bit of the filter says so for both tables.
         if seen && self.proof_within(hash, counter, remaining).is_some() {
@@ -1800,6 +1830,8 @@ impl<'a> Dfpn<'a, variant::Atomic> {
         if told.is_some() && !self.ends_at_syzygy() {
             return told;
         }
+        #[cfg(feature = "known")]
+        let told = self.or_external(pos, told);
         let mate = attacking.then(|| self.dropped_mate(pos)).flatten();
         let dropped = mate.map(at_once).or_else(|| self.short_proof(pos));
         told.into_iter()
@@ -1812,16 +1844,15 @@ impl<'a> Dfpn<'a, variant::Atomic> {
     /// writer asks for (`proof_move`).
     #[inline]
     fn told(&self, pos: &Position) -> Option<Proof> {
-        let entry = self.distance(pos)?;
         let attacking = pos.turn() == self.attacker;
-        match settle(entry, attacking, pos.halfmoves(), u32::MAX)? {
+        match self.var.aid.distances?.settle(pos, attacking, u32::MAX)? {
             Settled::Won { need: 0, .. } => Some(Proof::FINISHED),
             Settled::Won { need, limit } => Some(Proof {
                 m: None,
                 length: need,
                 limit,
             }),
-            Settled::Refuted => None,
+            Settled::Refuted { .. } => None,
         }
     }
 

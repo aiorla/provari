@@ -116,12 +116,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if options.estimate.is_some() {
         return Err("--estimate is for prove and bench".into());
     }
-    if options.table.is_some() {
-        return Err("--table is for serve --variant antichess".into());
-    }
-    if options.share {
-        return Err("--share is for serve --variant antichess".into());
-    }
     // A command-line tablebase path is for the initial game. Check it
     // immediately, but wait for the GUI to choose a game before loading a guide.
     if let Some(dir) = options.tablebases.as_deref() {
@@ -537,9 +531,9 @@ impl Engine {
         options.nodes = limits.nodes;
         options.most = limits.mate;
         options.progress = None;
-        // A custom guide belongs to the initial game. Chess's network
-        // guides Chess960 as well, including via UCI_Chess960.
-        if options.variant != G::NAME && options.variant != self.game().network {
+        // Chess and Chess960 share overrides as well as default files.
+        let initial = Game::named(options.variant).expect("checked at startup");
+        if initial.network != self.game().network {
             options.network = None;
             options.model = None;
             if options.guide.as_deref() == Some("model") {

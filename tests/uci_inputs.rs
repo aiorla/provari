@@ -68,7 +68,7 @@ fn partial_installation() {
 
     // A GUI can choose its game after starting the engine. A bad guide
     // affects only the search that uses it, and the session stays usable.
-    let (out, _) = session(
+    let (out, err) = session(
         &program,
         &[],
         "\
@@ -83,6 +83,10 @@ fn partial_installation() {
         position fen 6k1/5ppp/8/8/8/8/8/R3R1K1 w - - 0 1
         go nodes 100\n",
     );
+    for what in ["chess", "chess-model"] {
+        let (name, url) = defaults::listed(what).unwrap();
+        assert!(err.contains(name) && err.contains(url), "{err}");
+    }
     let moves: Vec<_> = out
         .lines()
         .filter(|line| line.starts_with("bestmove"))
@@ -116,8 +120,8 @@ fn partial_installation() {
     assert!(out.contains("bestmove 0000"), "{out}");
     assert_eq!(out.lines().last(), Some("bestmove R@a8"), "{out}");
 
-    // Chess and Chess960 can share inputs, but a cached chess search
-    // must not make an unsupported guide valid on switching back.
+    // Both chess games share a request for the model. A missing model
+    // cannot satisfy it, even after switching games.
     let (out, _) = session(
         &program,
         &["--variant", "chess960", "--guide", "model"],
@@ -130,11 +134,25 @@ fn partial_installation() {
         go nodes 100\n",
     );
     assert_eq!(
-        out.matches("info string --guide is not for --variant chess960")
+        out.matches("info string --guide model needs --model")
             .count(),
-        2,
+        3,
         "{out}"
     );
-    assert!(out.contains("bestmove a1a8"), "{out}");
+    // A custom pair follows the GUI from Chess960 to standard chess.
+    let (out, err) = session(
+        &program,
+        &[
+            "--variant",
+            "chess960",
+            "--network",
+            "mine.nnue",
+            "--model",
+            "mine.json",
+        ],
+        "setoption name UCI_Variant value chess\nposition startpos\ngo nodes 1\n",
+    );
+    assert!(out.contains("mine.nnue"), "{out}");
+    assert!(err.is_empty(), "{err}");
     fs::remove_dir_all(dir).unwrap();
 }

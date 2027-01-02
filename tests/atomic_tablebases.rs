@@ -21,14 +21,12 @@ use provari::chess::check::check_proof;
 use provari::chess::{Ending, ending, fen, parse_fen_as};
 use provari::clock::Instant;
 use provari::dfpn::{Dfpn, Guide};
-use provari::distances::varibases::{Kind, Order, PART, counts, file_name, name, upright};
+use provari::distances::varibases::{Kind, ROW, counts, file_name, name, upright};
 use provari::distances::{Entry, Tablebases};
 use provari::format;
 use provari::tablebase::Tablebase;
 
-use tables::{
-    Made, Packed, Random, at_counter, by_moves, file, folder, natural, opened, quickest, wander,
-};
+use tables::{Made, Random, at_counter, by_moves, file, folder, late, opened, quickest, wander};
 
 static TABLES: LazyLock<Tablebases<Atom>> = LazyLock::new(opened);
 
@@ -84,18 +82,13 @@ fn what_a_table_leaves_out_is_looked_up() {
     let dir = folder::<Atom>("tables-flat");
     let mut words = Vec::new();
     for (i, ending) in four.chain(["KQRvKN".into()]).enumerate() {
-        let (counts, groups) = (counts(&ending).unwrap(), natural(&ending));
+        let counts = counts(&ending).unwrap();
         assert_eq!(name(&upright(&counts, 0).0), ending);
-        let positions = Order::new(&groups, None).unwrap().positions();
         let word = [0, 1].map(|to_move| (i + to_move) % 3);
         let sides = if counts[0] == counts[1] { 1 } else { 2 };
-        let sides = word[..sides].iter().map(|&word| {
-            let parts = (0..positions).step_by(PART).map(|from| {
-                let all = (([0, 121, 122][word]), PART.min(positions - from));
-                Packed::new([all])
-            });
-            (groups.clone(), parts.collect())
-        });
+        let sides = word[..sides]
+            .iter()
+            .map(|&word| vec![[0, 121, 122][word]; ROW]);
         let bytes = file("atomic", &counts, &sides.collect::<Vec<_>>());
         std::fs::write(dir.join(file_name("atomic", &counts, Kind::Dtw)), bytes).unwrap();
         words.push((ending, counts, word));
@@ -317,6 +310,7 @@ fn a_longer_win_gets_as_short_as_they_tell() {
         let (at, nodes) = (fen(&pos), found.nodes);
         let end = found.shorten(&pos, length, nodes, |_, _| {});
         assert_eq!((end.length, end.shortest), (need, true), "{at}");
+        assert!(common::check_line_kept(&found, &pos, need), "{at}");
         assert_eq!(written(&found, &pos, need), need, "{at}");
         shortened += 1;
     }
@@ -550,6 +544,23 @@ fn real_distances_follow_from_the_moves() {
         }
     }
     eprintln!("{told} positions, the longest win of {longest} plies");
+}
+
+#[test]
+fn a_late_win_goes_by_the_rule() {
+    // Without pawns three pieces make no other move that starts the counter again than the
+    // last, so that the rule draws each.
+    let least = [100, 0, 0];
+    late::<Atom>(
+        &mut Random(0xa70c_3a1e_0000_0009),
+        least,
+        |tables, root, attacker, most| {
+            let mut search = ready(root, attacker, most, 10, false);
+            search.aid().set_distances(tables);
+            let length = search.solve(root)?;
+            Some(written(&search, root, length))
+        },
+    );
 }
 
 #[test]

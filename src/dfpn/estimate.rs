@@ -9,10 +9,15 @@
 //!   refuted: a search that settles none of its large parts is far from
 //!   settling the whole;
 //! - what the guide thinks of the positions that the search expands;
-//! - the pieces on the board, and the limit on the moves, if there is one.
+//! - the pieces on the board, and the limit on the moves, if there is one;
+//! - how many of the pieces still stand where they began, and what the
+//!   network thinks of the root, where the game tells (`Rules::view`);
+//! - for how long the guide has thought the attacker's positions won: a search
+//!   that has looked nearly done for a while is one of the slow ones.
 //!
 //! The numbers of one moment jump about, so those that change are averaged
-//! over the last doubling of the nodes.
+//! over the last doubling of the nodes. How much a sign counts can depend on
+//! the pieces on the board: with few of them most signs tell less.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -45,7 +50,7 @@ const FARTHEST: usize = 12;
 const FROM: u64 = 1 << 18;
 
 /// What the signs are, in their order (`Signs::now`).
-pub(super) const SIGNS: [&str; 9] = [
+pub(super) const SIGNS: [&str; 12] = [
     "proof",
     "disproof",
     "proof_growth",
@@ -55,7 +60,34 @@ pub(super) const SIGNS: [&str; 9] = [
     "guide_defending",
     "pieces",
     "most",
+    "home",
+    "value",
+    "hoped",
 ];
+
+/// The place of the pieces among the signs.
+const PIECES: usize = 7;
+
+/// The most that the network's view of the root counts, in centipawns.
+const DECIDED: i32 = 1500;
+
+/// The guide thinks the attacker's positions won where the logarithm of their
+/// odds is above this, on the average of a doubling of the nodes.
+const HOPED: f64 = 3.0;
+
+/// A search's root, as far as its signs go.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Root {
+    pub(super) hash: u64,
+    /// The pieces on the board, and those that stand where such a piece
+    /// begins.
+    pub(super) pieces: u32,
+    pub(super) home: u32,
+    /// What the network thinks of it for the attacker, in centipawns.
+    pub(super) value: i32,
+    /// The limit on the moves, if any.
+    pub(super) most: Option<u32>,
+}
 
 /// What a search showed over a part of a doubling of its nodes.
 #[derive(Clone, Copy, Default)]
@@ -93,8 +125,7 @@ impl Hasher for Hashed {
 /// What a search keeps to tell its signs.
 #[derive(Default)]
 pub(super) struct Signs {
-    /// The root's hash and pieces, and the limit on the moves, if any.
-    root: Option<(u64, u32, Option<u32>)>,
+    root: Option<Root>,
     /// The nodes searched before the signs began (from a checkpoint), and
     /// when they were last told of the search.
     from: u64,
@@ -121,11 +152,10 @@ struct Size {
 impl Signs {
     /// Starts afresh at `nodes` for a root, or goes on if it is the last
     /// search's.
-    pub(super) fn begin(&mut self, nodes: u64, hash: u64, pieces: u32, most: Option<u32>) {
-        let root = Some((hash, pieces, most));
-        if self.root != root {
+    pub(super) fn begin(&mut self, nodes: u64, root: Root) {
+        if self.root != Some(root) {
             *self = Signs {
-                root,
+                root: Some(root),
                 from: nodes,
                 ..Signs::default()
             };
@@ -198,7 +228,7 @@ impl Signs {
     /// The signs now: none before they saw a whole doubling, nor where nothing
     /// guides the search.
     pub(super) fn now(&self) -> Option<[f64; SIGNS.len()]> {
-        let (_, pieces, most) = self.root?;
+        let root = self.root?;
         if self.nodes < FROM.max(2 * self.from) {
             return None;
         }
@@ -230,6 +260,17 @@ impl Signs {
         };
         let logits = |i: usize| now.logits[i] / now.judged[i].max(1.0);
         let size = bits(self.nodes) - 1;
+        // The doublings before this one, each as it looked when it began, and
+        // the part of this one.
+        let hoped = |size: usize| {
+            let before = sum(size * PARTS, PARTS);
+            match before.judged[1] {
+                0.0 => 0.0,
+                judged => 1.0 / (1.0 + (HOPED - before.logits[1] / judged).exp()),
+            }
+        };
+        let begun = (self.nodes as f64).log2() - size as f64;
+        let whole: f64 = (bits(FROM) - 1..size).map(hoped).sum();
         let below = |doublings: usize| size.saturating_sub(doublings).min(self.sizes.len());
         let sizes = &self.sizes[below(SIZES.end)..below(SIZES.start)];
         let reached: u32 = sizes.iter().map(|size| size.reached).sum();
@@ -245,8 +286,11 @@ impl Signs {
             share(|size| size.refuted),
             logits(1),
             logits(0),
-            f64::from(pieces),
-            f64::from(most.unwrap_or(0)),
+            f64::from(root.pieces),
+            f64::from(root.most.unwrap_or(0)),
+            f64::from(root.home),
+            f64::from(root.value.clamp(-DECIDED, DECIDED)),
+            whole + begun * hoped(size),
         ])
     }
 }
@@ -294,8 +338,9 @@ pub(super) struct Weights {
     /// of how far off it is in doublings, over 4, and of its square, of the
     /// search's size, and of that by how far off.
     pub(super) base: [f64; 6],
-    /// Of each sign, and of it by how near the doubling is.
-    pub(super) signs: [[f64; 2]; SIGNS.len()],
+    /// Of each sign, of it by how near the doubling is, and of it by the
+    /// pieces on the board.
+    pub(super) signs: [[f64; 3]; SIGNS.len()],
 }
 
 impl Weights {
@@ -309,8 +354,8 @@ impl Weights {
             .zip(self.base)
             .map(|(x, weight)| x * weight)
             .sum();
-        for (sign, [always, soon]) in signs.iter().zip(self.signs) {
-            logit += sign * (always + soon * near);
+        for (sign, [always, soon, pieces]) in signs.iter().zip(self.signs) {
+            logit += sign * (always + soon * near + pieces * signs[PIECES]);
         }
         // Never none, nor all.
         1.0 / (1.0 + (-logit.clamp(-20.0, 20.0)).exp())
@@ -401,7 +446,14 @@ mod tests {
     fn signs_tell_how_a_search_goes() {
         let run = |from: u64, guided: bool| {
             let mut signs = Signs::default();
-            signs.begin(from, 7, 12, Some(9));
+            let root = Root {
+                hash: 7,
+                pieces: 12,
+                home: 5,
+                value: -2_000,
+                most: Some(9),
+            };
+            signs.begin(from, root);
             let mut told = None;
             for nodes in (from..=1 << 20).step_by(1024).skip(1) {
                 signs.see(nodes, (nodes as u32, 8));
@@ -439,6 +491,10 @@ mod tests {
             -logit,
             12.0,
             9.0,
+            5.0,
+            -1500.0,
+            // For two doublings
+            2.0 / (1.0 + (HOPED - logit).exp()),
         ];
         for ((sign, expected), name) in signs.unwrap().iter().zip(expected).zip(SIGNS) {
             assert!((sign - expected).abs() < 0.02, "{name}: {sign}");
@@ -472,7 +528,7 @@ mod tests {
     fn steady(ordinary: f64, known: f64, won: f64, refuted: f64) -> Model {
         let weights = |chance: f64| Weights {
             base: [(chance / (1.0 - chance)).ln(), 0.0, 0.0, 0.0, 0.0, 0.0],
-            signs: [[0.0; 2]; SIGNS.len()],
+            signs: [[0.0; 3]; SIGNS.len()],
         };
         Model {
             ordinary: weights(ordinary),

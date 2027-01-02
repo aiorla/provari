@@ -20,6 +20,6 @@ pub(crate) use sfnnv20::{
 pub(crate) mod tests {
     pub(crate) use super::layer::tests::Random;
     pub(crate) use super::sfnnv20::tests::{
-        Evaluations, file_of, network, start_of, taught, walks, whole,
+        Evaluations, file_of, network, start_of, taught, taught_twice, walks, whole,
     };
 }

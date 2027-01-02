@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use shakmaty::{Color, Move};
 
-use crate::chess::format::{self, Walked};
+use crate::chess::format::{self, Walked, Written};
 use crate::chess::position::Position;
 use crate::chess::{Game, key, listed, packed};
 use crate::lines::Verdicts;
@@ -61,6 +61,8 @@ const PASSES: [(u64, usize, u64); 4] = [
 /// Makes the proof of `attacker`'s win from `root`, either side to move
 /// there, smaller within the budget: the refined proof's moves, and what
 /// changed as JSON. The refined proof is for the checker like any other.
+/// `holds` tells whether moves make a proof by the 50-move rule too (`written`),
+/// whose counter the walk here leaves out.
 pub fn refine<P: Game>(
     root: &P,
     attacker: Color,
@@ -68,6 +70,7 @@ pub fn refine<P: Game>(
     tables: &impl Verdicts<P>,
     settings: &Settings,
     search: &mut Search<'_, P>,
+    holds: &dyn Fn(&Moves) -> bool,
 ) -> Result<(Moves, Value), String> {
     if settings.nodes.is_none() && settings.seconds.is_none() {
         return Err("refine needs --nodes or --seconds, the budget of all its tries".into());
@@ -194,7 +197,8 @@ pub fn refine<P: Game>(
             }
             trial.insert(here, Some(m));
             // Kept only if the whole proof still holds and shrinks: positions
-            // it shares keep their old moves, and a repetition voids it.
+            // it shares keep their old moves, and a repetition voids it, or a
+            // higher 50-move counter than those moves win at.
             let trial_listed = if distinct {
                 size(root, attacker, &trial, tables)
             } else {
@@ -206,6 +210,7 @@ pub fn refine<P: Game>(
                 } else {
                     measure.tree < now.tree
                 }
+                && holds(&trial)
             {
                 moves = trial;
                 walk = trial_walk;
@@ -245,15 +250,14 @@ pub fn refine<P: Game>(
     Ok((moves, result))
 }
 
-/// Writes a proof of `attacker`'s win from its moves, in the proof format
+/// A proof of `attacker`'s win by its moves, in the proof format
 /// (`chess::format`), with lines ended by the tables' verdicts where given.
-pub fn write<K: Walked>(
+pub fn written<K: Walked>(
     root: &K::Shakmaty,
     attacker: Color,
     tables: Option<format::Verdicts<'_, K>>,
-    path: &Path,
     moves: &Moves,
-) -> Result<(), String> {
+) -> Result<Written, String> {
     let played = |pos: &Position<K>, _, listed: &[_]| {
         // Before version 4 the tables could also win a position, or lose the one before
         // it, by a capture alone, whose proof holds no move for it then.
@@ -264,9 +268,18 @@ pub fn write<K: Walked>(
         let m = moves.get(&pos.key()).and_then(|m| m.map(packed));
         m.or_else(|| listed.iter().copied().find(wins))
     };
-    let most = crate::format::MOST;
-    let proof = format::write(root, attacker, most, tables, played)?;
-    format::save(path, &proof.bytes)
+    format::write(root, attacker, crate::format::MOST, tables, played)
+}
+
+/// Writes that proof into a file.
+pub fn write<K: Walked>(
+    root: &K::Shakmaty,
+    attacker: Color,
+    tables: Option<format::Verdicts<'_, K>>,
+    path: &Path,
+    moves: &Moves,
+) -> Result<(), String> {
+    format::save(path, &written(root, attacker, tables, moves)?.bytes)
 }
 
 /// The distinct attacker positions a proof lists from its root: tablebase
@@ -323,7 +336,7 @@ mod tests {
     use serde_json::Value;
     use shakmaty::{Color, EnPassantMode, Position as _, fen::Fen, variant::Atomic};
 
-    use super::{Objective, Settings, refine, write};
+    use super::{Objective, Settings, refine, write, written};
     use crate::board::{Atom, Position};
     use crate::dfpn::{Dfpn, Guide};
     use crate::walk::{Moves, strategy};
@@ -404,6 +417,7 @@ mod tests {
                 &(),
                 &settings(objective),
                 &mut tries(root.turn()),
+                &|moves| written::<Atom>(&root, root.turn(), None, moves).is_ok(),
             )
             .unwrap();
             let number = |when: &str| result[format!("{measure}_{when}")].as_u64().unwrap();
@@ -442,6 +456,7 @@ mod tests {
                 &(),
                 &settings(objective),
                 &mut tries(Color::White),
+                &|moves| written::<Atom>(&after, Color::White, None, moves).is_ok(),
             )
             .unwrap();
             let (before, after_refining) = (
@@ -469,7 +484,13 @@ mod tests {
         let mut settings = settings(Objective::Size);
         settings.nodes = None;
         let mut tries = tries(root.turn());
-        assert!(refine(&root, root.turn(), moves, &(), &settings, &mut tries).is_err());
+        let attacker = root.turn();
+        assert!(
+            refine(&root, attacker, moves, &(), &settings, &mut tries, &|_| {
+                true
+            })
+            .is_err()
+        );
     }
 
     #[test]
@@ -486,7 +507,8 @@ mod tests {
                     moves.clone(),
                     &(),
                     &settings,
-                    &mut tries
+                    &mut tries,
+                    &|_| true,
                 )
                 .is_err(),
                 "accepted {bad}"

@@ -867,7 +867,11 @@ impl Stack {
     fn value(&self, transformed: &Transformed) -> i32 {
         let mut sums = self.b0;
         first_layer(&self.w0, transformed, &mut sums);
-        let total = later_layers(self, &sums);
+        Self::evaluation(later_layers(self, &sums))
+    }
+
+    #[inline(always)]
+    fn evaluation(total: i32) -> i32 {
         // The layers count 128 * 64 * 2 to one, where the evaluation counts
         // 600 * 16; then its sixteenths.
         ((i64::from(total) * (600 * 16) / (128 * 64 * 2)) as i32) / 16
@@ -878,12 +882,15 @@ impl Stack {
 /// provability model: taught to foretell what a short search says of a
 /// position, on the network's first layer as it is. There are two for each of
 /// its layer stacks, the first for the attacker's positions, the second for
-/// the defender's.
+/// the defender's. They may have a second output, for the logarithm of the
+/// proof number, which reads the same activations as the first.
 pub struct Taught {
     stacks: Vec<Stack>,
     /// For each raw stack the place of its layers, or none where the
     /// network's own stay, as for positions too rare to teach any.
     stored: [Option<u16>; 2 * STACKS],
+    /// Each stack's second output, a bias and its weights, if they have one.
+    second: Vec<(i32, [i8; LAST])>,
 }
 
 impl Taught {
@@ -903,7 +910,31 @@ impl Taught {
         if stored.iter().flatten().any(missing) {
             return Err("a layer stack that the file lacks".into());
         }
-        Ok(Taught { stacks, stored })
+        Ok(Taught {
+            stacks,
+            stored,
+            second: Vec::new(),
+        })
+    }
+
+    /// Gives every stack a second output: for each in turn its bias, in four
+    /// bytes, and its weights, in one each.
+    pub fn with_second(mut self, bytes: &[u8]) -> Result<Taught, String> {
+        if self.stored.contains(&None) {
+            return Err("a second output needs layers for every stack".into());
+        }
+        let mut file = Reader::new(bytes);
+        for _ in &self.stacks {
+            let bias = file.i32()?;
+            let weights = file.many(LAST, i8::from_le_bytes)?;
+            self.second
+                .push((bias, weights.try_into().expect("a row of weights")));
+        }
+        if file.is_empty() {
+            Ok(self)
+        } else {
+            Err("more second outputs than layer stacks".into())
+        }
     }
 
     /// Which of the raw stacks, two for each of the network's, a position with
@@ -914,8 +945,11 @@ impl Taught {
     }
 
     /// The value of a position for its side to move, `us`, which attacks or
-    /// `defends`, in the units of Atomic's search. The layers were taught on
-    /// the first layer of `network`.
+    /// `defends`, in the game's units. The layers were taught on
+    /// the first layer of `network`. In chess they predict the log proof
+    /// number alongside the network's playing evaluation. Layers with a
+    /// second output give both in one word, as a cache keeps them: `value_of`
+    /// and `second_of` read it.
     #[inline(always)]
     pub fn output_for<K: Inputs>(
         &self,
@@ -925,13 +959,42 @@ impl Taught {
         us: Color,
         defends: bool,
     ) -> i32 {
-        let stack = Taught::stack(accumulator, us, defends);
-        let value = match self.stored[stack] {
-            Some(place) => self.stacks[usize::from(place)].value(transformed),
-            None => network.value_of(stack / 2, transformed),
+        let units = |value: i32| {
+            let (numerator, denominator) = K::UNITS;
+            (i64::from(value) * numerator / denominator) as i32
         };
-        let (numerator, denominator) = Atom::UNITS;
-        (i64::from(value) * numerator / denominator) as i32
+        let stack = Taught::stack(accumulator, us, defends);
+        let Some(place) = self.stored[stack].map(usize::from) else {
+            return units(network.value_of(stack / 2, transformed));
+        };
+        let layers = &self.stacks[place];
+        let Some((bias, weights)) = self.second.get(place) else {
+            return units(layers.value(transformed));
+        };
+        let mut sums = layers.b0;
+        first_layer(&layers.w0, transformed, &mut sums);
+        let (value, second) = read_outputs(layers, &sums, |inputs| {
+            bias.wrapping_add(dot(weights, inputs))
+        });
+        let half = |number: i32| number.clamp(i16::MIN.into(), i16::MAX.into());
+        // The layers count 128 * 64 * 2 to one.
+        half(second / 16) << 16 | half(units(Stack::evaluation(value))) & 0xffff
+    }
+
+    /// The value in what `output_for` gives.
+    #[inline(always)]
+    pub fn value_of(&self, output: i32) -> i32 {
+        if self.second.is_empty() {
+            output
+        } else {
+            i32::from(output as i16)
+        }
+    }
+
+    /// The second output in it, in 1024ths.
+    #[inline(always)]
+    pub fn second_of(output: i32) -> i16 {
+        (output >> 16) as i16
     }
 
     /// The same, computed from scratch.
@@ -953,10 +1016,10 @@ impl Taught {
 /// their order in a file, of `HALF` weights each.
 pub const ROWS: usize = THREATS + PAIRS + BLOCKS * BLOCK;
 
-/// The rows that each side's first layer sums for a position of Atomic, for a
+/// The rows that each side's first layer sums for a board in chess or Atomic, for a
 /// trainer, and the raw stack (`Taught::stack`) of its side to move as the
 /// attacker.
-pub fn inputs(pos: &Position<Atom>, rows: &mut [Vec<u32>; 2]) -> usize {
+pub fn inputs<K: Kind>(pos: &Position<K>, rows: &mut [Vec<u32>; 2]) -> usize {
     let board = Board::of(pos);
     let threatened = board.rows();
     for (side, rows) in rows.iter_mut().enumerate() {
@@ -2310,10 +2373,20 @@ fn first_layer_portable(weights: &[i8], transformed: &Transformed, sums: &mut [i
 /// away.
 #[inline]
 fn later_layers(stack: &Stack, sums: &[i32; FC0]) -> i32 {
+    read_outputs(stack, sums, |_| ()).0
+}
+
+/// The same, with what `extra` makes of the activations that the output reads.
+#[inline]
+fn read_outputs<T>(
+    stack: &Stack,
+    sums: &[i32; FC0],
+    extra: impl FnOnce(&[u8; LAST]) -> T,
+) -> (i32, T) {
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("dotprod") {
         // SAFETY: the processor has the dot-product instructions.
-        return unsafe { later_layers_dotprod(stack, sums) };
+        return unsafe { later_layers_dotprod(stack, sums, extra) };
     }
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx512bw")
@@ -2321,22 +2394,23 @@ fn later_layers(stack: &Stack, sums: &[i32; FC0]) -> i32 {
         && std::arch::is_x86_feature_detected!("avx512vnni")
     {
         // SAFETY: the processor has AVX-512BW + AVX-512VL + AVX-512VNNI.
-        return unsafe { avx512::later_layers(stack, sums) };
+        return unsafe { avx512::later_layers(stack, sums, extra) };
     }
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2.
-        return unsafe { avx2::later_layers(stack, sums) };
+        return unsafe { avx2::later_layers(stack, sums, extra) };
     }
     #[cfg(target_feature = "simd128")]
-    return later_layers_with(stack, sums, simd128::dot);
-    #[cfg(not(target_feature = "simd128"))]
-    later_layers_portable(stack, sums)
+    let dot = simd128::dot;
+    let inputs = hidden(stack, sums, dot);
+    (output(stack, sums, &inputs, dot), extra(&inputs))
 }
 
-#[cfg_attr(target_feature = "simd128", allow(dead_code))]
+#[cfg(test)]
 fn later_layers_portable(stack: &Stack, sums: &[i32; FC0]) -> i32 {
-    later_layers_with(stack, sums, dot)
+    let inputs = hidden(stack, sums, dot);
+    output(stack, sums, &inputs, dot)
 }
 
 /// Both activations of 32 `i32` sums into 64 bytes on NEON: `squared` first,
@@ -2385,7 +2459,11 @@ unsafe fn activations_neon<const BITS: i32, const SQ_SHIFT: i32>(
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
 #[inline]
-unsafe fn later_layers_dotprod(stack: &Stack, sums: &[i32; FC0]) -> i32 {
+unsafe fn later_layers_dotprod<T>(
+    stack: &Stack,
+    sums: &[i32; FC0],
+    extra: impl FnOnce(&[u8; LAST]) -> T,
+) -> (i32, T) {
     use std::arch::aarch64::{
         vaddq_s32, vaddvq_s32, vdotq_s32, vdupq_n_s32, vld1q_s8, vld1q_s32, vpaddq_s32, vst1q_s32,
     };
@@ -2430,17 +2508,20 @@ unsafe fn later_layers_dotprod(stack: &Stack, sums: &[i32; FC0]) -> i32 {
         t1 = vdotq_s32(t1, vld1q_s8(w2.add(112)), vld1q_s8(in_ptr.add(112)));
         vaddvq_s32(vaddq_s32(t0, t1))
     };
-    stack
-        .b2
-        .wrapping_add(output)
-        .wrapping_add(sums[FC0 - 2])
-        .wrapping_sub(sums[FC0 - 1])
+    (
+        stack
+            .b2
+            .wrapping_add(output)
+            .wrapping_add(sums[FC0 - 2])
+            .wrapping_sub(sums[FC0 - 1]),
+        extra(&inputs),
+    )
 }
 
-/// `later_layers` with the sum `dot` gives of weights times inputs, of 64
-/// or 128 each.
+/// The activations of both hidden layers, which an output reads. `dot` gives
+/// the sum of weights times inputs, of 64 or 128 each.
 #[inline(always)]
-fn later_layers_with(stack: &Stack, sums: &[i32; FC0], dot: impl Fn(&[i8], &[u8]) -> i32) -> i32 {
+fn hidden(stack: &Stack, sums: &[i32; FC0], dot: impl Fn(&[i8], &[u8]) -> i32) -> [u8; LAST] {
     let mut inputs = [0u8; LAST];
     let (first, second) = inputs.split_at_mut(2 * FC0);
     for (index, &sum) in sums.iter().enumerate() {
@@ -2453,13 +2534,24 @@ fn later_layers_with(stack: &Stack, sums: &[i32; FC0], dot: impl Fn(&[i8], &[u8]
         second[index] = squared(sum, WEIGHT_SCALE_BITS);
         second[FC1 + index] = clipped(sum, WEIGHT_SCALE_BITS);
     }
+    inputs
+}
+
+#[inline(always)]
+fn output(
+    stack: &Stack,
+    sums: &[i32; FC0],
+    inputs: &[u8; LAST],
+    dot: impl Fn(&[i8], &[u8]) -> i32,
+) -> i32 {
     stack
         .b2
-        .wrapping_add(dot(&stack.w2, &inputs))
+        .wrapping_add(dot(&stack.w2, inputs))
         .wrapping_add(sums[FC0 - 2])
         .wrapping_sub(sums[FC0 - 1])
 }
 
+#[inline(always)]
 fn dot(weights: &[i8], inputs: &[u8]) -> i32 {
     weights
         .iter()
@@ -2709,7 +2801,11 @@ mod avx2 {
     ///
     /// The processor must have AVX2.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn later_layers(stack: &Stack, sums: &[i32; FC0]) -> i32 {
+    pub unsafe fn later_layers<T>(
+        stack: &Stack,
+        sums: &[i32; FC0],
+        extra: impl FnOnce(&[u8; LAST]) -> T,
+    ) -> (i32, T) {
         assert!(stack.w1.len() == FC1 * 2 * FC0);
         let ones = _mm256_set1_epi16(1);
         let mut inputs = [0u8; LAST];
@@ -2768,11 +2864,14 @@ mod avx2 {
             pairs,
             _mm_shuffle_epi32::<0b10_11_00_01>(pairs),
         ));
-        stack
-            .b2
-            .wrapping_add(output)
-            .wrapping_add(sums[FC0 - 2])
-            .wrapping_sub(sums[FC0 - 1])
+        (
+            stack
+                .b2
+                .wrapping_add(output)
+                .wrapping_add(sums[FC0 - 2])
+                .wrapping_sub(sums[FC0 - 1]),
+            extra(&inputs),
+        )
     }
 
     /// Both activations of 32 sums, into 64 bytes: `squared`'s, then
@@ -3086,7 +3185,11 @@ mod avx512 {
     ///
     /// The processor must have AVX-512BW + AVX-512VL + AVX-512VNNI.
     #[target_feature(enable = "avx512bw,avx512vl,avx512vnni")]
-    pub unsafe fn later_layers(stack: &Stack, sums: &[i32; FC0]) -> i32 {
+    pub unsafe fn later_layers<T>(
+        stack: &Stack,
+        sums: &[i32; FC0],
+        extra: impl FnOnce(&[u8; LAST]) -> T,
+    ) -> (i32, T) {
         assert!(stack.w1.len() == FC1 * 2 * FC0);
         let zero = _mm512_setzero_si512();
         let mut inputs = [0u8; LAST];
@@ -3142,11 +3245,14 @@ mod avx512 {
             let t = _mm512_dpbusd_epi32(t0, x1, _mm512_loadu_si512(w2.add(64).cast()));
             _mm512_reduce_add_epi32(t)
         };
-        stack
-            .b2
-            .wrapping_add(output)
-            .wrapping_add(sums[FC0 - 2])
-            .wrapping_sub(sums[FC0 - 1])
+        (
+            stack
+                .b2
+                .wrapping_add(output)
+                .wrapping_add(sums[FC0 - 2])
+                .wrapping_sub(sums[FC0 - 1]),
+            extra(&inputs),
+        )
     }
 }
 
@@ -3493,6 +3599,26 @@ pub(crate) mod tests {
         (places.collect(), bytes.collect())
     }
 
+    /// The same with a place for every stack, and a second output for each.
+    pub(crate) fn taught_twice() -> (Vec<Option<u16>>, Vec<u8>, Vec<u8>) {
+        let (mut places, bytes) = taught();
+        for (raw, place) in places.iter_mut().enumerate() {
+            place.get_or_insert(raw as u16 % 2);
+        }
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        let second = (0..2 * STACKS / 3).flat_map(|_| {
+            let bias = (random.next() % 40_000) as i32 - 20_000;
+            let weights = std::array::from_fn::<_, LAST, _>(|_| (random.next() % 61) as u8);
+            [
+                &bias.to_le_bytes()[..],
+                &weights.map(|w| w.wrapping_sub(30)),
+            ]
+            .concat()
+        });
+        let second = second.collect();
+        (places, bytes, second)
+    }
+
     /// A trainer sums a position's rows to what the network's first layer has,
     /// and finds the position's stack.
     #[test]
@@ -3559,6 +3685,56 @@ pub(crate) mod tests {
         assert!(Taught::new(places.clone(), &bytes[..bytes.len() - 1]).is_err());
         assert!(Taught::new(places.clone(), &bytes[..bytes.len() / 2]).is_err());
         assert!(Taught::new(places[1..].to_vec(), &bytes).is_err());
+    }
+
+    /// A second output comes with the value that the layers give without it, in
+    /// one word, and is its own weights' sum over the same activations.
+    #[test]
+    fn taught_layers_give_two_outputs_in_a_word() {
+        let (places, bytes, second) = taught_twice();
+        let read = || Taught::new(places.clone(), &bytes).unwrap();
+        let (one, two) = (read(), read().with_second(&second).unwrap());
+        let network = network();
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/1P4pp/8/2pP4/8/8/p5PP/R3K2R b KQkq - 0 1",
+            "8/1p4pp/2pk4/8/P6P/7B/1PP5/6K1 w - - 1 20",
+        ] {
+            let pos: Position = from_fen(fen).unwrap();
+            let mut accumulator = Accumulator::default();
+            network.refresh(&pos, &mut accumulator);
+            let mut transformed = Transformed::default();
+            network.transform_at(&accumulator, &pos, &mut transformed);
+            for defends in [false, true] {
+                let small = |number: i32| number.clamp(i16::MIN.into(), i16::MAX.into());
+                let output = two.evaluate(network, &pos, defends);
+                let value = one.evaluate(network, &pos, defends);
+                assert_eq!(one.value_of(value), value);
+                assert_eq!(two.value_of(output), small(value), "{fen}");
+                let place = places[Taught::stack(&accumulator, pos.turn(), defends)].unwrap();
+                let (stack, own) = (&two.stacks[usize::from(place)], usize::from(place) * 132);
+                let mut sums = stack.b0;
+                first_layer(&stack.w0, &transformed, &mut sums);
+                let (bias, weights) = second[own..own + 132].split_at(4);
+                let weights: Vec<i8> = weights.iter().map(|&w| w as i8).collect();
+                let sum = i32::from_le_bytes(bias.try_into().unwrap())
+                    + dot(&weights, &hidden(stack, &sums, dot));
+                assert_eq!(
+                    i32::from(Taught::second_of(output)),
+                    small(sum / 16),
+                    "{fen}"
+                );
+            }
+        }
+        assert!(read().with_second(&second[1..]).is_err());
+        assert!(
+            read()
+                .with_second(&[&second[..], &[0; 132]].concat())
+                .is_err()
+        );
+        let (places, bytes) = taught();
+        let some = Taught::new(places, &bytes).unwrap();
+        assert!(some.with_second(&second).is_err());
     }
 
     /// The test network, read once.
@@ -4426,11 +4602,11 @@ pub(crate) mod tests {
                 1 => plain.map(|sum| sum >> 9),
                 _ => std::array::from_fn(|_| random.next() as i32),
             };
-            assert_eq!(
-                later_layers(&stack, &sums),
-                later_layers_portable(&stack, &sums),
-                "trial {trial}"
-            );
+            let expected = later_layers_portable(&stack, &sums);
+            assert_eq!(later_layers(&stack, &sums), expected, "trial {trial}");
+            let (first, second) = read_outputs(&stack, &sums, |values| dot(&stack.w2, values));
+            assert_eq!(first, expected);
+            assert_eq!(second, dot(&stack.w2, &hidden(&stack, &sums, dot)));
         }
         // Boundary sums around saturation thresholds of `squared` and `clipped`.
         const EDGES: [i32; 16] = [

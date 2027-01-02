@@ -2,12 +2,14 @@
 //! numbers, in clusters of four entries that share a cache line, behind a
 //! filter of the positions it may hold while the filter is sparse. A new
 //! entry replaces the one whose search took the least work, the cheapest to
-//! redo.
+//! redo. A search that is very short of memory can have six entries share a
+//! line instead (`compact`). Then open numbers round up, work has four steps
+//! per doubling, and mates and refutations keep all their bits.
 //!
 //! Threads may share a table (`shared`). An entry is two words, written one
 //! after the other, so a thread can read one word of an entry that another
-//! is writing; shared, an entry's check bits are kept mixed with its second
-//! word, so that a slot read half old and half new reads as another
+//! is writing; shared, an entry's check bits are kept mixed with the data
+//! in its second word, so that a slot read half old and half new reads as another
 //! position's, a miss. The filter's bits are then set by atomic operations,
 //! so that none is lost, and not counted, which would have the threads wait
 //! on one another for the count: they look at a sample of the filter now and
@@ -21,6 +23,9 @@
 //! compiles WebAssembly's atomic reads as atomic adds of zero: each read takes
 //! the flag's cache line from the other threads' caches, as a write does.
 
+mod compact;
+
+use self::compact::Compact;
 use std::collections::TryReserveError;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{self, Read, Write};
@@ -63,12 +68,25 @@ impl Known {
             }
         } else {
             Known::Refuted {
-                cycle: (first != 0).then_some(first),
-                from: meta & 0xff,
+                cycle: (first != 0 && meta & WHOLE_KEY == 0).then_some(first),
+                from: meta & (WHOLE_KEY - 1),
             }
         }
     }
+
+    /// Whether a slot with a key's check holds a refutation made for another
+    /// key (`Table::keep_whole_keys`).
+    #[inline(always)]
+    fn is_foreign(head: u64, tail: u64, key: u64) -> bool {
+        tail as u32 == 0
+            && (tail >> 32) as u32 & WHOLE_KEY != 0
+            && (head >> 32) as u32 != key as u32
+    }
 }
+
+/// Marks a refutation whose first number is its key's low half, above its
+/// counter, which the 50-move rule keeps smaller.
+const WHOLE_KEY: u32 = 1 << 7;
 
 /// Bits of a hash that tell positions in the same cluster apart; never zero,
 /// which marks an empty slot.
@@ -81,7 +99,7 @@ pub fn check(hash: u64) -> u32 {
 const FILTER_BITS: u32 = 25;
 
 /// How many consecutive numbers of attacker moves left share a cluster in
-/// `bounded` keys: as many as a cluster has slots.
+/// `bounded` keys: as many as an ordinary cluster has slots.
 pub const BOUNDS: u32 = 4;
 
 /// The fewest clusters `Table::new` makes, 16 KB: enough that no two numbers of
@@ -112,8 +130,9 @@ pub fn bounded(hash: u64, left: u32) -> u64 {
 /// disproof number and the meta, the work behind the entry, saturating,
 /// above the refutation's counter or the byte for how an open position
 /// began. The first number is the proof number, for a refutation (disproof
-/// zero) the single repeated ancestor's check bits (or zero for any line),
-/// and for a mate in one zero, with its move's bits as the disproof number.
+/// zero) the single repeated ancestor's check bits (or, for any line, zero or
+/// under `WHOLE_KEY` the key's low half), and for a mate in one zero, with its
+/// move's bits as the disproof number.
 #[derive(Default)]
 #[repr(C)]
 struct Slot {
@@ -140,8 +159,29 @@ struct Cluster {
     slots: [Slot; 4],
 }
 
+enum Clusters {
+    Full(Vec<Cluster>),
+    Compact(Vec<Compact>),
+}
+
+impl Clusters {
+    fn len(&self) -> usize {
+        match self {
+            Self::Full(lines) => lines.len(),
+            Self::Compact(lines) => lines.len(),
+        }
+    }
+
+    fn slots(&self) -> usize {
+        match self {
+            Self::Full(_) => 4,
+            Self::Compact(_) => compact::SLOTS,
+        }
+    }
+}
+
 pub struct Table {
-    clusters: Vec<Cluster>,
+    clusters: Clusters,
     /// The bits `index` turns a hash's low half by: as many as the clusters
     /// have where they are a power of two, so that the half's lowest bits
     /// pick the cluster, as a mask would; else none.
@@ -159,15 +199,19 @@ pub struct Table {
     filtering: AtomicBool,
     /// Whether threads share the table.
     shared: bool,
+    /// Whether refutations keep their whole keys (`keep_whole_keys`).
+    whole_keys: bool,
 }
 
 impl Table {
     /// A table of at most `megabytes`, and at least `LEAST_CLUSTERS`, for
     /// threads to share or not, unless its memory cannot be had.
     pub fn new(megabytes: usize, shared: bool) -> Result<Table, TryReserveError> {
-        let clusters = megabytes.saturating_mul(1 << 20) / size_of::<Cluster>();
-        let clusters = clusters.max(LEAST_CLUSTERS);
-        Table::with_clusters(clusters, shared)
+        Table::with_clusters(Self::clusters_for(megabytes), shared)
+    }
+
+    pub(crate) fn clusters_for(megabytes: usize) -> usize {
+        (megabytes.saturating_mul(1 << 20) / size_of::<Cluster>()).max(LEAST_CLUSTERS)
     }
 
     /// A table of `clusters` clusters (clamped to the indexable range), for
@@ -180,18 +224,38 @@ impl Table {
         } else {
             0
         };
-        // Eight bits an entry, as long as the filter stays in the cache.
+        // 32 bits a cluster, as long as the filter stays in the cache.
         let bits = (clusters * 32)
             .next_power_of_two()
             .clamp(1 << 20, 1 << FILTER_BITS);
         Ok(Table {
-            clusters: large(clusters)?,
+            clusters: Clusters::Full(large(clusters)?),
             turn,
             filter: Filter::new(bits)?,
             inserted: AtomicUsize::new(0),
             filtering: AtomicBool::new(true),
             shared,
+            whole_keys: false,
         })
+    }
+
+    /// Has six entries share each line from now on, in the same memory, for a
+    /// table that holds none yet. Of no use after an error.
+    pub(crate) fn compact(&mut self) -> Result<(), TryReserveError> {
+        let lines = self.clusters.len();
+        // The old lines go first, so that the memory is never taken twice.
+        self.clusters = Clusters::Compact(Vec::new());
+        self.clusters = Clusters::Compact(large(lines)?);
+        Ok(())
+    }
+
+    /// Has each refutation on any line keep all 64 bits of its key from now on,
+    /// so that it counts for no other position, in a table that isn't compact.
+    /// By the check and the cluster alone a full table takes one position for
+    /// another about once in a billion lookups.
+    #[cfg(any(feature = "known", test))]
+    pub(crate) fn keep_whole_keys(&mut self) {
+        self.whole_keys = true;
     }
 
     /// How many clusters the table holds.
@@ -206,7 +270,10 @@ impl Table {
 
     /// Forgets every entry, as a new table of the same size.
     pub fn clear(&mut self) {
-        zero(&mut self.clusters);
+        match &mut self.clusters {
+            Clusters::Compact(lines) => zero(lines),
+            Clusters::Full(lines) => zero(lines),
+        }
         zero(&mut self.filter.words);
         *self.filter.set.get_mut() = 0;
         *self.inserted.get_mut() = 0;
@@ -216,7 +283,11 @@ impl Table {
     /// Starts loading the cluster a position would be in, so that a lookup
     /// soon after does not wait for memory.
     pub fn prefetch(&self, hash: u64) {
-        prefetch(&self.clusters[self.index(hash)]);
+        let index = self.index(hash);
+        match &self.clusters {
+            Clusters::Full(lines) => prefetch(&lines[index]),
+            Clusters::Compact(lines) => prefetch(&lines[index]),
+        }
     }
 
     /// Starts loading the filter's word for a position, so that `may_hold`
@@ -269,7 +340,12 @@ impl Table {
             return None;
         }
         let check = check(hash);
-        let (head, tail) = self.cluster(hash).slots.iter().find_map(|slot| {
+        let index = self.index(hash);
+        let cluster = match &self.clusters {
+            Clusters::Full(lines) => &lines[index],
+            Clusters::Compact(lines) => return lines[index].get(check, self.shared),
+        };
+        let (head, tail) = cluster.slots.iter().find_map(|slot| {
             let head = slot.head.load(Relaxed);
             if self.shared {
                 let tail = slot.tail.load(Relaxed);
@@ -278,55 +354,47 @@ impl Table {
                 (head as u32 == check).then(|| (head, slot.tail.load(Relaxed)))
             }
         })?;
-        Some(Known::of(head, tail))
+        (!Known::is_foreign(head, tail, hash)).then(|| Known::of(head, tail))
     }
 
-    /// The work behind a position's entry as `put` got it, 0 without one.
+    /// The work behind a position's entry (its rank in a compact table), 0 without one.
     #[inline(always)]
     pub fn work(&self, hash: u64, filtering: bool) -> u64 {
         if !self.may_hold(hash, filtering) {
             return 0;
         }
         let check = check(hash);
-        let slots = &self.cluster(hash).slots;
-        let tail = slots.iter().find_map(|slot| {
-            let (head, tail) = (slot.head.load(Relaxed), slot.tail.load(Relaxed));
-            let held = head as u32 ^ if self.shared { mix(tail) } else { 0 };
-            (held == check).then_some(tail)
-        });
-        tail.map_or(0, |tail| u64::from(work_of(tail)))
+        self.entries(self.index(hash))
+            .find_map(|(head, tail)| (head as u32 == check).then(|| u64::from(work_of(tail))))
+            .unwrap_or(0)
     }
 
     /// Whether the table holds anything of a position for `left` attacker moves
     /// left or for a number whose key shares its cluster (`bounded`).
     #[inline(always)]
     pub fn holds_near(&self, hash: u64, left: u32, filtering: bool) -> bool {
-        let slots = &self.cluster(bounded(hash, left)).slots;
-        self.may_hold(hash, filtering) && slots.iter().any(|slot| self.shares(slot, hash))
-    }
-
-    /// Whether a slot's entry is of the position of a hash, for any number of
-    /// moves left: an empty slot may say so.
-    #[inline(always)]
-    fn shares(&self, slot: &Slot, hash: u64) -> bool {
-        (self.check_of(slot) ^ (hash >> 32) as u32) << (u32::BITS - FILTER_BITS) == 0
+        self.may_hold(hash, filtering)
+            && self
+                .entries(self.index(bounded(hash, left)))
+                .any(|(head, _)| {
+                    (head as u32 ^ (hash >> 32) as u32) << (u32::BITS - FILTER_BITS) == 0
+                })
     }
 
     /// What the table holds of a position for the other numbers of attacker
     /// moves left whose keys share the cluster of its key with `left`
     /// (`bounded`), each with its number.
     pub fn others(&self, hash: u64, left: u32) -> impl Iterator<Item = (u32, Known)> + '_ {
-        let slots = &self.cluster(bounded(hash, left)).slots;
         let first = left - left % BOUNDS;
-        slots.iter().filter_map(move |slot| {
-            // Both words are read once, so that the check vouches for what
-            // they say though another thread writes them meanwhile.
-            let (head, tail) = (slot.head.load(Relaxed), slot.tail.load(Relaxed));
-            let held = head as u32 ^ if self.shared { mix(tail) } else { 0 };
-            let other = (first..first + BOUNDS)
-                .find(|&other| other != left && check(bounded(hash, other)) == held)?;
-            Some((other, Known::of(head, tail)))
-        })
+        // All numbers that share the cluster share the key's low half.
+        let key = bounded(hash, left);
+        self.entries(self.index(key))
+            .filter_map(move |(head, tail)| {
+                let held = head as u32;
+                let other = (first..first + BOUNDS)
+                    .find(|&other| other != left && check(bounded(hash, other)) == held)?;
+                (!Known::is_foreign(head, tail, key)).then(|| (other, Known::of(head, tail)))
+            })
     }
 
     /// Stores what is known with the work behind it, over the position's old
@@ -334,6 +402,21 @@ impl Table {
     /// whether the filter is still read.
     #[inline(always)]
     pub fn put(&self, hash: u64, known: Known, work: u64, filtering: bool) -> bool {
+        let check = check(hash);
+        let index = self.index(hash);
+        match &self.clusters {
+            Clusters::Compact(lines) => lines[index].put(self.shared, check, known, work),
+            Clusters::Full(lines) => self.put_full(&lines[index], hash, known, work),
+        }
+        let filtering = self.insert(check, filtering);
+        if !self.shared {
+            add(&self.inserted, 1, false);
+        }
+        filtering
+    }
+
+    #[inline(always)]
+    fn put_full(&self, cluster: &Cluster, hash: u64, known: Known, work: u64) {
         let check = check(hash);
         let (first, disproof, last) = match known {
             Known::Open {
@@ -346,7 +429,11 @@ impl Table {
             }
             Known::Refuted { cycle, from } => {
                 debug_assert_ne!(cycle, Some(0), "table::check is never zero");
-                (cycle.unwrap_or(0), 0, from.min(0xff))
+                let from = from.min(WHOLE_KEY - 1);
+                match cycle {
+                    None if self.whole_keys => (hash as u32, 0, from | WHOLE_KEY),
+                    _ => (cycle.unwrap_or(0), 0, from),
+                }
             }
             // A move's bits are never zero.
             Known::Mate(m) => (0, u32::from(m), 0),
@@ -359,7 +446,7 @@ impl Table {
             check
         };
         let head = u64::from(kept) | u64::from(first) << 32;
-        let slots = &self.clusters[self.index(hash)].slots;
+        let slots = &cluster.slots;
         let mut target = 0;
         let mut best_key = (true, u32::MAX);
         for (i, slot) in slots.iter().enumerate() {
@@ -387,11 +474,6 @@ impl Table {
         }
         slots[target].head.store(head, Relaxed);
         slots[target].tail.store(tail, Relaxed);
-        let filtering = self.insert(check, filtering);
-        if !self.shared {
-            add(&self.inserted, 1, false);
-        }
-        filtering
     }
 
     /// Adds a thread's filter insertions to the count since the last
@@ -411,29 +493,31 @@ impl Table {
         self.filtering.store(false, Relaxed);
     }
 
-    /// The check bits of a slot's position, zero for none.
-    fn check_of(&self, slot: &Slot) -> u32 {
-        let head = slot.head.load(Relaxed) as u32;
-        if self.shared {
-            head ^ mix(slot.tail.load(Relaxed))
-        } else {
-            head
-        }
+    /// Unmixed entries for a whole line. Each word is read just once.
+    fn entries(&self, index: usize) -> impl Iterator<Item = (u64, u64)> + '_ {
+        (0..self.clusters.slots()).map(move |i| match &self.clusters {
+            Clusters::Full(lines) => {
+                let slot = &lines[index].slots[i];
+                let mut head = slot.head.load(Relaxed);
+                let tail = slot.tail.load(Relaxed);
+                if self.shared {
+                    head ^= u64::from(mix(tail));
+                }
+                (head, tail)
+            }
+            Clusters::Compact(lines) => lines[index].entry(i, self.shared),
+        })
     }
 
-    /// The share of slots taken, from up to 65,536 clusters spread over the
-    /// table.
+    /// The share of slots taken, from up to 65,536 clusters spread over the table.
     pub fn fill(&self) -> f64 {
         let step = (self.clusters.len() / 65_536).max(1);
-        let sampled = self.clusters.iter().step_by(step);
-        let (taken, slots) = sampled.fold((0, 0), |(taken, slots), cluster| {
-            let held = cluster
-                .slots
-                .iter()
-                .filter(|slot| self.check_of(slot) != 0)
-                .count();
-            (taken + held, slots + cluster.slots.len())
-        });
+        let sampled = (0..self.clusters.len()).step_by(step);
+        let slots = sampled.len() * self.clusters.slots();
+        let taken = sampled
+            .flat_map(|i| self.entries(i))
+            .filter(|&(head, _)| head as u32 != 0)
+            .count();
         taken as f64 / slots as f64
     }
 
@@ -452,14 +536,15 @@ impl Table {
     /// Returns whether the filter is read.
     pub fn rebuild_filter(&self, elsewhere: impl Iterator<Item = u32>, held: usize) -> bool {
         self.inserted.store(0, Relaxed);
-        let positions = self.fill() * (self.clusters.len() * 4) as f64 + held as f64;
+        let positions =
+            self.fill() * (self.clusters.len() * self.clusters.slots()) as f64 + held as f64;
         if !self.filtering() && positions > 0.29 * self.filter.bits() as f64 {
             return false;
         }
         self.filter.clear();
-        for cluster in &self.clusters {
-            for slot in &cluster.slots {
-                let check = self.check_of(slot);
+        for index in 0..self.clusters.len() {
+            for (head, _) in self.entries(index) {
+                let check = head as u32;
                 if check != 0 {
                     self.filter.insert(check);
                 }
@@ -480,33 +565,22 @@ impl Table {
         ((u64::from(low) * self.clusters.len() as u64) >> 32) as usize
     }
 
-    fn cluster(&self, hash: u64) -> &Cluster {
-        &self.clusters[self.index(hash)]
-    }
-
-    /// Bitmask of occupied slots in a cluster (`bit i` set when slot `i` holds
-    /// an entry).
     #[cfg(not(target_arch = "wasm32"))]
-    fn cluster_mask(cluster: &Cluster) -> u8 {
-        let mut mask = 0u8;
-        for (bit, slot) in cluster.slots.iter().enumerate() {
-            if slot.head.load(Relaxed) != 0 || slot.tail.load(Relaxed) != 0 {
-                mask |= 1 << bit;
-            }
-        }
-        mask
+    fn occupied(&self, index: usize) -> bool {
+        self.entries(index).any(|(head, _)| head as u32 != 0)
     }
 
-    /// Streams occupied slots in canonical (unmixed, little-endian) form as
-    /// dense cluster runs, terminated by a `(0, 0)` sentinel. Shared, only
-    /// while no other thread writes to the table.
+    /// Streams the number of slots per cluster, then occupied slots in
+    /// canonical (unmixed, little-endian) form as dense cluster runs, ending
+    /// with a `(0, 0)` sentinel. Shared, only while no other thread writes.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn write_entries(&self, out: &mut impl Write) -> io::Result<()> {
+        out.write_all(&[self.clusters.slots() as u8])?;
         let total = self.clusters.len();
         let mut i = 0;
         while i < total {
             let start = i;
-            while i < total && Self::cluster_mask(&self.clusters[i]) == 0 {
+            while i < total && !self.occupied(i) {
                 i += 1;
             }
             let skip = (i - start) as u64;
@@ -514,23 +588,19 @@ impl Table {
                 break;
             }
             let run_start = i;
-            while i < total && Self::cluster_mask(&self.clusters[i]) != 0 {
+            while i < total && self.occupied(i) {
                 i += 1;
             }
             let run = (i - run_start) as u64;
             out.write_all(&skip.to_le_bytes())?;
             out.write_all(&run.to_le_bytes())?;
-            for cluster in &self.clusters[run_start..i] {
+            for index in run_start..i {
                 let mut mask = 0u8;
-                let mut buf = [0u8; 1 + 4 * 16];
+                let mut buf = [0u8; 1 + compact::SLOTS * 16];
                 let mut pos = 1;
-                for (bit, slot) in cluster.slots.iter().enumerate() {
-                    let (mut head, tail) = (slot.head.load(Relaxed), slot.tail.load(Relaxed));
-                    if head == 0 && tail == 0 {
+                for (bit, (head, tail)) in self.entries(index).enumerate() {
+                    if head as u32 == 0 {
                         continue;
-                    }
-                    if self.shared {
-                        head ^= u64::from(mix(tail));
                     }
                     mask |= 1 << bit;
                     buf[pos..pos + 8].copy_from_slice(&head.to_le_bytes());
@@ -564,6 +634,16 @@ impl Table {
             ));
         }
         let damaged = |error: io::Error| format!("damaged checkpoint table: {error}");
+        let mut width = [0];
+        input.read_exact(&mut width).map_err(damaged)?;
+        let width = usize::from(width[0]);
+        if !matches!(width, 4 | compact::SLOTS) {
+            return Err("damaged checkpoint table: invalid cluster width".into());
+        }
+        if !skip_apply && width > self.clusters.slots() {
+            self.compact()
+                .map_err(|error| format!("no memory for the checkpoint's table: {error}"))?;
+        }
         let mut index = 0usize;
         let mut pair = [0u8; 16];
         loop {
@@ -592,11 +672,11 @@ impl Table {
                 let mut mask = [0u8; 1];
                 input.read_exact(&mut mask).map_err(damaged)?;
                 let mask = mask[0];
-                if mask == 0 || mask > 0x0f {
+                if mask == 0 || mask >> width != 0 {
                     return Err("damaged checkpoint table: invalid cluster mask".into());
                 }
                 let mut raw = [0u8; 16];
-                for bit in 0..4 {
+                for bit in 0..width {
                     if mask & (1 << bit) == 0 {
                         continue;
                     }
@@ -606,13 +686,36 @@ impl Table {
                     if head as u32 == 0 {
                         return Err("damaged checkpoint table: zero check bits".into());
                     }
-                    if !skip_apply {
-                        if self.shared {
-                            head ^= u64::from(mix(tail));
+                    if skip_apply {
+                        continue;
+                    }
+                    match &self.clusters {
+                        Clusters::Full(lines) => {
+                            if self.shared {
+                                head ^= u64::from(mix(tail));
+                            }
+                            let slot = &lines[cluster_idx].slots[bit];
+                            slot.head.store(head, Relaxed);
+                            slot.tail.store(tail, Relaxed);
                         }
-                        let slot = &self.clusters[cluster_idx].slots[bit];
-                        slot.head.store(head, Relaxed);
-                        slot.tail.store(tail, Relaxed);
+                        Clusters::Compact(lines) => {
+                            // A search can turn out short of memory only on resume.
+                            let work = work_of(tail);
+                            let rank = if width == 4 {
+                                compact::rank(u64::from(work))
+                            } else if work <= 127 {
+                                work as u16
+                            } else {
+                                return Err("damaged checkpoint table: invalid rank".into());
+                            };
+                            let known = Known::of(head, tail);
+                            if matches!(known, Known::Open { proof, disproof, .. }
+                                if proof >= crate::dfpn::INFINITY || disproof >= crate::dfpn::INFINITY)
+                            {
+                                return Err("damaged checkpoint table: invalid open numbers".into());
+                            }
+                            lines[cluster_idx].store(bit, self.shared, head as u32, known, rank);
+                        }
                     }
                 }
             }
@@ -841,6 +944,16 @@ mod tests {
         check << 32 | 0x5bd1
     }
 
+    /// A table of so many clusters, for threads to share or not, compact or
+    /// not.
+    fn made(clusters: usize, shared: bool, compact: bool) -> Table {
+        let mut table = Table::with_clusters(clusters, shared).unwrap();
+        if compact {
+            table.compact().unwrap();
+        }
+        table
+    }
+
     /// The `i`th of hashes whose filter bits are spread as positions' are,
     /// each of the first 2^19 a bit of its own in a filter of 2^20, never
     /// 2^19's.
@@ -870,14 +983,47 @@ mod tests {
         }
     }
 
+    /// A refutation that keeps its whole key counts for no other position with
+    /// the same cluster and check, whether asked for by its key or by `others`.
+    #[test]
+    fn a_whole_key_tells_every_position_apart() {
+        for shared in [false, true] {
+            let mut table = made(64, shared, false);
+            let position = 0x0123_4567_89ab_cdef;
+            let foreign = position ^ 1 << 31;
+            let key = bounded(position, 5);
+            assert_eq!(check(key), check(bounded(foreign, 5)));
+            assert_eq!(table.index(key), table.index(bounded(foreign, 5)));
+            for whole in [false, true] {
+                // One that relies on an ancestor keeps that instead.
+                for cycle in [Some(17), None] {
+                    table.put(key, Known::Refuted { cycle, from: 60 }, 1, false);
+                    match table.get(key, false) {
+                        Some(Known::Refuted { cycle: kept, from }) => {
+                            assert_eq!((kept, from), (cycle, 60));
+                        }
+                        found => panic!("{found:?}"),
+                    }
+                }
+                assert_eq!(table.others(position, 6).count(), 1);
+                let found = [
+                    table.get(bounded(foreign, 5), false).is_some(),
+                    table.others(foreign, 6).count() == 1,
+                ];
+                assert_eq!(found, [!whole; 2]);
+                table.keep_whole_keys();
+            }
+        }
+    }
+
     /// A position's entries for the numbers of moves left that share a
     /// cluster are each found by their own key and by `others`, which finds
     /// neither the number asked for, nor those of another cluster, nor
     /// another position's.
     #[test]
     fn neighbouring_bounds_share_a_cluster() {
-        for shared in [false, true] {
-            let table = Table::new(1, shared).unwrap();
+        for (shared, compact) in [(false, false), (true, false), (false, true), (true, true)] {
+            let table = made(Table::clusters_for(1), shared, compact);
             let position = 0x0123_4567_89ab_cdef;
             let known = |left| Known::Open {
                 proof: left + 1,
@@ -1144,12 +1290,10 @@ mod tests {
         ));
         assert!(matches!(table.get(mate, true), Some(Known::Mate(0x1234))));
         // The open entry's slot, its first word from another write.
-        let slot = table
-            .cluster(open)
-            .slots
-            .iter()
-            .find(|slot| table.check_of(slot) == 7)
-            .unwrap();
+        let super::Clusters::Full(lines) = &table.clusters else {
+            unreachable!()
+        };
+        let slot = &lines[table.index(open)].slots[0];
         let tail = slot.tail.load(std::sync::atomic::Ordering::Relaxed);
         slot.tail
             .store(tail ^ (1 << 33), std::sync::atomic::Ordering::Relaxed);
@@ -1162,40 +1306,54 @@ mod tests {
     /// that position.
     #[test]
     fn threads_share_a_table() {
-        let table = Table::new(1, true).unwrap();
+        for compact in [false, true] {
+            let table = made(Table::clusters_for(1), true, compact);
+            share_table(&table);
+        }
+    }
+
+    fn share_table(table: &Table) {
         let (threads, each) = (4u64, 50_000u64);
+        // Keep all four values for each check exact, even in a compact
+        // line. With fewer checks, use fewer clusters to force replacement.
+        let (positions, shift) = match table.clusters {
+            super::Clusters::Full(_) => (4096, 52),
+            super::Clusters::Compact(_) => (1023, 58),
+        };
         // A few positions, so that threads meet in their slots, with check
         // bits spread as a hash's are; each entry's numbers tell its position.
         let position = |p: u64| u64::from(((2 * p + 1) as u32).wrapping_mul(0x9e37_79b9)) << 32;
         std::thread::scope(|scope| {
             for thread in 0..threads {
-                let table = &table;
                 scope.spawn(move || {
                     let mut x = 0x9e37_79b9_7f4a_7c15_u64 ^ thread;
                     for i in 0..each * 4 {
                         x ^= x << 13;
                         x ^= x >> 7;
                         x ^= x << 17;
-                        let p = x % 4096;
+                        let p = x % positions;
                         let proof = (p as u32 + 1) * 4 + (i % 4) as u32;
                         let entry = Known::Open {
                             proof,
                             disproof: proof,
-                            began: 0,
+                            began: (i % 4) as u8,
                         };
-                        table.put(position(p) | x >> 52, entry, i, true);
+                        table.put(position(p) | x >> shift, entry, i, true);
                         if i % 4 == 0 {
                             table.note(hash(4096 + thread * each + i / 4), true);
                         }
-                        let p = (x >> 20) % 4096;
-                        if let Some(known) = table.get(position(p) | x >> 52, true) {
+                        let p = (x >> 20) % positions;
+                        if let Some(known) = table.get(position(p) | x >> shift, true) {
                             let Known::Open {
-                                proof, disproof, ..
+                                proof,
+                                disproof,
+                                began,
                             } = known
                             else {
                                 panic!("only open entries were stored");
                             };
                             assert_eq!((proof, u64::from(proof / 4 - 1)), (disproof, p));
+                            assert_eq!(u32::from(began), proof % 4);
                         }
                     }
                 });
@@ -1206,6 +1364,102 @@ mod tests {
         assert!(table.filtering() && !table.filter_is_dense());
         for position in 4096..4096 + threads * each {
             assert!(table.may_hold(hash(position), true));
+        }
+    }
+
+    #[test]
+    fn compact_checkpoints_keep_every_slot_and_rank() {
+        for shared in [false, true] {
+            let src = made(1, shared, true);
+            let open = Known::Open {
+                proof: 32769,
+                disproof: crate::dfpn::INFINITY - 1,
+                began: 255,
+            };
+            let cycle = Known::Refuted {
+                cycle: Some(u32::MAX),
+                from: 99,
+            };
+            for (i, entry) in [
+                open,
+                cycle,
+                Known::Mate(501),
+                Known::Refuted {
+                    cycle: None,
+                    from: 1,
+                },
+                open,
+                open,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                src.put(hash(i as u64 + 1), entry, (i + 1) as u64, false);
+            }
+            src.put(hash(7), open, 7, false);
+            let mut bytes = Vec::new();
+            src.write_entries(&mut bytes).unwrap();
+            // A table that isn't compact yet becomes so.
+            let mut dst = made(1, !shared, shared);
+            dst.read_entries(&mut &bytes[..], 1, false).unwrap();
+            let filtering = dst.rebuild_filter(std::iter::empty(), 0);
+            assert!(filtering && dst.get(hash(1), filtering).is_none());
+            assert!(matches!(
+                dst.get(hash(2), filtering),
+                Some(Known::Refuted {
+                    cycle: Some(u32::MAX),
+                    from: 99
+                })
+            ));
+            assert!(matches!(
+                dst.get(hash(3), filtering),
+                Some(Known::Mate(501))
+            ));
+            assert!(matches!(
+                dst.get(hash(4), filtering),
+                Some(Known::Refuted {
+                    cycle: None,
+                    from: 1
+                })
+            ));
+            for i in 5..=7 {
+                assert!(matches!(dst.get(hash(i), filtering),
+                        Some(Known::Open { proof: 32784, disproof, began: 255 })
+                        if disproof == crate::dfpn::INFINITY - 1));
+            }
+            assert!(src.entries(0).eq(dst.entries(0)));
+            dst.clear();
+            assert_eq!(dst.fill(), 0.);
+        }
+    }
+
+    /// A larger proof allocation on resume can turn every four-slot
+    /// cluster into a six-slot one. All entries still have their place.
+    #[test]
+    fn a_wide_checkpoint_can_resume_compact() {
+        for shared in [false, true] {
+            let src = Table::with_clusters(13, shared).unwrap();
+            for i in 1..=52 {
+                let hash = hash(i) + (i - 1) * (1 << 32) / 52;
+                src.put(hash, Known::Mate(i as u16), i * 100, true);
+            }
+            assert_eq!(src.fill(), 1.);
+            let mut bytes = Vec::new();
+            src.write_entries(&mut bytes).unwrap();
+            let mut dst = made(13, !shared, true);
+            dst.read_entries(&mut &bytes[..], 13, false).unwrap();
+            let filtering = dst.rebuild_filter(std::iter::empty(), 0);
+            assert_eq!(dst.fill(), 4. / 6.);
+            for i in 1..=52 {
+                let hash = hash(i) + (i - 1) * (1 << 32) / 52;
+                assert!(
+                    matches!(dst.get(hash, filtering), Some(Known::Mate(m)) if u64::from(m) == i)
+                );
+                assert_eq!(
+                    dst.work(hash, filtering),
+                    u64::from(super::compact::rank(i * 100))
+                );
+            }
         }
     }
 

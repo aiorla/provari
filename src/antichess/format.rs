@@ -340,15 +340,15 @@ mod tests {
 
     #[test]
     fn files_of_a_shared_directory_are_written_whole_whoever_else_writes() {
-        // A chunk file and its cuts differ only in their extension, and two
-        // builds write the same names: each write must leave its own bytes.
+        // Writers can share a name or differ only in the extension.
+        // Each file must keep its own bytes.
         let dir =
             std::env::temp_dir().join(format!("provari-antichess-shared-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let writers: Vec<_> = (0..8u8)
             .map(|writer| {
-                let path = dir.join(["file.chunks", "file.cuts"][usize::from(writer % 2)]);
+                let path = dir.join(["file.bin", "file.idx"][usize::from(writer % 2)]);
                 std::thread::spawn(move || {
                     let bytes = vec![writer % 2; 1 << 16];
                     for _ in 0..10 {
@@ -370,10 +370,10 @@ mod tests {
             names.sort();
             names
         };
-        assert_eq!(names(&dir), ["file.chunks", "file.cuts"]);
+        assert_eq!(names(&dir), ["file.bin", "file.idx"]);
         std::fs::create_dir(dir.join("taken")).unwrap();
         assert!(save_shared(&dir.join("taken"), b"bytes").is_err());
-        assert_eq!(names(&dir), ["file.chunks", "file.cuts", "taken"]);
+        assert_eq!(names(&dir), ["file.bin", "file.idx", "taken"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

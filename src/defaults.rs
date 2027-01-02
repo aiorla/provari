@@ -1,6 +1,6 @@
-//! The networks and the provability model that searches take where their
+//! The networks and models that searches take where their
 //! command line names none, one a line as `data/networks.txt` lists them:
-//! what each is for (a game, or `atomic-model`), its file's name, its
+//! what each is for (a game or its model), its file's name, its
 //! SHA-256 and where to download it. `data/fetch.sh` fetches them all.
 
 const LISTED: &str = include_str!("../data/networks.txt");
@@ -24,13 +24,14 @@ mod tests {
     use super::listed;
 
     /// Every game guided by a network has one, named after its digest, from
-    /// a networks release; Atomic has its model too.
+    /// a networks release. Atomic and chess have models too.
     #[test]
     fn lists_each_games_network() {
         for what in [
             "atomic",
             "atomic-model",
             "chess",
+            "chess-model",
             "3check",
             "crazyhouse",
             "antichess",

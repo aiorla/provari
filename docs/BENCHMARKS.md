@@ -79,30 +79,32 @@ the deadline. Writing and verifying the proof can finish later.
 
 | Program | Set | Blind win | Blind ≤ N | Given N | Shorter | Equal | Longer | Missed |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **provari 0.13.0**, varibases | Varied (60 s) | 136 / 140 | 123 / 140 | 127 / 140 | 75 | 48 | 13 | 4 |
+| **provari 0.13.0**, varibases | Challenge (300 s) | 28 / 28 | 26 / 28 | 27 / 28 | 23 | 3 | 2 | 0 |
+| **provari 0.13.0**, Syzygy | Varied (60 s) | 129 / 140 | 106 / 140 | 112 / 140 | 63 | 43 | 23 | 11 |
+| **provari 0.13.0**, Syzygy | Challenge (300 s) | 21 / 28 | 17 / 28 | 19 / 28 | 14 | 3 | 4 | 7 |
 | provari 0.10.0, varibases | Varied (60 s) | 135 / 140 | 125 / 140 | 129 / 140 | 76 | 49 | 10 | 5 |
 | provari 0.10.0, varibases | Challenge (300 s) | 26 / 28 | 23 / 28 | 25 / 28 | 21 | 2 | 3 | 2 |
 | provari 0.10.0, Syzygy | Varied (60 s) | 130 / 140 | 109 / 140 | 114 / 140 | 61 | 48 | 21 | 10 |
 | provari 0.10.0, Syzygy | Challenge (300 s) | 22 / 28 | 13 / 28 | 22 / 28 | 10 | 3 | 9 | 6 |
-| provari 0.10.0, Syzygy with pawns | Varied (60 s) | 123 / 140 | 101 / 140 | 111 / 140 | 56 | 45 | 22 | 17 |
-| provari 0.10.0, Syzygy with pawns | Challenge (300 s) | 19 / 28 | 13 / 28 | 19 / 28 | 11 | 2 | 6 | 9 |
 | provari 0.9.0, Syzygy with pawns | Varied (60 s) | 119 / 140 | 73 / 140 | 95 / 140 | 33 | 40 | 46 | 21 |
 | provari 0.9.0, Syzygy with pawns | Challenge (300 s) | 14 / 28 | 4 / 28 | 7 / 28 | 4 | 0 | 10 | 14 |
 
 Both kinds of tables go up to five pieces. Those of
 [varibases](USAGE.md#distance-tables) tell the moves to a win and take
-28.6 GB. Syzygy's tell the outcome and the distance to the next capture or
-pawn move and take 10.5 GB. **Syzygy with pawns** is their endings with pawns
-alone (9.6 GB), the tables that 0.9.0 had.
+20.4 GB. 0.10.0 read them in an earlier format of 28.6 GB with the same
+distances. Syzygy's tell the outcome and the distance to the next
+capture or pawn move and take 10.5 GB. **Syzygy with pawns** is their
+endings with pawns alone (9.6 GB), the tables that 0.9.0 had.
 
-We used provari 0.9.0 with those to select positions at 5, 60 and 300
-seconds, then measured it again on the fixed sets. Challenge
-favours its late wins and misses at the full limit, so a later version
-gains more there than on positions chosen without it. Requiring
-standalone proofs for `b6` and `e6` favours positions it can prove. With
-varibases, blind search in 0.10.0 won 35/35 on `e6`, 34/35 on `b5` and
-33/35 each on `b6` and `c5` of varied. On challenge it won 7/7 each on
-`c5` and `e6` and 6/7 each on `b5` and `b6`. These scores describe the
-selected positions.
+Provari 0.9.0 with those selected the positions at 5, 60 and 300 seconds
+and was then measured again on the fixed sets. Challenge favours its
+late wins and misses at the full limit, so a later version gains more
+there than on positions chosen without it. Requiring standalone proofs
+for `b6` and `e6` favours positions it can prove. With varibases, blind
+search in 0.13.0 won 35/35 each on `b5` and `e6` and 33/35 each on `b6`
+and `c5` of varied. On challenge it won 7/7 each on `b5`, `b6`, `c5` and
+`e6`. These scores describe the selected positions.
 
 None of the 168 boards matched the 2,908 historical boards checked
 before calibration. In the source tree, 16 varied and 15 challenge
@@ -118,15 +120,16 @@ and `e6` splits six and one. Compare builds on the same set and time
 limit. See the [earlier comparison](#antichess-v1) for rival results
 on different positions.
 
-The December 2026 runs used a Ryzen 7 7700 with SMT off, seven workers,
-one thread and 4 GiB per search, with `antichess-f0223e0d8dbd.nnue`. The
-tables were varibases' 2,646 `dtw` files, or
+The runs of December 2026 and of 2 January 2027 used a Ryzen 7 7700 with
+SMT off, seven workers, one thread and 4 GiB per search, with
+`antichess-f0223e0d8dbd.nnue`. The tables were varibases' 2,646 `dtw` files, or
 [Lichess's](https://tablebase.lichess.ovh/tables/antichess/) for two to five
 pieces: `2-3-4-5-giveaway`, the endings with pawns (1,386 WDL and 1,386 DTZ
 files), and `2-3-4-5-pawnless` (1,260 of each). Every proof played to the end
 and checked without tables.
 
 - Input SHA-256 `ce06fa5ae20585026f8e7eae62f2df34eda9388162bfec9dee85d42309169317`
+- x86-64-v3 executable of 0.13.0, built before its last changes, which leave these searches the same, SHA-256 `e3f1367143268ce8fa330585404e99f3b3b0f0416cc1a634f6c23c26c96c6b69`
 - x86-64-v3 executable of 0.10.0, built before the change of its proof format, SHA-256 `2ecc60b04b4e3cc664d3c22b364e9993d175bacef58e0ea9d3574be7df371aa5`
 - x86-64-v3 executable of 0.9.0, SHA-256 `0ed1a2ce9dfba1b2acf26a06ad59d361b7f7ff3dfc8c484a5e9d2e76a323dc06`
 
@@ -215,18 +218,18 @@ Some may overlap with positions used to tune provari.
 
 Each program searched each position once per limit on an Apple M2, with
 four workers, 1 GB per search and Syzygy tables through five pieces.
-On 31 December 2026, provari 0.12.0 used the tables for guidance and played
+On 2 January 2027, provari 0.13.0 used the tables for guidance and played
 every win to the end. Every proof passed `provari check` without tables. The
 other rows count mate claims from the original October 2026 engine runs.
 
 | Program | 1 s | 10 s | 60 s |
 |---|---:|---:|---:|
-| **provari 0.12.0** | **19** | **39** | **57** |
+| **provari 0.13.0** | **20** | **40** | **60** |
 | [varifish](https://github.com/aiorla/varifish) 0.1.0 | 5 | 8 | 15 |
 | Atomic-Stockfish (38255c52) | 4 | 8 | 14 |
 | Multi-Variant Stockfish (3851b9df) | 4 | 9 | 16 |
 
-To repeat provari's row, use the 0.12.0 network and model next to the
+To repeat provari's row, use the 0.13.0 network and model next to the
 program. Replace `DIR` with the folder containing the Atomic WDL and DTZ files.
 
 ```sh

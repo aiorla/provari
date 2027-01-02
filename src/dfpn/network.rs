@@ -1,10 +1,9 @@
 //! A game's network in its search (`nnue`). The first layers along a
 //! thread's line, each computed from its parent's as the search goes down,
 //! are every game's alike (`Frames`): Atomic's guide reads them, with its
-//! model and its grading of moves (`dfpn::atomic`), and so does the guide of
-//! a game that has its network and nothing more (`Networked`: chess,
-//! Chess960, Three-check and Crazyhouse), mapping its evaluation smoothly into
-//! EF-PN's `[0, 2]` band.
+//! model and its grading of moves (`dfpn::atomic`). `Networked` maps the
+//! playing evaluation to EF-PN's `[0, 2]` band in chess, Chess960, Three-check
+//! and Crazyhouse. Chess and Chess960 can also correct the proof numbers.
 
 use std::collections::TryReserveError;
 use std::marker::PhantomData;
@@ -18,6 +17,7 @@ use super::{Child, Dfpn, Value};
 use crate::board::Move;
 use crate::chess::position::Position;
 use crate::chess::{Aid, Rules, Start, Started};
+use crate::model::ProofModel;
 use crate::nnue::{Accumulator, Evaluated, Network, RefreshCache, Taught, Transformed};
 use crate::proofs::Proof;
 use crate::table::{Zeroed, large};
@@ -288,7 +288,7 @@ impl<K: Evaluated> Frames<K> {
         level: usize,
         pos: &Position<K>,
         key: u64,
-        extra: impl FnOnce(&Transformed) -> u32,
+        extra: impl FnOnce(&Transformed, &Accumulator) -> u32,
     ) -> (i32, u32) {
         let from_scratch = || match taught {
             Some((taught, defends)) => taught.evaluate(network, pos, defends),
@@ -312,7 +312,7 @@ impl<K: Evaluated> Frames<K> {
             }
             None => network.output_at(transformed, frame, pos),
         };
-        let extra_val = extra(transformed);
+        let extra_val = extra(transformed, frame);
         debug_assert_eq!(value, from_scratch());
         debug_assert!(transformed.values == network.evaluate_layer(pos));
         if key != 0 {
@@ -331,16 +331,22 @@ impl<K: Evaluated> Frames<K> {
         level: usize,
         pos: &Position<K>,
     ) -> i32 {
-        self.value_with(network, None, level, pos, pos.key(), |_| 0)
+        self.value_with(network, None, level, pos, pos.key(), |_, _| 0)
             .0
     }
 }
 
-/// The guide of a game by its network alone, one of varifish's own for the
-/// game `K::Net`, read whole. None unless a search is given one
-/// (`Guided::set_network`), and then the search is the game's plain one, move
-/// for move, allocating no frame buffers.
+/// A playing network with an optional proof model. With neither, a plain
+/// search allocates no frame buffers.
 pub struct Networked<K>(PhantomData<K>);
+
+impl<'a> Dfpn<'a, crate::variant::Chess> {
+    /// A small search with this one's network, evaluations and tables of
+    /// endgames, but its own proof numbers and lessons.
+    pub fn beside(&self) -> Result<Self, TryReserveError> {
+        self.small_search(self.var.shared(), super::learned::Cells::few()?)
+    }
+}
 
 /// The fewest pieces at the root for the network to guide a standard chess
 /// search without a bound on its moves. From seven down the search needs more
@@ -352,6 +358,7 @@ const GUIDED_FROM: u32 = 8;
 /// `Networked<K>` search.
 pub struct NetworkedShared<'a, K: Evaluated> {
     pub network: Option<&'a Network<K::Net>>,
+    proof: Option<&'a ProofModel>,
     pub tablebase: Option<&'a Syzygy<Chess>>,
     evaluations: Option<Arc<EvalCache>>,
 }
@@ -360,6 +367,7 @@ impl<K: Evaluated> Clone for NetworkedShared<'_, K> {
     fn clone(&self) -> Self {
         NetworkedShared {
             network: self.network,
+            proof: self.proof,
             tablebase: self.tablebase,
             evaluations: self.evaluations.clone(),
         }
@@ -370,6 +378,7 @@ impl<K: Evaluated> Default for NetworkedShared<'_, K> {
     fn default() -> Self {
         NetworkedShared {
             network: None,
+            proof: None,
             tablebase: None,
             evaluations: None,
         }
@@ -380,6 +389,7 @@ impl<K: Evaluated> Default for NetworkedShared<'_, K> {
 /// Syzygy tablebases (chess / Chess960), and its first layers along the line.
 pub struct Guided<'a, K: Evaluated> {
     network: Option<&'a Network<K::Net>>,
+    proof: Option<&'a ProofModel>,
     tablebase: Option<&'a Syzygy<Chess>>,
     frames: Frames<K>,
     shortening: bool,
@@ -394,9 +404,16 @@ pub struct Guided<'a, K: Evaluated> {
 }
 
 impl<'a, K: Evaluated> Guided<'a, K> {
-    /// Has the network guide the searches that follow.
+    /// Has the network alone guide the searches that follow.
     pub fn set_network(&mut self, network: &'a Network<K::Net>) {
-        let same = self.network.is_some_and(|old| std::ptr::eq(old, network));
+        self.set_guide(network, None);
+    }
+
+    /// In chess and Chess960 a model can correct proof numbers. Changing
+    /// either file invalidates cached evaluations shared with helpers.
+    pub fn set_guide(&mut self, network: &'a Network<K::Net>, proof: Option<&'a ProofModel>) {
+        let same = self.network.is_some_and(|old| std::ptr::eq(old, network))
+            && self.proof.map(std::ptr::from_ref) == proof.map(std::ptr::from_ref);
         if !same || self.frames.shared_cache().is_none() {
             self.frames.set_cache(Arc::new(EvalCache::new()));
             if !same {
@@ -406,6 +423,7 @@ impl<'a, K: Evaluated> Guided<'a, K> {
             }
         }
         self.network = Some(network);
+        self.proof = proof;
     }
 
     /// Has the Syzygy tablebases settle and refute endgame positions.
@@ -433,6 +451,7 @@ impl<K: Evaluated, R: Rules<Board = Position<K>, Aid = Networked<K>>> Aid<R> for
             .or_else(|| shared.network.map(|_| Arc::new(EvalCache::new())));
         Guided {
             network: shared.network,
+            proof: shared.proof,
             tablebase: shared.tablebase,
             frames: Frames::with_cache(evaluations),
             shortening: false,
@@ -449,6 +468,7 @@ impl<K: Evaluated, R: Rules<Board = Position<K>, Aid = Networked<K>>> Aid<R> for
             } else {
                 state.network
             },
+            proof: state.proof,
             tablebase: state.tablebase,
             evaluations: if state.shortening {
                 None
@@ -618,10 +638,9 @@ impl<K: Evaluated, R: Rules<Board = Position<K>, Aid = Networked<K>>> Aid<R> for
         }
     }
 
-    /// The band of the network's evaluation, where the search has one; noisy
-    /// in-check and single-move forced positions inherit their parent's step.
-    /// Bare-king endings without attacker pawns are skipped here because
-    /// `starts` scores them geometrically.
+    /// In-check and single-move positions inherit their parent's band.
+    /// Bare-king endings without attacker pawns get geometry in `starts`
+    /// alone. A chess model may correct the proof even on an inherited band.
     #[inline]
     fn step(
         search: &mut Dfpn<'_, R>,
@@ -633,12 +652,10 @@ impl<K: Evaluated, R: Rules<Board = Position<K>, Aid = Networked<K>>> Aid<R> for
         if !search.var.aid.active {
             return None;
         }
-        // Bare-king endings without attacker pawns are already scored per-child
-        // by `starts` using exact corner/king geometry; skip NNUE scaling there.
-        if K::SYZYGY
+        let bare = K::SYZYGY
             && pos.by_color(!search.attacker).count() == 1
-            && (pos.by_color(search.attacker) & pos.by_role(shakmaty::Role::Pawn)).is_empty()
-        {
+            && (pos.by_color(search.attacker) & pos.by_role(shakmaty::Role::Pawn)).is_empty();
+        if bare {
             return None;
         }
         let network = search.var.aid.network?;
@@ -648,7 +665,21 @@ impl<K: Evaluated, R: Rules<Board = Position<K>, Aid = Networked<K>>> Aid<R> for
                 || (held == 0 && children.len() <= 1)
                 || (K::MIN_ENDGAME_PIECES > 0
                     && (pos.occupied().count() as u32) < K::MIN_ENDGAME_PIECES));
-        if inherit && let Some(inherited) = search.var.aid.steps.inherit(level) {
+        let inherited = if inherit {
+            search.var.aid.steps.inherit(level)
+        } else {
+            None
+        };
+        if K::SYZYGY
+            && let Some(model) = search.var.aid.proof
+            && model.shares[usize::from(!attacking)] > 0.0
+            && (model.include_forced || inherited.is_none())
+        {
+            return Some(proof_step(
+                search, network, model, pos, attacking, inherited,
+            ));
+        }
+        if let Some(inherited) = inherited {
             search.var.aid.frames.defer(level, pos);
             return Some(inherited);
         }
@@ -786,6 +817,51 @@ fn bare_king_factors<K: Evaluated>(
     Some(((proof * jitter).max(1.0), (disproof / jitter).max(1.0)))
 }
 
+/// The prediction belongs to this node. Only a playing band can be
+/// inherited. Both evaluations share the first layer.
+fn proof_step<K: Evaluated, R: Rules<Board = Position<K>, Aid = Networked<K>>>(
+    search: &mut Dfpn<'_, R>,
+    network: &Network<K::Net>,
+    model: &ProofModel,
+    pos: &Position<K>,
+    attacking: bool,
+    inherited: Option<GuideStep>,
+) -> GuideStep {
+    let level = search.path.len();
+    // The cache also holds plain network evaluations (a deferred root).
+    // Distinguish both sides and whether the playing value was needed.
+    let kind = 1 + u64::from(attacking) + 2 * u64::from(inherited.is_some());
+    let key = pos.key() ^ kind.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let (value, playing) = search.var.aid.frames.value_with(
+        network,
+        Some((&model.layers, !attacking)),
+        level,
+        pos,
+        key,
+        |layer, frame| {
+            if inherited.is_some() {
+                0
+            } else {
+                network.output_at(layer, frame, pos) as u32
+            }
+        },
+    );
+    let step = inherited.unwrap_or_else(|| {
+        let step = band_of(search, network, pos, attacking, Some(playing as i32));
+        search.var.aid.steps.record(level, step);
+        step
+    });
+    let GuideStep::Gentle(band) = step else {
+        unreachable!("chess uses gentle scaling")
+    };
+    let log = ProofModel::log_proof(value, attacking);
+    GuideStep::Proof {
+        log,
+        share: model.shares[usize::from(!attacking)],
+        band,
+    }
+}
+
 /// Maps the network's evaluation, centred on the root's evaluation, smoothly
 /// into `[0, 2]` via a logistic curve (`SPREAD`), perturbed by `search.seed`
 /// when non-zero. A function of its own, out of `score`: a call beside an
@@ -796,6 +872,16 @@ fn band<K: Evaluated, R: Rules<Board = Position<K>, Aid = Networked<K>>>(
     network: &Network<K::Net>,
     pos: &Position<K>,
     attacking: bool,
+) -> GuideStep {
+    band_of(search, network, pos, attacking, None)
+}
+
+fn band_of<K: Evaluated, R: Rules<Board = Position<K>, Aid = Networked<K>>>(
+    search: &mut Dfpn<'_, R>,
+    network: &Network<K::Net>,
+    pos: &Position<K>,
+    attacking: bool,
+    playing: Option<i32>,
 ) -> GuideStep {
     let level = search.path.len();
     if level > 0
@@ -810,7 +896,7 @@ fn band<K: Evaluated, R: Rules<Board = Position<K>, Aid = Networked<K>>>(
         };
         search.var.aid.root_eval = Some(root_val);
     }
-    let value = search.var.aid.frames.value(network, level, pos);
+    let value = playing.unwrap_or_else(|| search.var.aid.frames.value(network, level, pos));
     let value = if attacking { value } else { -value };
     if level == 0 {
         search.var.aid.root_eval = Some(value);
@@ -889,6 +975,90 @@ mod tests {
     }
 
     #[test]
+    fn checks_and_forced_moves_can_correct_the_inherited_band() {
+        use super::{Aid, GuideStep, Networked, Position, ProofModel, Taught};
+        use crate::chess::position::Standard;
+        type Chess = variant::Chess;
+        type Guide = Networked<Standard>;
+        let net = nnue::tests::whole::<Standard>();
+        let (places, bytes) = nnue::tests::taught();
+        let model = ProofModel {
+            layers: Taught::new(places, &bytes).unwrap(),
+            shares: [0.25; 2],
+            include_forced: true,
+        };
+        let root: Position<Standard> =
+            Position::of(&parse_fen_as("6k1/5pp1/8/8/8/8/5PPP/R5K1 w - - 0 1", false).unwrap());
+        let mut search = Dfpn::<Chess>::for_rules(Color::White, (2, 2), 1).unwrap();
+        search.aid().set_guide(net, Some(&model));
+        <Guide as Aid<Chess>>::expands(search.aid(), &root, 0, u32::MAX);
+        let step = <Guide as Aid<Chess>>::step(&mut search, &root, true, &[], 1);
+        assert!(matches!(step, Some(GuideStep::Proof { band: 1.0, .. })));
+        search.path.push(root.key());
+        for (to, held) in [(shakmaty::Square::A8, 1), (shakmaty::Square::A2, 0)] {
+            let child = root.play(crate::board::Move::normal(shakmaty::Square::A1, to));
+            assert_eq!(child.is_check(), held == 1);
+            <Guide as Aid<Chess>>::expands(search.aid(), &child, 1, u32::MAX);
+            // A check with no need for the single-move rule, then the
+            // single-move rule alone. Neither inherits a proof number.
+            for attacking in [false, true, false] {
+                let step = <Guide as Aid<Chess>>::step(&mut search, &child, attacking, &[], held);
+                let Some(GuideStep::Proof { log, share, band }) = step else {
+                    panic!()
+                };
+                let value = model.layers.evaluate(net, &child, !attacking);
+                assert_eq!(log, ProofModel::log_proof(value, attacking));
+                assert_eq!(share, 0.25);
+                assert_eq!(band, 1.0);
+            }
+        }
+        let helper = search.beside().unwrap();
+        assert!(helper.aid_kept().proof.is_some());
+        search.aid().set_network(net);
+        assert!(search.aid_kept().proof.is_none());
+    }
+
+    #[test]
+    fn chess_can_skip_a_role_inherited_bands_and_bare_kings() {
+        use super::{Aid, GuideStep, Networked, Position, ProofModel, Taught};
+        use crate::chess::position::Standard;
+        type Chess = variant::Chess;
+        type Guide = Networked<Standard>;
+        let net = nnue::tests::whole::<Standard>();
+        let (places, bytes) = nnue::tests::taught();
+        let model = ProofModel {
+            layers: Taught::new(places, &bytes).unwrap(),
+            shares: [0.0, 0.25],
+            include_forced: false,
+        };
+        let board = |fen| Position::<Standard>::of(&parse_fen_as(fen, false).unwrap());
+        let root = board("6k1/5pp1/8/8/8/8/5PPP/R5K1 w - - 0 1");
+        let mut search = Dfpn::<Chess>::for_rules(Color::White, (2, 2), 1).unwrap();
+        search.aid().set_guide(net, Some(&model));
+        <Guide as Aid<Chess>>::expands(search.aid(), &root, 0, u32::MAX);
+        let root_step = <Guide as Aid<Chess>>::step(&mut search, &root, true, &[], 1);
+        assert!(matches!(root_step, Some(GuideStep::Gentle(1.0))));
+        search.path.push(root.key());
+        for (to, held, correct) in [
+            (shakmaty::Square::A8, 1, false), // check
+            (shakmaty::Square::A2, 0, false), // no other move
+            (shakmaty::Square::A2, 1, true),
+        ] {
+            let child = root.play(crate::board::Move::normal(shakmaty::Square::A1, to));
+            <Guide as Aid<Chess>>::expands(search.aid(), &child, 1, u32::MAX);
+            let step = <Guide as Aid<Chess>>::step(&mut search, &child, false, &[], held);
+            if correct {
+                assert!(matches!(step, Some(GuideStep::Proof { .. })));
+            } else {
+                assert!(matches!(step, Some(GuideStep::Gentle(1.0))));
+            }
+        }
+        let bare = board("6k1/8/8/8/8/8/8/R5K1 b - - 0 1");
+        <Guide as Aid<Chess>>::expands(search.aid(), &bare, 1, u32::MAX);
+        assert!(<Guide as Aid<Chess>>::step(&mut search, &bare, false, &[], 1).is_none());
+    }
+
+    #[test]
     fn chess_without_a_bound_uses_its_network_from_eight_pieces() {
         let network = nnue::tests::whole::<crate::chess::position::Standard>();
         let mut search = Dfpn::<variant::Chess>::for_rules(Color::White, (2, 2), 1).unwrap();
@@ -907,6 +1077,28 @@ mod tests {
             search.solve(&root);
             assert_eq!(search.aid_kept().root_eval.is_some(), guided, "{fen}");
         }
+    }
+
+    #[test]
+    fn chess960_corrects_proofs_with_the_chess_model() {
+        use super::{Aid, GuideStep, Networked, Position, ProofModel, Taught};
+        use crate::chess::position::{Chess960, Standard};
+        type Game = variant::Chess960;
+        type Guide = Networked<Chess960>;
+        let network = nnue::tests::whole::<Standard>();
+        let (places, bytes) = nnue::tests::taught();
+        let model = ProofModel {
+            layers: Taught::new(places, &bytes).unwrap(),
+            shares: [0.25; 2],
+            include_forced: false,
+        };
+        let root: Position<Chess960> =
+            Position::of(&parse_fen_as("2rkr3/2p1p3/8/8/8/8/8/RK6 w A - 0 1", true).unwrap());
+        let mut search = Dfpn::<Game>::for_rules(Color::White, (2, 2), 1).unwrap();
+        search.aid().set_guide(network, Some(&model));
+        <Guide as Aid<Game>>::expands(search.aid(), &root, 0, u32::MAX);
+        let step = <Guide as Aid<Game>>::step(&mut search, &root, true, &[], 1);
+        assert!(matches!(step, Some(GuideStep::Proof { share: 0.25, .. })));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use shakmaty::{Bitboard, Rank, Role};
 
 use super::varibases::{Counts, PAWN};
-use super::{DRAW, Entry, Set, Tablebases, Tabled, before};
+use super::{DRAW, Entry, Set, Tablebases, Tabled, Values};
 use crate::board::{Atom, Move, Position};
 use crate::chess::LAST_COUNTER;
 use crate::moves::exploding_capture;
@@ -25,10 +25,10 @@ impl Tabled for Atom {
     }
 
     /// The side to move may have lost its king, or both all other pieces.
-    fn value(set: &Set, pos: &Position) -> Option<u8> {
+    fn value<V: Values>(tables: &V, pos: &Position) -> Option<u16> {
         let us = pos.turn();
         if pos.king(us).is_none() {
-            return Some(u8::MAX);
+            return Some(u16::MAX);
         }
         if pos.pieces() == 2 {
             return Some(DRAW);
@@ -36,30 +36,34 @@ impl Tabled for Atom {
         let last = us.fold_wb(Rank::Seventh, Rank::Second);
         let promotes = (pos.by_piece(us.pawn()) & Bitboard::from_rank(last)).any();
         if !promotes && !pos.has_pseudo_capture() {
-            return set.read(pos);
+            return tables.read(pos);
         }
         if exploding_capture(pos, us).is_some() {
             return Some(1);
         }
         // The table tells what the other moves lead to, and without any move how
         // the game has ended.
-        let (mut best, mut others, mut any) = (u8::MAX, false, false);
+        let (mut best, mut others, mut any) = (u16::MAX, false, false);
         for &m in pos.pseudo_legal().as_slice() {
-            let left_out = pos.is_capture(m) || m.promotion() == Some(Role::Queen);
+            let left_out = Self::leaves_out(pos, m);
             if !left_out && others || !pos.legal(m) {
                 continue;
             }
             any = true;
             if left_out {
-                best = best.min(before(Self::value(set, &pos.play(m))?));
+                best = best.min(V::before(Self::value(tables, &pos.play(m))?));
             } else {
                 others = true;
             }
         }
         if others || !any {
-            best = best.min(set.read(pos)?);
+            best = best.min(tables.read(pos)?);
         }
         Some(best)
+    }
+
+    fn leaves_out(pos: &Position, m: Move) -> bool {
+        pos.is_capture(m) || m.promotion() == Some(Role::Queen)
     }
 
     fn next(counts: &Counts) -> Vec<Counts> {
@@ -85,16 +89,18 @@ impl Tablebases<Atom> {
     /// tell each position after it too, so that a proof plays their win out to its
     /// end.
     pub(crate) fn quickest(self, pos: &Position) -> Option<(u32, Move)> {
-        let Entry::Win(plies) = self.probe_position(pos)? else {
-            return None;
-        };
         let moves = pos.legal_moves_only();
-        let quickest = moves.as_slice().iter().copied().find(|&m| {
-            let next = pos.play(m);
-            next.halfmoves() + plies - 1 <= LAST_COUNTER + 1
-                && self.probe_position(&next) == Some(Entry::Loss(plies - 1))
-        });
-        quickest.map(|m| (plies.div_ceil(2), m))
+        [false, true].into_iter().find_map(|by_rule| {
+            let Entry::Win(plies) = self.entry(pos, by_rule)? else {
+                return None;
+            };
+            let quickest = moves.as_slice().iter().copied().find(|&m| {
+                let next = pos.play(m);
+                (by_rule || next.halfmoves() + plies - 1 <= LAST_COUNTER + 1)
+                    && self.entry(&next, by_rule) == Some(Entry::Loss(plies - 1))
+            });
+            quickest.map(|m| (plies.div_ceil(2), m))
+        })
     }
 }
 

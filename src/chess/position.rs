@@ -41,7 +41,7 @@ use shakmaty::{
 use std::mem::MaybeUninit;
 
 use super::{Ending, Take};
-use crate::antichess::last_king::Kept;
+use crate::antichess::{last_king::Kept, walls};
 use crate::board::Move;
 
 /// Shakmaty's bounds are 271 legal moves in chess with arbitrary material
@@ -253,9 +253,19 @@ pub struct Siege<const CELLS: usize = 3> {
 /// The part of a siege's keys of a piece, by its code, on a square.
 #[inline(always)]
 fn part(code: u8, square: Square) -> u64 {
-    let place = u64::from(code) << 6 | square as u64;
-    let mixed = place.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (mixed ^ mixed >> 32).wrapping_mul(0xD6E8_FEB8_6659_FD93)
+    // Four bits for the piece and its colour, one for a capture in `arrival`.
+    static PARTS: [u64; 32 * 64] = {
+        let mut parts = [0; 32 * 64];
+        let mut i = 0;
+        while i < parts.len() {
+            let mixed = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            parts[i] = (mixed ^ mixed >> 32).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+            i += 1;
+        }
+        parts
+    };
+    debug_assert!(code < 32);
+    PARTS[usize::from(code & 31) << 6 | square as usize]
 }
 
 /// The key of a move that brings a piece, by its code, to a square.
@@ -856,7 +866,13 @@ pub trait Kind: Clone + Send + Sync + Sized + 'static {
     fn more(pos: &Self::Shakmaty) -> Self::More;
 
     /// The part of a key of what a position holds beyond chess's.
-    fn hash(more: &Self::More) -> u64;
+    fn zobrist<Z: ZobristValue>(_more: &Self::More) -> Z {
+        Z::default()
+    }
+
+    fn hash(more: &Self::More) -> u64 {
+        Self::zobrist::<Zobrist64>(more).0
+    }
 
     /// What the position after a legal move holds, but for what a check
     /// changes, and the change to the key's part of it.
@@ -1000,10 +1016,6 @@ impl Kind for Standard {
 
     fn more(_: &Chess) {}
 
-    fn hash(_: &()) -> u64 {
-        0
-    }
-
     fn cannot_win(pos: &Position, color: Color) -> bool {
         pos.cannot_mate(color)
     }
@@ -1035,10 +1047,6 @@ impl Kind for Chess960 {
 
     fn more(pos: &Chess) -> u16 {
         rights_of(pos.castles()).1
-    }
-
-    fn hash(_: &u16) -> u64 {
-        0
     }
 
     #[inline(always)]
@@ -1074,12 +1082,13 @@ impl Kind for ThreeChecks {
         [u32::from(left.black) as u8, u32::from(left.white) as u8]
     }
 
-    fn hash(more: &[u8; 2]) -> u64 {
-        let of = |color: Color| {
+    fn zobrist<Z: ZobristValue>(more: &[u8; 2]) -> Z {
+        let mut key = Z::default();
+        for color in Color::ALL {
             let left = RemainingChecks::new(u32::from(more[side(color)]));
-            Zobrist64::zobrist_for_remaining_checks(color, left).0
-        };
-        of(Color::White) ^ of(Color::Black)
+            key ^= Z::zobrist_for_remaining_checks(color, left);
+        }
+        key
     }
 
     fn after(mut more: [u8; 2], mover: Color, check: bool) -> [u8; 2] {
@@ -1159,17 +1168,17 @@ impl Kind for Crazy {
         }
     }
 
-    fn hash(more: &Hands) -> u64 {
-        let mut hash = 0;
+    fn zobrist<Z: ZobristValue>(more: &Hands) -> Z {
+        let mut key = Z::default();
         for color in Color::ALL {
             for (role, &held) in more.held[side(color)].iter().enumerate().skip(1) {
-                hash ^= held_hash(color, role, held);
+                key ^= Z::zobrist_for_pocket(color, Role::ALL[role - 1], held);
             }
         }
         for square in more.promoted {
-            hash ^= promoted_hash(square);
+            key ^= Z::zobrist_for_promoted(square);
         }
-        hash
+        key
     }
 
     fn moved(pos: &Position<Crazy>, m: Move) -> (Hands, u64) {
@@ -1255,10 +1264,6 @@ impl Kind for Anti {
     const ANTI: bool = true;
 
     fn more(_: &Antichess) {}
-
-    fn hash(_: &()) -> u64 {
-        0
-    }
 
     /// The search asks only whether the game is drawn (`Position::locked`).
     fn cannot_win(_: &Position<Anti>, _: Color) -> bool {
@@ -1383,16 +1388,32 @@ impl<K: Kind> Position<K> {
         position.ep = pos
             .maybe_ep_square()
             .filter(|&passed| position.takes_in_passing(passed));
-        let mut key =
-            castling_hash(castling) ^ position.ep.map_or(0, file_hash) ^ K::hash(&position.more);
-        for (square, piece) in pos.board().iter() {
-            key ^= piece_hash(square, piece);
-        }
-        if position.turn.is_white() {
-            key ^= Zobrist64::zobrist_for_white_turn().0;
-        }
-        position.key = key;
+        position.key = position.zobrist::<Zobrist64>().0;
         position
+    }
+
+    /// The position's key from scratch, in as many bits as asked for. It reads
+    /// the bitboards alone, which a light child has too (`play_for_start`).
+    fn zobrist<Z: ZobristValue>(&self) -> Z {
+        let mut key = K::zobrist::<Z>(&self.more);
+        for (bit, (color, castling_side)) in RIGHTS.iter().enumerate() {
+            if self.castling & (1 << bit) != 0 {
+                key ^= Z::zobrist_for_castling_right(*color, *castling_side);
+            }
+        }
+        if let Some(passed) = self.ep {
+            key ^= Z::zobrist_for_en_passant_file(passed.file());
+        }
+        for role in Role::ALL {
+            for square in self.roles[role as usize] {
+                let color = Color::from_white(self.colors[side(Color::White)].contains(square));
+                key ^= Z::zobrist_for_piece(square, Piece { color, role });
+            }
+        }
+        if self.turn.is_white() {
+            key ^= Z::zobrist_for_white_turn();
+        }
+        key
     }
 
     pub fn turn(&self) -> Color {
@@ -1532,35 +1553,41 @@ impl<K: Kind> Position<K> {
     /// move (exact for Antichess when no capture is available).
     #[inline]
     pub fn has_quiet_move(&self) -> bool {
+        self.quiet_square_but(Bitboard::EMPTY).is_some()
+    }
+
+    /// Where the side to move can go without a capture, but for these squares.
+    #[inline(always)]
+    fn quiet_square_but(&self, squares: Bitboard) -> Option<Square> {
         let us = self.turn;
         let ours = self.colors[side(us)];
-        let empty = !self.occupied;
+        let empty = !(self.occupied | squares);
         let role = |r: Role| self.roles[r as usize] & ours;
         let step = if us.is_white() { 8 } else { -8 };
-        if (role(Role::Pawn).shift(step) & empty).any() {
-            return true;
+        if let Some(to) = (role(Role::Pawn).shift(step) & empty).first() {
+            return Some(to);
         }
         for from in role(Role::Knight) {
-            if (attacks::knight_attacks(from) & empty).any() {
-                return true;
+            if let Some(to) = (attacks::knight_attacks(from) & empty).first() {
+                return Some(to);
             }
         }
         for from in role(Role::Bishop) | role(Role::Queen) {
-            if (attacks::bishop_attacks(from, self.occupied) & empty).any() {
-                return true;
+            if let Some(to) = (attacks::bishop_attacks(from, self.occupied) & empty).first() {
+                return Some(to);
             }
         }
         for from in role(Role::Rook) | role(Role::Queen) {
-            if (attacks::rook_attacks(from, self.occupied) & empty).any() {
-                return true;
+            if let Some(to) = (attacks::rook_attacks(from, self.occupied) & empty).first() {
+                return Some(to);
             }
         }
         for from in role(Role::King) {
-            if (attacks::king_attacks(from) & empty).any() {
-                return true;
+            if let Some(to) = (attacks::king_attacks(from) & empty).first() {
+                return Some(to);
             }
         }
-        false
+        None
     }
 
     /// Whether a side has at least one piece left on the board.
@@ -2499,6 +2526,7 @@ impl<K: Kind> Position<K> {
 
     /// Each side's placement after a legal move, from their placements before
     /// it.
+    #[inline(always)]
     pub fn placements_after(&self, before: &[Placement; 2], m: Move) -> [Placement; 2] {
         if K::OWN_MOVES || Self::dropped(m).is_some() || Self::castles(m) {
             return self.play(m).placements();
@@ -2507,13 +2535,18 @@ impl<K: Kind> Position<K> {
         let (from, to) = (m.from(), m.to());
         let us = side(self.turn);
         let moved = self.squares[from as usize];
-        let placed = m.promotion().map_or(moved, |role| code(role.of(self.turn)));
-        sides[us].squares ^= piece_hash(from, piece(moved).expect("a piece to move"))
-            ^ piece_hash(to, piece(placed).expect("a piece moved"));
-        sides[us].material = sides[us]
-            .material
-            .wrapping_sub(material(moved))
-            .wrapping_add(material(placed));
+        let moved = piece(moved).expect("a piece to move");
+        let placed = if let Some(role) = m.promotion() {
+            let placed = role.of(self.turn);
+            sides[us].material = sides[us]
+                .material
+                .wrapping_sub(material(code(moved)))
+                .wrapping_add(material(code(placed)));
+            placed
+        } else {
+            moved
+        };
+        sides[us].squares ^= piece_hash(from, moved) ^ piece_hash(to, placed);
         let taken = if m.is_en_passant() {
             Square::from_coords(to.file(), from.rank())
         } else {
@@ -3521,6 +3554,100 @@ impl<K: Kind> Position<K> {
             || (!attacking && m == quiet_need && def_cap() == 0)
     }
 
+    /// Whether an Antichess attacker certainly has too few moves left to win,
+    /// where at most `walls::MOST` are left.
+    ///
+    /// At the end every piece other than a pawn has been taken or is walled in
+    /// by its own side (`walls`), one that a pawn became like any other, and
+    /// every pawn has been taken or has a piece ahead of it. Each of the
+    /// defender's replies takes one piece or steps ahead of one pawn. Each of
+    /// the attacker's moves brings at most one open pawn behind a piece: it
+    /// steps ahead of one, or it is that pawn's own. A pawn that takes comes to
+    /// where a piece already stood ahead of the pawn below. And where no single
+    /// move could do it as the board stands, an open pawn takes two.
+    #[inline]
+    pub fn cannot_finish_within(&self, attacker: Color, left: u32) -> bool {
+        let (ours, theirs) = (self.colors[side(attacker)], self.colors[side(!attacker)]);
+        let attacking = self.turn == attacker;
+        let over = left == 0 && attacking;
+        if !K::ANTI || over || left as usize > walls::MOST || ours.count() as u32 <= left {
+            return false;
+        }
+        // Seen from the attacker's end of the board, and back.
+        let seen = |b: Bitboard| {
+            if attacker.is_white() {
+                b
+            } else {
+                b.flip_vertical()
+            }
+        };
+        let role = |role: Role| seen(self.roles[role as usize] & ours).0;
+        let (pawns, occupied) = (role(Role::Pawn), seen(self.occupied).0);
+        let mut men = walls::Men {
+            pawns,
+            open: pawns & !(occupied >> 8),
+            kinds: [
+                role(Role::Knight),
+                role(Role::Bishop),
+                role(Role::Rook),
+                role(Role::King) | role(Role::Queen),
+            ],
+            queens: role(Role::Queen),
+            takes: theirs.count() > 1,
+            occupied,
+        };
+        // The open pawns that one move of their own could serve.
+        let mut near = men.near(left);
+        // With the defender to move, after the reply that does least for the
+        // attacker.
+        if !attacking && self.has_pseudo_capture() {
+            // It takes a pawn that was no trouble, one that a move could serve, one
+            // that takes two, or another piece.
+            let taken = |pieces: u64| {
+                let mut squares = seen(Bitboard(pieces)).into_iter();
+                squares.find(|&square| self.is_attacked(square, !attacker, self.occupied))
+            };
+            let all = [men.pawns & !men.open, near, men.open & !near, men.others()];
+            let Some(square) = all.into_iter().find_map(taken) else {
+                // Only in passing.
+                return false;
+            };
+            let square = seen(Bitboard::from_square(square)).0;
+            men = men.without(square);
+            near &= !square;
+        } else if !attacking {
+            // Where no open pawn may come to stand behind it or take it, it
+            // changes nothing.
+            let zone = men.opened(left);
+            let zone = seen(Bitboard(zone | zone << 8));
+            if self.quiet_square_but(zone).is_none() {
+                let fronts = seen(Bitboard(men.open << 8));
+                let to = self.quiet_square_but(fronts);
+                let Some(to) = to.or_else(|| self.quiet_square_but(Bitboard::EMPTY)) else {
+                    // Without a move it has won.
+                    return true;
+                };
+                men.occupied |= seen(Bitboard::from_square(to)).0;
+                men.open &= !(men.occupied >> 8);
+                near = men.near(left);
+            }
+        }
+        // How many pieces have to be walled in at least, and how many moves may
+        // serve no pawn, less the pieces walled in.
+        let (moves, far) = (left as i32, men.open & !near);
+        let count = |set: u64| set.count_ones() as i32;
+        let (others, open) = (count(men.others()), count(men.open));
+        let ones = count(near) + men.steps_ahead(far);
+        let served = ones.min(moves);
+        let served = served + (open - ones).min((moves - served) / 2);
+        let least = others + open - served - moves;
+        // With none walled in, pawns stay on as many files at most as the
+        // defender has pieces to stand ahead of them.
+        let go = count(men.pawns) - blockable(Bitboard(men.pawns), theirs.count() as u32) as i32;
+        let least = least.max(i32::from(others + go > moves));
+        least > 0 && !walls::may_wall_in(&men, left, least, 2 * moves - others - open)
+    }
+
     /// How many of its `left` moves an Antichess attacker has to spare, at
     /// least `enough` once it has that many: the defender takes at most one
     /// piece after each, and one now if it must, and every piece has to go but
@@ -3535,16 +3662,7 @@ impl<K: Kind> Position<K> {
             return spare;
         }
         let blockers = self.colors[side(!attacker)].count() as u32;
-        // The fullest files' pawns, without sorting them: so many of the
-        // files that hold a pawn, so many of those that hold a second, and
-        // so on.
-        let (mut pawns, mut blocked) = (pawns.0, 0);
-        while pawns != 0 {
-            let files = [32, 16, 8].iter().fold(pawns, |at, by| at | at >> by) as u8;
-            blocked += blockers.min(files.count_ones());
-            pawns &= [8, 16, 32].iter().fold(pawns << 8, |at, by| at | at << by);
-        }
-        spare + blocked as i32
+        spare + blockable(pawns, blockers) as i32
     }
 
     /// Counts attacker non-pawns with at least `need_targets` 1-step adjacent
@@ -3686,6 +3804,11 @@ impl<K: Kind> crate::dfpn::Board for Position<K> {
         self.key
     }
 
+    #[cfg(feature = "known")]
+    fn tag(&self) -> u32 {
+        (self.zobrist::<shakmaty::zobrist::Zobrist128>().0 >> 64) as u32
+    }
+
     fn halfmoves(&self) -> u32 {
         self.counter()
     }
@@ -3720,6 +3843,19 @@ impl<K: Kind> crate::dfpn::Board for Position<K> {
     }
 }
 
+/// How many of these pawns so many pieces can block: those of the fullest
+/// files, without sorting them. That is so many of the files that hold a pawn,
+/// so many of those that hold a second, and so on.
+fn blockable(pawns: Bitboard, blockers: u32) -> u32 {
+    let (mut pawns, mut blocked) = (pawns.0, 0);
+    while pawns != 0 {
+        let files = [32, 16, 8].iter().fold(pawns, |at, by| at | at >> by) as u8;
+        blocked += blockers.min(files.count_ones());
+        pawns &= [8, 16, 32].iter().fold(pawns << 8, |at, by| at | at << by);
+    }
+    blocked
+}
+
 #[inline(always)]
 fn ortho_step(sq: Square) -> Bitboard {
     const NOT_A: u64 = !0x0101_0101_0101_0101;
@@ -3739,6 +3875,7 @@ fn diag_step(sq: Square) -> Bitboard {
 #[cfg(test)]
 pub(crate) mod tests {
     use shakmaty::variant::{Antichess, Crazyhouse, ThreeCheck};
+    use shakmaty::zobrist::Zobrist128;
     use shakmaty::{
         Bitboard, CastlingMode, Chess, Color, EnPassantMode, Position as _, PositionError, Role,
     };
@@ -3924,6 +4061,8 @@ pub(crate) mod tests {
                             assert_eq!(keyed.pins.blockers(), child.pins.blockers(), "{at} {m:?}");
                             assert_eq!(K::hash(&keyed.more), K::hash(&child.more), "{at}");
                             assert_eq!(child.key(), after_key, "{at} {m:?}");
+                            let whole: Zobrist128 = after.zobrist_hash(EnPassantMode::Legal);
+                            assert_eq!(child.zobrist::<Zobrist128>(), whole, "{at} {m:?}");
                             assert_eq!(own.child_key(short), after_key, "{at} {m:?}");
                             assert_eq!(child.halfmoves(), after.halfmoves(), "{at} {m:?}");
                             assert_eq!(child.is_check(), after.is_check(), "{at} {m:?}");
@@ -4586,6 +4725,10 @@ pub(crate) mod tests {
                 let lite = fast.play_for_start(m, full.key());
                 assert_eq!(lite.turn(), full.turn(), "{label} {m:?}");
                 assert_eq!(lite.key(), full.key(), "{label} {m:?}");
+                assert!(
+                    lite.zobrist::<Zobrist128>() == full.zobrist(),
+                    "{label} {m:?}"
+                );
                 assert_eq!(lite.is_check(), full.is_check(), "{label} {m:?}");
                 assert_eq!(
                     lite.has_legal_move(),
@@ -4671,6 +4814,10 @@ pub(crate) mod tests {
                 assert_eq!(lite.ending(n), full.ending(n), "{fen} {m:?}");
                 assert_eq!(lite.board(), full.board(), "{fen} {m:?}");
                 assert_eq!(lite.with_squares().squares, full.squares, "{fen} {m:?}");
+                assert!(
+                    lite.zobrist::<Zobrist128>() == full.zobrist(),
+                    "{fen} {m:?}"
+                );
                 for color in Color::ALL {
                     for left in [0, 1, 2, 5, 10] {
                         assert_eq!(
@@ -4899,5 +5046,239 @@ pub(crate) mod tests {
             pruned[0] > 300 && pruned[1] > 100 && pruned[2] > 5,
             "pruned counts: {pruned:?}"
         );
+    }
+
+    /// Wherever both sides together can bring an attacker to a win in time, it
+    /// isn't ruled out, and with the defender to move not where they can after
+    /// each reply. Crowded corners and edges, where pieces wall one another in.
+    #[test]
+    fn cannot_finish_within_rules_out_no_win() {
+        use shakmaty::{CastlingMode, File, Rank, Setup, Square};
+
+        fn helped(pos: &Position<Anti>, attacker: Color, left: u32, budget: &mut u32) -> bool {
+            let moves = pos.moves();
+            match pos.ending(moves.len) {
+                Ending::Won(winner) => return winner == attacker,
+                Ending::Drawn => return false,
+                Ending::Open => {}
+            }
+            let attacking = pos.turn() == attacker;
+            if *budget == 0 || (left == 0 && attacking) {
+                return false;
+            }
+            *budget -= 1;
+            let left = left - u32::from(attacking);
+            let mut replies = moves.as_slice().iter();
+            replies.any(|&m| helped(&pos.play(m), attacker, left, budget))
+        }
+
+        let mut rng = 0x517c_c1b7_2722_0a95_u64;
+        let mut below = |most: u32| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 40) as u32 % most
+        };
+        let mut told = [0; 5];
+        for _ in 0..3_000 {
+            let attacker = Color::from_white(below(2) == 0);
+            let mut setup = Setup::empty();
+            setup.turn = Color::from_white(below(2) == 0);
+            // A block of the attacker's, then some of the other side's, most of
+            // them ahead of it.
+            let (wide, high) = (2 + below(3), 2 + below(3));
+            let west = [0, 8 - wide, below(9 - wide)][below(3) as usize];
+            let south = [0, 8 - high, below(9 - high)][below(3) as usize];
+            let (share, pawned, others) = (2 + below(7), 2 + below(7), 1 + below(4));
+            let mut places = Vec::new();
+            for square in 0..wide * high {
+                let (file, rank) = (west + square % wide, south + square / wide);
+                if below(10) < share {
+                    places.push((file, rank, attacker, below(10) < pawned));
+                }
+            }
+            for _ in 0..others {
+                let file = west + below(wide);
+                let (file, rank) = [(file, below(8)), (below(8), below(8))][below(2) as usize];
+                places.push((file, rank, !attacker, below(3) == 0));
+            }
+            for (file, rank, color, pawn) in places {
+                let square = Square::from_coords(File::new(file), Rank::new(rank));
+                let role = if pawn && !matches!(rank, 0 | 7) {
+                    Role::Pawn
+                } else {
+                    Role::ALL[1 + below(5) as usize]
+                };
+                if setup.board.piece_at(square).is_none() {
+                    setup.board.set_piece_at(square, role.of(color));
+                }
+            }
+            let Ok(root) = setup.position::<Antichess>(CastlingMode::Standard) else {
+                continue;
+            };
+            let root = Position::<Anti>::of(&root);
+            let moves = root.moves();
+            // A double step may leave a pawn to take in passing.
+            let children = moves.as_slice().iter().map(|&m| root.play(m));
+            for pos in std::iter::once(root).chain(children.filter(|pos| pos.ep.is_some())) {
+                for left in 0..=4 {
+                    if !pos.cannot_finish_within(attacker, left) {
+                        continue;
+                    }
+                    let (mut budget, moves) = (3_000, pos.moves());
+                    let over = !matches!(pos.ending(moves.len), Ending::Open);
+                    let won = if over || pos.turn() == attacker {
+                        helped(&pos, attacker, left, &mut budget)
+                    } else {
+                        let mut replies = moves.as_slice().iter();
+                        replies.all(|&m| helped(&pos.play(m), attacker, left, &mut budget))
+                    };
+                    let board = pos.board();
+                    assert!(!won, "{board} {:?} {attacker:?} {left}", pos.turn());
+                    told[left as usize] += u32::from(budget > 0);
+                }
+            }
+        }
+        assert!(told.iter().all(|&n| n > 100), "{told:?}");
+    }
+
+    /// Nor is a win that ends where an attacker is stuck, looked at from some
+    /// moves before, by taking back moves of both sides.
+    #[test]
+    fn cannot_finish_within_knows_the_way_to_each_end() {
+        use shakmaty::{CastlingMode, Setup, Square, attacks};
+
+        fn back(
+            pos: &Position<Anti>,
+            below: &mut impl FnMut(u32) -> u32,
+        ) -> Option<Position<Anti>> {
+            let (mover, now) = (!pos.turn(), pos.board());
+            let men: Vec<Square> = now.by_color(mover).into_iter().collect();
+            let to = men[below(men.len() as u32) as usize];
+            let from = Square::new(below(64));
+            let mut board = now.clone();
+            let mut piece = board.remove_piece_at(to)?;
+            if below(2) == 0
+                && to.rank() == mover.fold_wb(shakmaty::Rank::Eighth, shakmaty::Rank::First)
+            {
+                piece.role = Role::Pawn;
+            }
+            let reaches = if piece.role == Role::Pawn {
+                from.distance(to) <= 2
+            } else {
+                attacks::attacks(to, piece, now.occupied()).contains(from)
+            };
+            if !reaches || now.piece_at(from).is_some() {
+                return None;
+            }
+            board.set_piece_at(from, piece);
+            if below(4) > 0 {
+                board.set_piece_at(to, Role::ALL[below(6) as usize].of(!mover));
+            }
+            let setup = Setup {
+                board,
+                turn: mover,
+                ..Setup::empty()
+            };
+            let before = setup.position::<Antichess>(CastlingMode::Standard).ok()?;
+            let before = Position::<Anti>::of(&before);
+            let moves = before.moves();
+            let leads = moves.as_slice().iter().any(|&m| {
+                let after = before.play(m);
+                after.ep.is_none() && after.board() == now
+            });
+            leads.then_some(before)
+        }
+
+        let mut rng = 0x2545_F491_4F6C_DD1D_u64;
+        let mut below = |most: u32| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 40) as u32 % most
+        };
+        // White has no move: pawns behind pieces, and walled in a bishop, a
+        // knight, a rook, a king, some of them on the last rank.
+        let mut ruled_out = 0;
+        for end in [
+            "8/p7/P7/8/3n4/3P4/8/8",
+            "Br6/1P6/8/8/8/8/8/8",
+            "N1b5/1bP5/1P6/8/8/8/8/8",
+            "KN1b4/PPnP4/P1P5/8/8/8/8/8",
+            "8/8/8/7q/6rP/6PR/7P/8",
+            "8/8/8/8/1p6/1Pp5/B1P5/RB6",
+        ] {
+            let end: Antichess = parse_fen(&format!("{end} w - - 0 1")).unwrap();
+            let end = Position::<Anti>::of(&end);
+            assert_eq!(end.ending(end.moves().len), Ending::Won(Color::White));
+            for _ in 0..200 {
+                let mut pos = end;
+                for moves in 1..=4 {
+                    for _ in 0..2 {
+                        let Some(before) = (0..500).find_map(|_| back(&pos, &mut below)) else {
+                            break;
+                        };
+                        pos = before;
+                    }
+                    if pos.turn() != Color::White {
+                        break;
+                    }
+                    for left in moves..=4 {
+                        let board = pos.board();
+                        assert!(
+                            !pos.cannot_finish_within(Color::White, left),
+                            "{board} {left}"
+                        );
+                    }
+                    ruled_out += u32::from(pos.cannot_finish_within(Color::White, moves - 1));
+                }
+            }
+        }
+        assert!(ruled_out > 300, "{ruled_out}");
+    }
+
+    /// What an Antichess attacker needs to win: a reply for each piece that has
+    /// to go, a piece ahead of each pawn that stays, or its pieces walled in.
+    #[test]
+    fn cannot_finish_within_counts_what_has_to_go() {
+        for (fen, least) in [
+            // A reply takes one piece, with the first before White's first move
+            // only if Black has to take now.
+            ("7k/8/8/8/8/8/8/R1N1B3 b - - 0 1", 3),
+            ("8/8/8/8/8/8/1k6/R1N1B3 b - - 0 1", 2),
+            ("7k/8/8/8/8/8/8/R1N1B3 w - - 0 1", 3),
+            // Here it has to take the pawn, which was no trouble.
+            ("7k/6b1/8/3p4/3P4/8/8/N6N b - - 0 1", 2),
+            ("7k/6b1/8/3p4/8/8/8/N6N b - - 0 1", 1),
+            // A move and a reply see to two open pawns. Those of one file can all
+            // stay behind the king.
+            ("6kk/8/8/8/8/8/P1P1P3/8 b - - 0 1", 2),
+            ("7k/8/8/8/8/8/P1P1P1PP/8 b - - 0 1", 4),
+            ("7k/8/8/8/P7/P7/P7/8 b - - 0 1", 1),
+            // White has no move now, with one piece walled in and with three.
+            ("7k/8/8/8/8/1p6/1P6/B7 b - - 0 1", 0),
+            ("7k/8/8/8/1p6/1Pp5/B1P5/RB6 b - - 0 1", 0),
+            // The b-pawn walls in what the a-pawn becomes.
+            ("1N6/P7/1P6/8/5P2/8/3b4/8 w - - 0 1", 2),
+            // White has to see to one pawn. It takes two moves, unless it can come
+            // behind a piece with the first.
+            ("7k/8/8/8/8/8/P1P5/8 w - - 0 1", 2),
+            ("7k/8/8/2p5/8/8/P1P5/8 w - - 0 1", 1),
+            // Here to two, one of them by a knight that can step ahead of it.
+            ("kbn5/8/8/8/P1P1P1P1/1N6/8/8 w - - 0 1", 3),
+            ("kbn5/8/8/8/P1P1P1P1/8/8/7N w - - 0 1", 4),
+        ] {
+            let root: Antichess = parse_fen(fen).unwrap();
+            let pos = Position::<Anti>::of(&root);
+            let least = if pos.turn() == Color::White {
+                1..least
+            } else {
+                0..least
+            };
+            for left in 0..=4 {
+                let cannot = pos.cannot_finish_within(Color::White, left);
+                assert_eq!(cannot, least.contains(&left), "{fen} {left}");
+            }
+        }
     }
 }

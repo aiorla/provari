@@ -313,7 +313,7 @@ pub fn from_search(
     let tables: Option<common::Verdicts<'_, Atom>> = tablebase.is_some().then_some(&decides);
     // Where a line may end at a verdict, the search's own win can be shorter than the
     // one that the tables of distances tell, and `Dfpn::proof_move` compares them.
-    let told = |pos: &Position| search.distance(pos);
+    let told = |pos: &Position, by_rule| search.distance(pos, by_rule);
     let distances: Option<common::Distances<'_, Atom>> = tables.is_none().then_some(&told);
     let (version, attacker) = (common::VERSION, search.attacker());
     search.with_moves_ahead(threads, |winning_move| {
@@ -329,7 +329,7 @@ pub fn outline_search(
     moves: u32,
     threads: usize,
 ) -> Result<Outline, String> {
-    let told = |pos: &Position| search.distance(pos);
+    let told = |pos: &Position, by_rule| search.distance(pos, by_rule);
     search.with_moves_ahead(threads, |winning_move| {
         let source = |pos: &Position, _: u32, _: &[Move]| winning_move(pos);
         common::outline(root, search.attacker(), moves, None, &told, source)

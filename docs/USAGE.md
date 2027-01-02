@@ -22,26 +22,35 @@ provari searches Atomic by default. `--variant chess`, `chess960`,
 `3check` (Three-check), `crazyhouse` or `antichess` names another game for
 `prove`, `bench`, `check` and `eval`; `line` and `refine` read the game from
 the proof, and `uci` from `UCI_Variant`. Every game follows Lichess's rules.
-The provability model is Atomic's alone. Standard chess, Chess960, Atomic and
+Standard chess, Chess960, Atomic and
 Antichess accept Syzygy endgame tablebases via `--tablebases DIR[:DIR]` (WDL
 and optional DTZ: `.rtbw`/`.rtbz` for chess and Chess960, `.atbw`/`.atbz` for
 Atomic, `.gtbw`/`.stbw` and `.gtbz`/`.stbz` for Antichess). By default every
 variant proves exact mates (or variant wins), using tablebases to refute
 non-winning lines, enforce DTZ distance/50-move bounds, and play out winning
 DTZ endgames into self-contained proofs (`"tablebases": 0`) that check without
-tablebases; `--tablebase-wins` lets proofs end at tablebase wins instead. Each
-game's search is guided by varifish's network for the game (Chess960's by
-chess's), but Atomic's by provari's own network and model, each taken by its
-name from the working directory or next to the program, where `fetch.sh` puts
-them (`fetch.sh [DIR [WHAT...]]` also accepts individual names: `atomic`,
-`atomic-model`, `chess`, `3check`, `crazyhouse`, `antichess`; `--network FILE`
-names another); `--guide hand` searches without. In Atomic and Antichess,
-`--tablebases` also takes [varibases' tables](#distance-tables) of the moves to
-a win. Building with `--features antichess` adds the `serve` command, which
-keeps one Antichess search ready for another program.
+tablebases. `--tablebase-wins` lets proofs end at tablebase wins instead.
+In Atomic and Antichess, `--tablebases` also takes [varibases' tables](#distance-tables)
+of the moves to a win.
 
-In standard chess, a search without a bound on the moves does not use the
-network if the root has seven pieces or fewer. With a bound, and in
+Run `sh fetch.sh` for every game or `sh fetch.sh . chess chess-model` for
+standard chess and Chess960. Both use the same network and proof-number
+model. Atomic also uses its own pair (`atomic`, `atomic-model`). Three-check,
+Crazyhouse and Antichess use varifish's networks (`3check`, `crazyhouse`,
+`antichess`). Provari looks for each file in the working directory, then
+next to the program. It names each missing default and where to get it.
+
+The chess model corrects the starting proof numbers for both sides. A
+quarter of the weight in log space goes to its prediction. Checks and
+forced moves that inherit an evaluation skip the correction. Atomic's model
+gives the chance of a win and corrects the proof numbers by what its network
+says beyond the search's own. A custom
+`--network FILE` alone uses that network alone. With `--model FILE`, the
+network's SHA-256 must match the one in the model. `--guide network`
+skips the model and `--guide hand` skips both files.
+
+With either guide, a standard chess search without a bound on the moves
+skips the network if the root has seven pieces or fewer. With a bound, and in
 Chess960, that is six or fewer.
 
 In Chess960 the king and rook castle from their own starting squares.
@@ -91,6 +100,18 @@ Atomic counts them in sixteenths, so they are larger there than in other
 games. The line shows how many defences are still open after each attacker
 move.
 
+With `--shorten`, each win found stays above the status line, with a longest
+line, while provari looks for a shorter one.
+
+```
+White mates in 11, shortened from 16, found in 145 ms and 59.0k nodes. Looking for a shorter win.
+Longest line: 1. dxe5 d4 2. Ne6 Be7 3. Nxd4 Bd6 4. Qh5+ g6 5. Qg5 Nf6 6. Qh6 Ng4 7. exf5 Bg3 8. hxg3 Bh3 9. Qf8+ Kd7 10. Qe7+ Kc6 11. Qxc7#
+  1 s   355k nodes   355k/s  pn 6.6k (peak 6.6k)    1. dxe5 (5 left) Nf6 2. exd5 (1 left) Bd6 3. f3 (25 left) Nd5
+```
+
+It comes with the next status line, so a win that a shorter one replaces
+before then is left out.
+
 With `--json`, for programs, it prints a line of JSON instead: whether it
 `found` a win, the win's length in moves (`mate`), the nodes searched, the
 time taken, and the budgets it had; without a win, the root's proof and
@@ -111,7 +132,7 @@ without `--progress`, `--trace` or `--estimate` a search keeps none.
 | `--max-memory MB` | half the machine's memory | The most memory the searches may take together. |
 | `--attacker white\|black` | the side to move | Whose win to prove. |
 | `--most N` | none | Only wins in at most N moves (with `--tablebase-wins`, a tablebase win counts where reached). |
-| `--shorten` | off | After a win, looks for shorter ones within the budget. |
+| `--shorten` | off | After a win, looks for shorter ones within the budget. Antichess takes a `--most` beside it for a limit below a known win, and settles sooner if none is that short. |
 | `--checkpoint PATH` | none | Save progress to `PATH` when `prove` stops unfinished and resume from it later. |
 | `--checkpoint-every S` | none | Also save a checkpoint every S seconds while running (requires `--checkpoint`). |
 | `--tablebases DIR` | none | Folders of tables, separated by `:` (`;` on Windows): Syzygy WDL/DTZ (`.rtbw`/`.rtbz`, `.atbw`/`.atbz`, `.gtbw`/`.stbw`/`.gtbz`/`.stbz`), and [varibases' tables](#distance-tables) for Atomic and Antichess (`.dtw.vbt`). |
@@ -125,7 +146,7 @@ without `--progress`, `--trace` or `--estimate` a search keeps none.
 | `--estimate live\|final\|both` | none | Estimates [what the search still needs](#estimating-what-a-search-still-needs): as it goes, once it stops without a win, or both. |
 | `--json` | off | Prints the result, and the progress, as JSON. |
 | `--guide model\|network\|hand\|none` | the strongest available | What guides the search. |
-| `--model FILE`, `--network FILE` | the game's own, by name in the working directory or next to the program | Another model or network. Atomic's network and model belong together and come from provari's `networks` release. Another game's network is varifish's for it, from varifish's release. `data/networks.txt` names each game's, and `fetch.sh` downloads them; a search without its own says where to download it and searches without it (with the hand-crafted guide in Atomic). |
+| `--model FILE`, `--network FILE` | the [game's own files](#games) | Override the guide. `data/networks.txt` lists the networks and models that `fetch.sh` downloads. |
 | `--seed S` | 0 | Varies the search, deterministically. |
 
 ### Estimating what a search still needs
@@ -137,45 +158,55 @@ two ways to see that, and `--estimate both` gives both.
 With `--estimate final`, a search that stops without a win says it in words:
 
 ```
-Likely ends after 19M nodes more, 2 min (830k-97M in eight of ten such searches).
-Chance of a win within 10G nodes more: 78%.
+Likely still needs 80M-over 10G nodes, 8 min-over 15 h. Half of such searches had won after 800M more, 1.5 h.
+Chance of a win within 10G nodes more: 80%.
 ```
 
 With `--estimate live`, the status line shows it while the search goes on,
 before the root's numbers, which give way where there is no room:
 
 ```
- 88 s  16.0M nodes   181k/s  ~19M left (830k-97M), 2 min   4... Qa5
+ 21 s   4.0M nodes   174k/s  80M-10G+ left, 8 min-15 h+    6. Bd2 (26 left)
 ```
 
-Of the searches that went like this one, half ended within 19M nodes more, a
-tenth within 830k and nine tenths within 97M. The time is what 19M nodes take at
-the search's speed. An estimate looks as far as 10 billion nodes in all, or in a
-long search four times its own. `over 10G left` says that most such searches
-went on for longer, and `maybe no win` that this one may have no end, or is
-likelier to be refuted.
+Both count from here on. Of ten searches that went like this one, eight had won
+in this range, one sooner, and one later or never. The times are for the search's
+average speed. An estimate looks as far as 10 billion nodes in all, or in a long
+search four times its own. What takes longer is `over 10G`, or `10G+`.
+
+- **`10G+ left, with luck 2G, 3 h`**: fewer than half had won within 10G nodes, but
+  one in ten within 2G.
+- **`10G+ left, maybe no win`**: fewer than one in ten had, or a refutation is
+  likelier than a win.
+- **`likely refuted in 10M-1.5G, 40 s-1.5 h`**: more than half ended refuted. The
+  range is of when such searches ended.
 
 In JSON, the result (`final`) or the lines of `--progress` (`live`) have an
 `estimate`: the nodes until a tenth, half and nine tenths of such searches have
-ended (`low`, `left` and `high`, null where that is past the `horizon`), and the
-chances that the search is `won` or `refuted` within the `horizon`'s nodes. `wins`
-holds the chance of a win by the time that the search has doubled its nodes once,
-twice and so on, the last one at the `horizon`.
+ended, won or refuted (`low`, `left` and `high`, null where that is past the
+`horizon`), and the chances that the search is `won` or `refuted` within the
+`horizon`'s nodes. `wins` holds the chance of a win by the time that the search
+has doubled its nodes once, twice and so on, the last one at the `horizon`. The
+range of a win comes from it.
 
-- **What it tells from**: how the root's numbers grow, how many of the larger
-  positions the search has settled, what the guide thinks of the positions, and
-  the pieces on the board. It compares them with thousands of searches, of hard
-  positions with a win and of ordinary ones from games, equal and lost ones
-  among them. A single search can take much less or much more.
-- **In openings** hardly anything tells the positions that will be won from the
-  others. So each gets about their average chance, and the start position of
-  Antichess about one in ten within 10 billion nodes, though it needs far more.
+- **The estimate compares the search** with thousands of others. It uses the
+  root's proof and disproof numbers, how fast the proof number grows, the
+  shares of large positions won and refuted, the guide's scores for each side
+  to move, the piece count and any limit on moves. In Atomic it also uses how
+  many pieces stand on their starting squares, the network's score of the
+  position and for how long the search has looked nearly won. A single search
+  can take much less or much more.
+- **In Antichess openings** it often picks out the quick proofs, but has
+  trouble telling how far off the others are. The start position is won,
+  but the estimate of one chance in ten of finding a win within 10 billion
+  nodes is too high. How well it tells openings apart in Atomic and standard
+  chess isn't known yet.
 - **When there is none**: early in a search, while it shortens a win, for the
   other games and for Atomic with `--most`, and where the game's own guide
   doesn't guide the search, as in standard chess with few pieces. A search
   resumed from a checkpoint gives one again when its nodes have doubled.
-- **Threads**: with several, the first one's part of the search tells, so an
-  estimate is rougher.
+- **Threads**: with several, the first one's part of the search tells. In Atomic
+  four threads gave the same estimates as one, on average.
 
 Neither changes which nodes a search takes, and the work they add is small.
 
@@ -322,8 +353,8 @@ default, makes the proof's tree smaller, its positions counted along every
 line; `--objective positions` the distinct positions it lists. It reads
 every game's proofs, from either side's move, searches with the game's own
 search, writes them again, and prints what changed as a JSON line. The
-searches accept `--seed`, `--network` and `--guide` as in `prove`. Atomic
-also accepts `--model`.
+searches accept `--seed`, `--network` and `--guide` as in `prove`. Atomic,
+standard chess and Chess960 also accept `--model`.
 
 In chess, Chess960, Atomic and Antichess, use `--tablebases DIR` to guide
 the search. A self-contained proof stays self-contained unless you pass
@@ -339,9 +370,9 @@ For Antichess and Atomic, provari reads the tables of
 win. A table covers one ending, such as `KRPvK.atomic.dtw.vbt`, and tells for
 each position in how many moves the side to move wins or loses with best play,
 or that it is a draw. Its `download.sh` gets those of all endings of up to five
-pieces, 3.7 GB (145 files) for Atomic and 28.6 GB (2,646 files) for Antichess, or
-269 MB (714 files) up to four. varibases can also make them. It has `.wdl.vbt`
-files too, which only tell who wins. Provari does not need them.
+pieces, 2.3 GB (145 files) for Atomic and 20.4 GB (2,646 files) for Antichess, or
+208 MB (714 files) up to four. varibases can also make them. The tables have to be
+those of varibases 0.3.0 or later.
 
 ```sh
 sh varibases/download.sh atomic tables dtw 5
@@ -357,8 +388,12 @@ Atomic's wins in 50 moves took 2 and 5 seconds, for files of 0.1 and 0.3 MB.
 Without `--proofs` the search only follows a longest line, which is quick,
 unless `--tablebase-wins` lets lines end at Syzygy's tables.
 
-The tables do not know the 50-move rule. Where a win could run into it, the
-search goes on. In Atomic it asks Syzygy's tables first, if you have them too.
+These distances leave out the 50-move rule. Where a win could run into it, the
+search goes on, in Atomic after it has asked Syzygy's tables if you have them too.
+Few positions need that. With varibases' other kinds of tables, `wdl`, `dtz` and
+`dtw50`, provari knows the shortest win there too. Get them into the same folder
+or give theirs as well. An ending needs all three, and so does every ending that
+its captures and promotions lead to. Otherwise the search goes on there too.
 
 The files need not fit in memory. A search reads only parts of them, which the
 system keeps in memory while there is room. Every ending that a table's captures
@@ -371,8 +406,8 @@ it. Otherwise provari names the missing one and stops.
 `UCI_Variant` names: `atomic`, `chess`, `chess960`, `3check`,
 `crazyhouse` or `antichess`, chess with `UCI_Chess960` on being Chess960,
 as GUIs ask for it. `--variant V` sets the initial game. A custom network
-(`--network FILE`) guides that game alone, with chess's network also used
-for Chess960. Other games take their own defaults, as `prove` does.
+and model apply to the initial game. Chess and Chess960 share them.
+Other games take their own defaults, as `prove` does.
 
 You can install just the files for the games you play. The first `go` loads
 the selected game's guide, which counts against that search's time limit.
@@ -433,23 +468,22 @@ module proves every game; a page's worker loads one game (`load`'s `game`,
 Atomic by default) and the files the build gives it:
 
 ```sh
-web/build.sh --network atomic=data/network-99b8fbd20e7d.nnue \
-    --model data/model-8180db4a2e5a.json --tablebases DIR \
-    --network chess=data/chess-36f9fbc7c134.nnue \
-    --network chess960=data/chess-36f9fbc7c134.nnue \
+web/build.sh --network atomic=data/network-78e9ca352d8f.nnue \
+    --model data/model-cc0903776669.json --tablebases DIR \
+    --network chess=nets/chess-36f9fbc7c134.nnue \
+    --network chess960=nets/chess-36f9fbc7c134.nnue \
     --network 3check=data/3check-ae396b7e8123.nnue \
     --network crazyhouse=data/crazyhouse-b39a7a9b9831.nnue \
     --network antichess=data/antichess-f0223e0d8dbd.nnue \
     [--share DIR]... [OUT]
 ```
 
-Here with the files `data/fetch.sh` fetches, as `data/networks.txt` names
-them: Atomic's network and model, as `prove` takes them, and the 3-4 piece
-tables from DIR, in a folder named after their contents, which the worker
-fetches all at once when a proof or a search first needs them; and for
-chess, Chess960 (chess's network), Three-check, Crazyhouse and Antichess,
-varifish's network for the game, whose search it guides, as `--network`
-does. A game without a network is searched without one. With `--share DIR`,
+The browser uses Atomic's pair and the 3–4 piece Atomic tables in DIR.
+The worker fetches the tables when a proof or search first needs them.
+For chess and Chess960 this example uses Stockfish's playing network from
+[varifish's networks release](https://github.com/aiorla/varifish/releases/download/networks/chess-36f9fbc7c134.nnue)
+in `nets/`, shared with Analyse. Only Atomic takes a model in the browser.
+The other files in `data/` come from `data/fetch.sh`. A game without a network is searched without one. With `--share DIR`,
 a folder served beside the build's (varifish's build for a game, say), a
 file whose bytes are already there is named there rather than copied, so
 that a browser fetches it once for both. `manifest.json`

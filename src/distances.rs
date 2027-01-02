@@ -6,10 +6,11 @@
 //! needs none to be checked.
 //!
 //! A table is a file for one ending, such as `KRPvK.antichess.dtw.vbt`. Its
-//! format is that of varibases, whose reader `varibases` is, unchanged. Its
-//! tables that only tell who wins (`wdl`) are no use here. A table leaves out
-//! what some moves settle, captures above all, and a lookup asks what each of
-//! those leads to (`Tabled::value`).
+//! format is that of varibases, whose reader `varibases` is, unchanged. A table
+//! leaves out what some moves settle, captures above all, and a lookup asks what
+//! each of those leads to (`Tabled::value`). Where the 50-move rule leaves too few
+//! moves for a win, varibases' other kinds of tables tell what becomes of it
+//! (`by_rule`).
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -18,13 +19,15 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::board::Move;
 use crate::chess::LAST_COUNTER;
 use crate::chess::position::{self, Position};
 
-use varibases::{Counts, Kind, MOST_PIECES, file_name, name, upright};
+use varibases::{Counts, Kind, MOST_PIECES, Table, file_name, name, upright};
 
 mod antichess;
 mod atomic;
+mod by_rule;
 pub mod varibases;
 
 /// A game that has such tables, on provari's own board: what they leave to a
@@ -42,35 +45,39 @@ pub trait Tabled: position::Kind {
 
     /// The value of a position that the tables could tell: from its own, and
     /// from those of the moves that this leaves out.
-    fn value(set: &Set, pos: &Position<Self>) -> Option<u8>;
+    fn value<V: Values>(tables: &V, pos: &Position<Self>) -> Option<u16>;
+
+    /// Whether the table of a position leaves out what a move leads to.
+    fn leaves_out(pos: &Position<Self>, m: Move) -> bool;
 
     /// The endings that one's captures and promotions lead to. Some come more
     /// than once, and with their sides in any order.
     fn next(counts: &Counts) -> Vec<Counts>;
 }
 
-/// The value of a position is in how many moves its side to move wins, up to
-/// `LONGEST`, or `DRAW`, or 255 less the moves in which it loses: the least is
-/// the best.
-const DRAW: u8 = 128;
-/// This win stands for all longer ones too.
-const LONGEST: u8 = 126;
+/// The tables of one kind, for the values of positions.
+pub trait Values {
+    /// What the table of a position says by itself.
+    fn read<K: Tabled>(&self, pos: &Position<K>) -> Option<u16>;
+
+    /// What a value is worth to the side that moves to it.
+    fn before(value: u16) -> u16;
+}
+
+/// The value of a position is in how many moves its side to move wins, or
+/// `DRAW`, or the bits turned over of those in which it loses: the least is the
+/// best.
+const DRAW: u16 = 1 << 15;
 
 /// The value that one of varibases stands for.
 #[inline]
-fn value(told: u16) -> u8 {
-    let moves = (told.wrapping_sub(1) / 2).min(LONGEST.into()) as u8;
+fn value(told: u16) -> u16 {
+    let moves = told.wrapping_sub(1) / 2;
     match told {
         0 => DRAW,
         _ if told % 2 == 1 => moves,
         _ => !moves,
     }
-}
-
-/// What a value is worth to the side that moves to it.
-#[inline]
-fn before(value: u8) -> u8 {
-    !value + u8::from(value >= DRAW && value != !LONGEST)
 }
 
 /// What the tables say of a position, for the side to move.
@@ -85,7 +92,7 @@ pub enum Entry {
 
 impl Entry {
     /// What a value stands for, whose moves are those of the side that wins.
-    fn of<K: Tabled>(value: u8) -> Entry {
+    fn of<K: Tabled>(value: u16) -> Entry {
         let less = u32::from(K::WINNER_ENDS);
         match value.cmp(&DRAW) {
             Ordering::Less => Entry::Win((2 * u32::from(value)).saturating_sub(less)),
@@ -100,8 +107,18 @@ impl Entry {
 pub enum Settled {
     /// Won within `need` attacker moves at 50-move counters up to `limit`.
     Won { need: u32, limit: u32 },
-    /// Not won within the moves left, at any counter.
-    Refuted,
+    /// Not won within the moves left at 50-move counters from `from` on.
+    Refuted { from: u32 },
+}
+
+/// The attacker's moves in a win of so many plies, the first of them where it is to
+/// move.
+fn moves(plies: u32, attacking: bool) -> u32 {
+    if attacking {
+        plies.div_ceil(2)
+    } else {
+        plies / 2
+    }
 }
 
 /// What a table's entry for a position settles for the attacker, to move or not,
@@ -112,31 +129,36 @@ pub fn settle(entry: Entry, attacking: bool, counter: u32, budget: u32) -> Optio
     // is no win with it.
     let plies = match (entry, attacking) {
         (Entry::Win(plies), true) | (Entry::Loss(plies), false) => plies,
-        _ => return Some(Settled::Refuted),
+        _ => return Some(Settled::Refuted { from: 0 }),
     };
-    // The attacker's moves in so many plies, the first of them where it is to
-    // move.
-    let moves = |plies: u32| {
-        if attacking {
-            plies.div_ceil(2)
-        } else {
-            plies / 2
-        }
-    };
-    // No win is quicker. Up to 100 plies the tables' depth is the quickest
-    // win's, whether they count it within the 50-move rule from counter 0 or
-    // without it; beyond, it shows only that every win takes more than 100.
-    if moves(plies.min(101)) > budget {
-        return Some(Settled::Refuted);
+    // No win is quicker, by the 50-move rule neither.
+    if moves(plies, attacking) > budget {
+        return Some(Settled::Refuted { from: 0 });
     }
     // Every line then ends before the 50-move rule could draw it, and none
-    // repeats a position, as the depth falls with every ply. Further, the
-    // search goes on: a win may reset the counter on its way.
+    // repeats a position, as the depth falls with every ply. Further, a win may
+    // reset the counter on its way: see `settle_by_rule`.
     let last = LAST_COUNTER + 1;
     (counter + plies <= last).then(|| Settled::Won {
-        need: moves(plies),
+        need: moves(plies, attacking),
         limit: last - plies,
     })
+}
+
+/// The same from an entry that goes by the 50-move rule at the position's counter
+/// (`Tablebases::by_rule`), which settles all that `settle` leaves open.
+pub fn settle_by_rule(entry: Entry, attacking: bool, counter: u32, budget: u32) -> Settled {
+    match (entry, attacking) {
+        (Entry::Win(plies), true) | (Entry::Loss(plies), false)
+            if moves(plies, attacking) <= budget =>
+        {
+            Settled::Won {
+                need: moves(plies, attacking),
+                limit: counter,
+            }
+        }
+        _ => Settled::Refuted { from: counter },
+    }
 }
 
 /// A game's tables, open for the whole process, which every thread reads at once.
@@ -162,6 +184,7 @@ pub struct Set {
     /// ending has one.
     most: u32,
     whole: u32,
+    by_rule: by_rule::Tables,
 }
 
 type Side = (varibases::Side, &'static Bytes);
@@ -193,6 +216,11 @@ impl<K: Tabled> Tablebases<K> {
         &self.0.names
     }
 
+    /// The endings that have those that go by the 50-move rule too.
+    pub fn names_by_rule(self) -> impl Iterator<Item = &'static str> {
+        self.0.by_rule.names()
+    }
+
     /// Up to how many pieces the tables hold every ending.
     pub fn whole(self) -> u32 {
         self.0.whole
@@ -218,23 +246,57 @@ impl<K: Tabled> Tablebases<K> {
         }
         K::value(self.0, pos).map(Entry::of::<K>)
     }
+
+    /// What the tables say of a position without the 50-move rule, or by it.
+    pub fn entry(self, pos: &Position<K>, by_rule: bool) -> Option<Entry> {
+        if by_rule {
+            self.by_rule(pos)
+        } else {
+            self.probe_position(pos)
+        }
+    }
+
+    /// What the tables settle for the attacker in a position, to move or not, with
+    /// `budget` attacker moves left.
+    pub fn settle(self, pos: &Position<K>, attacking: bool, budget: u32) -> Option<Settled> {
+        let (entry, counter) = (self.probe_position(pos)?, pos.counter());
+        settle(entry, attacking, counter, budget)
+            .or_else(|| self.settle_by_rule(pos, attacking, budget))
+    }
+
+    /// The same where `settle` leaves a win open.
+    pub fn settle_by_rule(
+        self,
+        pos: &Position<K>,
+        attacking: bool,
+        budget: u32,
+    ) -> Option<Settled> {
+        let entry = self.by_rule(pos)?;
+        Some(settle_by_rule(entry, attacking, pos.counter(), budget))
+    }
 }
 
-/// Whether a folder holds any of a game's tables.
-pub fn dir_has_files<K: Tabled>(dir: &Path) -> std::io::Result<bool> {
-    Ok(!files::<K>(dir)?.is_empty())
+/// The kinds of a game's tables that a folder holds.
+pub fn kinds<K: Tabled>(dir: &Path) -> std::io::Result<Vec<Kind>> {
+    let files = files::<K>(dir)?.into_iter();
+    let held = Kind::ALL.into_iter().zip(files);
+    let held = held.filter(|(_, files)| !files.is_empty());
+    Ok(held.map(|(kind, _)| kind).collect())
 }
 
-/// The files of a game's tables in a folder.
-fn files<K: Tabled>(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let end = file_name(K::GAME, &[[0; 6]; 2], Kind::Dtw).split_off(1);
-    let ours = |path: &PathBuf| {
+/// The files of a game's tables in a folder, by `Kind::ALL`.
+fn files<K: Tabled>(dir: &Path) -> std::io::Result<[Vec<PathBuf>; 4]> {
+    let ends = Kind::ALL.map(|kind| file_name(K::GAME, &[[0; 6]; 2], kind).split_off(1));
+    let mut files = [const { Vec::new() }; 4];
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
         let name = path.file_name().and_then(|name| name.to_str());
-        name.is_some_and(|name| name.ends_with(&end))
-    };
-    let paths = std::fs::read_dir(dir)?.map(|entry| Ok(entry?.path()));
-    let files = paths.filter(|path| path.as_ref().map_or(true, ours));
-    files.collect()
+        let ends_a = |name: &str| ends.iter().position(|end| name.ends_with(end));
+        if let Some(kind) = name.and_then(ends_a) {
+            files[kind].push(path);
+        }
+    }
+    Ok(files)
 }
 
 /// The fewest pieces of an ending that has a table.
@@ -262,6 +324,12 @@ fn endings<K: Tabled>(pieces: u32) -> usize {
     (least..=pieces / 2).map(split).sum()
 }
 
+/// The names of the endings that one leads to, some more than once.
+fn leads_to<K: Tabled>(counts: &Counts) -> impl Iterator<Item = String> + use<K> {
+    let next = K::next(counts).into_iter();
+    next.map(|next| name(&upright(&next, 0).0))
+}
+
 /// The place where the search for a key begins, among `1 << bits`.
 #[inline]
 fn slot(key: u64, bits: u32) -> usize {
@@ -279,15 +347,21 @@ impl Set {
             names: BTreeSet::new(),
             most: 0,
             whole: 0,
+            by_rule: by_rule::Tables::default(),
         };
         let (mut places, mut all, mut by_pieces) = (Vec::new(), Vec::new(), [0; MOST_PIECES + 1]);
         for dir in dirs {
             let files = files::<K>(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-            if files.is_empty() {
+            if files.iter().all(Vec::is_empty) {
                 return Err(format!("{} holds no {} tables", dir.display(), K::GAME));
             }
+            let [files, by_rule @ ..] = files;
+            set.by_rule.add(by_rule);
             for path in files {
-                let (counts, sides) = open(&path)?;
+                let (table, bytes) = open(&path)?;
+                let counts = table.counts;
+                let sides = table.sides.into_iter().map(|side| (side, bytes));
+                let sides: Vec<Side> = sides.collect();
                 // An ending that has two is read from the first.
                 if !set.names.insert(name(&counts)) {
                     continue;
@@ -313,20 +387,24 @@ impl Set {
                 set.most = set.most.max(pieces);
             }
         }
+        if all.is_empty() {
+            return Err(format!(
+                "no {} table tells the moves to a win (dtw)",
+                K::GAME
+            ));
+        }
         let holds_all = |&pieces: &u32| by_pieces[pieces as usize] == endings::<K>(pieces);
         let held = (fewest::<K>()..=set.most).take_while(holds_all);
         set.whole = held.last().unwrap_or(fewest::<K>() - 1);
         // A win that one table tells may go on in any ending that this leads to,
         // and so has its proof.
         for (_, counts) in all.iter().filter(|(pieces, _)| *pieces > set.whole) {
-            for next in K::next(counts) {
-                let next = name(&upright(&next, 0).0);
-                if !set.names.contains(&next) {
-                    let name = name(counts);
-                    return Err(format!("the table of {name} needs that of {next} too"));
-                }
+            if let Some(next) = leads_to::<K>(counts).find(|next| !set.names.contains(next)) {
+                let name = name(counts);
+                return Err(format!("the table of {name} needs that of {next} too"));
             }
         }
+        set.by_rule.keep::<K>(&set.names);
         set.slots = vec![0; (4 * places.len()).next_power_of_two()];
         for (key, place) in places {
             let mut at = slot(key, set.slots.len().ilog2());
@@ -337,10 +415,12 @@ impl Set {
         }
         Ok(set)
     }
+}
 
-    /// What the table of a position says by itself.
+/// The distances themselves.
+impl Values for Set {
     #[inline]
-    fn read<K: Tabled>(&self, pos: &Position<K>) -> Option<u8> {
+    fn read<K: Tabled>(&self, pos: &Position<K>) -> Option<u16> {
         // White's pieces have the second place in `colors`, a pawn the second
         // in `roles`.
         let of = |side: usize| {
@@ -367,6 +447,11 @@ impl Set {
             |range| read_ahead(bytes, range),
         );
         Some(value(told))
+    }
+
+    #[inline]
+    fn before(value: u16) -> u16 {
+        !value + u16::from(value >= DRAW)
     }
 }
 
@@ -405,18 +490,16 @@ fn map(path: &Path) -> std::io::Result<&'static Bytes> {
     Ok(Box::leak(Box::new(std::fs::read(path)?.into_boxed_slice())))
 }
 
-/// Opens a table, whose file has the name of its ending: that, and the
-/// positions by the side to move, only the first where the sides are alike.
-fn open(path: &Path) -> Result<(Counts, Vec<Side>), String> {
+/// Opens a table, whose file has the name of its ending, with the file's bytes.
+fn open(path: &Path) -> Result<(Table, &'static Bytes), String> {
     let failed = |error: String| format!("{}: {error}", path.display());
     let bytes = map(path).map_err(|error| failed(error.to_string()))?;
-    let table = varibases::Table::open(bytes).map_err(failed)?;
+    let table = Table::open(bytes).map_err(failed)?;
     let own = file_name(&table.game, &table.counts, table.kind);
     if path.file_name() != Some(own.as_ref()) {
         return Err(failed(format!("this is the table {own}")));
     }
-    let sides = table.sides.into_iter().map(|side| (side, bytes));
-    Ok((table.counts, sides.collect()))
+    Ok((table, bytes))
 }
 
 #[cfg(test)]
@@ -425,19 +508,17 @@ mod tests {
     use crate::board::Atom;
     use crate::chess::position::Anti;
 
-    /// Wins of `LONGEST` moves and more all have its value, and so do losses.
+    /// The least value is the best, and a move adds one to the wins of the side that
+    /// makes it.
     #[test]
-    fn long_wins_stay_wins() {
+    fn values_have_an_order() {
         let win = |moves: u16| value(2 * moves + 1);
         let loss = |moves: u16| value(2 * moves + 2);
-        assert_eq!([0, 125, 126, 2047].map(win), [0, 125, LONGEST, LONGEST]);
-        assert_eq!(
-            [0, 125, 126, 2046].map(loss),
-            [255, 130, !LONGEST, !LONGEST]
-        );
-        assert_eq!(value(0), DRAW);
-        let moves = [255, 130, !LONGEST, DRAW, LONGEST].map(before);
-        assert_eq!(moves, [1, 126, LONGEST, DRAW, !LONGEST]);
+        let ordered = [win(0), win(2047), value(0), loss(2046), loss(0)];
+        assert_eq!(ordered, [0, 2047, DRAW, !2046, !0]);
+        assert!(ordered.is_sorted());
+        let before = ordered.map(<Set as Values>::before);
+        assert_eq!(before, [loss(0), loss(2047), DRAW, win(2047), win(1)]);
     }
 
     /// A distance settles a position by the attacker moves left and the 50-move
@@ -445,7 +526,7 @@ mod tests {
     #[test]
     fn settles_by_moves_left_and_counter() {
         let proven = |need, limit| Some(Settled::Won { need, limit });
-        let refuted = Some(Settled::Refuted);
+        let refuted = Some(Settled::Refuted { from: 0 });
         // In Antichess the attacker, to move, wins in ten plies, five moves of
         // its own, and the 50-move rule draws first above counter 90.
         assert_eq!(settle(Entry::Win(10), true, 0, 5), proven(5, 90));
@@ -475,11 +556,18 @@ mod tests {
         ] {
             assert_eq!(settle(entry, attacking, 0, 50), refuted);
         }
-        // Beyond 100 plies, a distance shows only that every win takes more.
-        assert_eq!(settle(Entry::Win(148), true, 0, 50), refuted);
-        assert_eq!(settle(Entry::Win(148), true, 0, 51), None);
-        assert_eq!(settle(Entry::Loss(161), false, 0, 49), refuted);
-        assert_eq!(settle(Entry::Loss(161), false, 0, 50), None);
+        // Beyond 100 plies, a distance shows only that no win takes less.
+        assert_eq!(settle(Entry::Win(148), true, 0, 73), refuted);
+        assert_eq!(settle(Entry::Win(148), true, 0, 74), None);
+        assert_eq!(settle(Entry::Loss(161), false, 0, 79), refuted);
+        assert_eq!(settle(Entry::Loss(161), false, 0, 80), None);
+        // What goes by the rule settles the rest, for the position's counter on.
+        let refuted = |from| Settled::Refuted { from };
+        let won = |need, limit| Settled::Won { need, limit };
+        assert_eq!(settle_by_rule(Entry::Win(148), true, 3, 74), won(74, 3));
+        assert_eq!(settle_by_rule(Entry::Win(148), true, 3, 73), refuted(3));
+        assert_eq!(settle_by_rule(Entry::Loss(12), false, 91, 6), won(6, 91));
+        assert_eq!(settle_by_rule(Entry::Draw, true, 91, 99), refuted(91));
     }
 
     /// Antichess has 21 endings of two pieces, and Atomic's have 5 of three, 30

@@ -1,11 +1,12 @@
 //! How a guide's evaluation of a position scales the starting numbers of
 //! its children, as EF-PN does (Winands and Schadd): the common search asks
 //! the game's aid for the position's step (`chess::Aid::step`) and scales by
-//! it here, for every game alike. Atomic's network and model give one, and
-//! chess's network where a search is given it (`network`); each game's is to
-//! be varifish's network for it.
+//! it here, for every game alike. Atomic's model predicts the chance of a
+//! proof. Its dense layers and chess's model also foretell the proof number,
+//! which corrects the one that the search starts with.
 
 use super::Child;
+use crate::model::correction;
 
 /// EF-PN's parameters: how much a parent's evaluation weighs on its new
 /// children's starting numbers.
@@ -15,7 +16,7 @@ const EF_B: u32 = 5;
 /// for each unit of its logit, down for proof numbers and up for disproof
 /// numbers.
 const MAGNITUDE: f32 = 0.25;
-/// Under a model, proof numbers are counted in units this much finer, and
+/// Under Atomic's model, proof numbers are counted in units this much finer, and
 /// nothing else about them changes. A number is never less than 1. In whole
 /// units all positions that the model is sure enough to win, up to 38% of the
 /// attacker's, started at that least number, and the search could not tell a
@@ -65,13 +66,15 @@ const GENTLE: f32 = 2.5;
 /// How a guide's evaluation of an expanded position scales its new children's
 /// starting numbers: linearly across the `[0, 2]` EF-PN bands (`Band`), less
 /// so and alike for both numbers (`Gentle`), via symmetric multipliers
-/// (`Scale`), or exponentially via odds (`Model`).
+/// (`Scale`), exponentially via odds (`Model`, with what it multiplies both
+/// numbers by), or a gentle step with a correction to proof alone (`Proof`).
 #[derive(Clone, Copy)]
 pub enum GuideStep {
     Band(f32),
     Gentle(f32),
     Scale { proof: f32, disproof: f32 },
-    Model(f32),
+    Model { step: f32, factors: [f32; 2] },
+    Proof { log: f32, share: f32, band: f32 },
 }
 
 impl GuideStep {
@@ -79,7 +82,10 @@ impl GuideStep {
     /// more the better it is for the attacker.
     pub(super) fn logit(self) -> f32 {
         match self {
-            GuideStep::Band(step) | GuideStep::Gentle(step) | GuideStep::Model(step) => {
+            GuideStep::Band(step)
+            | GuideStep::Gentle(step)
+            | GuideStep::Model { step, .. }
+            | GuideStep::Proof { band: step, .. } => {
                 let step = step.clamp(1e-3, 2.0 - 1e-3);
                 (step / (2.0 - step)).ln()
             }
@@ -148,7 +154,7 @@ pub(super) fn scale(children: &mut [Child], attacking: bool, step: Option<GuideS
     let (a, b) = (EF_A as f32, EF_B as f32);
     // Never 0, which would settle a position.
     let times = |number: u32, factor: f32| (round(number as f32 * factor) as u32).clamp(1, 1 << 24);
-    let mut both = |proof: f32, disproof: f32| {
+    let both = |children: &mut [Child], proof: f32, disproof: f32| {
         for child in children.iter_mut().filter(|child| child.fresh) {
             let numbers = &mut child.value.numbers;
             numbers.proof = times(numbers.proof, proof);
@@ -176,52 +182,63 @@ pub(super) fn scale(children: &mut [Child], attacking: bool, step: Option<GuideS
                 }
             }
         }
-        GuideStep::Gentle(step) => both(1.0 + GENTLE * (2.0 - step), 1.0 + GENTLE * step),
-        GuideStep::Scale { proof, disproof } => both(proof, disproof),
-        GuideStep::Model(step) => {
-            let logit = (step > 0.0 && step < 2.0).then(|| (step / (2.0 - step)).ln());
-            let effort = logit.map(|logit| exp10(-MAGNITUDE * logit));
-            let refute = logit.map(|logit| exp10(MAGNITUDE * logit));
-            if attacking {
-                let proof_factor = match effort {
-                    Some(effort) => (FINER * (1.0 + b) * effort).max(1.0),
-                    None => FINER * (1.0 + b * (2.0 - step)),
-                };
-                let disproof_factor = match refute {
-                    Some(refute) => ((1.0 + a) * refute).max(1.0),
-                    None => 1.0 + a * step,
-                };
+        GuideStep::Gentle(step) => both(children, 1.0 + GENTLE * (2.0 - step), 1.0 + GENTLE * step),
+        GuideStep::Scale { proof, disproof } => both(children, proof, disproof),
+        GuideStep::Proof { log, share, band } => {
+            let gentle = 1.0 + GENTLE * (2.0 - band);
+            let today = today(children, attacking, gentle);
+            // A share of the way to the foretold number itself.
+            let correction = correction(today, log, [0.0, 1.0], share);
+            both(children, gentle * correction, 1.0 + GENTLE * band);
+        }
+        GuideStep::Model { step, factors } => {
+            let [proof, disproof] = factors;
+            if attacking || (step > 0.0 && step < 2.0) {
+                both(children, proof, disproof);
+            } else {
+                // A defence's new children start at proof number 1.
+                let bonus = round(FINER * a * (2.0 - step)) as u32;
                 for child in children.iter_mut().filter(|child| child.fresh) {
                     let numbers = &mut child.value.numbers;
-                    numbers.proof = times(numbers.proof, proof_factor);
-                    numbers.disproof = times(numbers.disproof, disproof_factor);
-                }
-            } else {
-                let disproof_factor = match refute {
-                    Some(refute) => ((1.0 + b) * refute).max(1.0),
-                    None => 1.0 + b * step,
-                };
-                match effort {
-                    Some(effort) => {
-                        let proof_factor = (FINER * (1.0 + a) * effort).max(1.0);
-                        for child in children.iter_mut().filter(|child| child.fresh) {
-                            let numbers = &mut child.value.numbers;
-                            numbers.proof = times(numbers.proof, proof_factor);
-                            numbers.disproof = times(numbers.disproof, disproof_factor);
-                        }
-                    }
-                    None => {
-                        // A defence's new children start at proof number 1.
-                        let bonus = round(FINER * a * (2.0 - step)) as u32;
-                        for child in children.iter_mut().filter(|child| child.fresh) {
-                            let numbers = &mut child.value.numbers;
-                            numbers.proof = times(numbers.proof, FINER) + bonus;
-                            numbers.disproof = times(numbers.disproof, disproof_factor);
-                        }
-                    }
+                    numbers.proof = times(numbers.proof, FINER) + bonus;
+                    numbers.disproof = times(numbers.disproof, disproof);
                 }
             }
         }
+    }
+}
+
+/// What a model's `step` at the attacker's position or the defender's
+/// multiplies the new children's proof and disproof numbers by.
+pub(super) fn model_factors(attacking: bool, step: f32) -> [f32; 2] {
+    let (a, b) = (EF_A as f32, EF_B as f32);
+    let (proof, disproof) = if attacking { (b, a) } else { (a, b) };
+    if step > 0.0 && step < 2.0 {
+        let logit = (step / (2.0 - step)).ln();
+        [
+            (FINER * (1.0 + proof) * exp10(-MAGNITUDE * logit)).max(1.0),
+            ((1.0 + disproof) * exp10(MAGNITUDE * logit)).max(1.0),
+        ]
+    } else {
+        [FINER * (1.0 + proof * (2.0 - step)), 1.0 + disproof * step]
+    }
+}
+
+/// The position's proof number once its new children's are multiplied by
+/// `factor`: the least new one for the attacker, as a known move has its own
+/// number, and the sum over all replies for the defender. 0 without any.
+pub(super) fn today(children: &[Child], attacking: bool, factor: f32) -> f32 {
+    let numbers = |fresh: bool| {
+        children
+            .iter()
+            .filter(move |child| child.fresh == fresh)
+            .map(|child| child.value.numbers.proof)
+    };
+    if attacking {
+        numbers(true).min().unwrap_or(0) as f32 * factor
+    } else {
+        let sum = |fresh: bool| numbers(fresh).map(u64::from).sum::<u64>() as f32;
+        sum(true) * factor + sum(false)
     }
 }
 

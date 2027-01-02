@@ -22,6 +22,8 @@ pub mod proofs;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod refine;
 pub mod search;
+#[cfg(feature = "known")]
+pub mod signal;
 pub mod table;
 pub mod tablebase;
 pub mod variant;

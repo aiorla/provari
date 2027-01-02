@@ -19,7 +19,7 @@ use super::{Header, Longest, NAMED, VERSION, Written, encode_body, push_index};
 use crate::board::Move;
 use crate::chess::position::{Kind, Movers, Position};
 use crate::chess::{Ending, LAST_COUNTER, Take, fen};
-use crate::distances::{self, Entry, settle};
+use crate::distances::{self, Entry, settle, settle_by_rule};
 use crate::lines::Verdicts as Tables;
 use crate::tablebase::{ending_name, takes};
 
@@ -68,8 +68,9 @@ impl Ends {
     }
 }
 
-/// What the search's tables of distances tell of a position, for its side to move.
-pub type Distances<'a, K> = &'a dyn Fn(&Position<K>) -> Option<Entry>;
+/// What the search's tables of distances tell of a position, for its side to move,
+/// without the 50-move rule or by it.
+pub type Distances<'a, K> = &'a dyn Fn(&Position<K>, bool) -> Option<Entry>;
 
 /// A forced win from a position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,12 +257,17 @@ where
     /// before the 50-move rule could draw, if the walk ends there.
     fn ends_at(&self, pos: &Position<K>, budget: u32) -> Option<Win> {
         let distances = self.distances.filter(|_| self.ends)?;
-        match settle(distances(pos)?, true, pos.counter(), budget)? {
+        let counter = pos.counter();
+        let settled = settle(distances(pos, false)?, true, counter, budget).or_else(|| {
+            let entry = distances(pos, true)?;
+            Some(settle_by_rule(entry, true, counter, budget))
+        });
+        match settled? {
             distances::Settled::Won { need, limit } => Some(Win {
                 length: need,
                 holds: limit,
             }),
-            distances::Settled::Refuted => None,
+            distances::Settled::Refuted { .. } => None,
         }
     }
 
@@ -281,10 +287,10 @@ where
             // The tables of distances tell which check can win in two, but where a
             // verdict could end its lines.
             let distances = self.distances.filter(|_| self.tables.is_none());
-            let soonest = LazyCell::new(|| distances?(pos));
+            let soonest = LazyCell::new(|| distances?(pos, false));
             let may = |after: &Position<K>| match (distances, *soonest) {
                 (Some(distances), Some(Entry::Win(plies))) => {
-                    plies <= 3 && distances(after) == Some(Entry::Loss(plies - 1))
+                    plies <= 3 && distances(after, false) == Some(Entry::Loss(plies - 1))
                 }
                 _ => true,
             };
@@ -330,12 +336,13 @@ where
     /// fewest positions to prove, and of those the first.
     fn quickest(&mut self, pos: &Position<K>, budget: u32) -> Option<Move> {
         let distances = self.distances?;
-        let Entry::Win(soonest) = distances(pos)? else {
+        let Entry::Win(soonest) = distances(pos, false)? else {
             return None;
         };
         let may_win = K::may_win(pos);
         // Where the soonest win comes too late, a slower one can still be in time.
-        [soonest - 1, u32::MAX].into_iter().find_map(|most| {
+        let tries = [(soonest - 1, false), (u32::MAX, true)];
+        tries.into_iter().find_map(|(most, by_rule)| {
             let mut best = None;
             for at in 0..self.moves.len() {
                 let m = self.moves[at];
@@ -343,11 +350,14 @@ where
                     continue;
                 }
                 let after = pos.play(m);
-                let Some(Entry::Loss(plies)) = distances(&after) else {
+                let Some(Entry::Loss(plies)) = distances(&after, by_rule) else {
                     continue;
                 };
-                let in_time = plies / 2 < budget && after.counter() + plies <= LAST_COUNTER + 1;
-                if !in_time || plies > best.map_or(most, |(least, _, _)| least) {
+                let in_time = by_rule || after.counter() + plies <= LAST_COUNTER + 1;
+                if plies / 2 >= budget
+                    || !in_time
+                    || plies > best.map_or(most, |(least, _, _)| least)
+                {
                     continue;
                 }
                 let left = self.left(&after, budget - 1);

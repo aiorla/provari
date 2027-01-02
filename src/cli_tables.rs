@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use provari::distances::varibases::Kind;
 use provari::distances::{self, Tablebases, Tabled};
 use provari::tablebase::{self, Syzygy, Variant};
 
@@ -32,15 +33,17 @@ impl<K: Tabled<Shakmaty: Variant>> Opened<K> {
             return Ok(Opened::default());
         };
         let (mut distances, mut syzygy) = (Vec::new(), Vec::new());
+        let mut tells = false;
         for dir in folders(spec) {
             let failed = |e| format!("{}: {e}", dir.display());
-            let has_distances = distances::dir_has_files::<K>(&dir).map_err(failed)?;
+            let kinds = distances::kinds::<K>(&dir).map_err(failed)?;
             let has_syzygy = tablebase::dir_has_files::<K::Shakmaty>(&dir).map_err(failed)?;
-            if !has_distances && !has_syzygy {
+            if kinds.is_empty() && !has_syzygy {
                 let game = K::Shakmaty::NAME;
                 return Err(format!("{} holds no {game} tablebases", dir.display()));
             }
-            if has_distances {
+            tells |= kinds.contains(&Kind::Dtw);
+            if !kinds.is_empty() {
                 distances.push(dir.clone());
             }
             if has_syzygy {
@@ -49,6 +52,10 @@ impl<K: Tabled<Shakmaty: Variant>> Opened<K> {
         }
         if distances.is_empty() && syzygy.is_empty() {
             return Err(format!("{}: no tablebase directories", spec.display()));
+        }
+        // The other kinds are of no use by themselves, but Syzygy's tables beside them are.
+        if !tells && distances.iter().all(|dir| syzygy.contains(dir)) {
+            distances.clear();
         }
         let some = |dirs: Vec<PathBuf>| (!dirs.is_empty()).then_some(dirs);
         Ok(Opened {
@@ -72,10 +79,14 @@ impl<K: Tabled<Shakmaty: Variant>> Opened<K> {
         syzygy.into_iter().chain(distances)
     }
 
-    /// The endings whose tables of distances there are.
+    /// The endings whose tables of distances there are, and those that have tables of
+    /// `dtw50` and what this needs too.
     pub fn names(&self) -> Vec<String> {
-        let names = self.distances.map(Tablebases::names);
-        names.into_iter().flatten().cloned().collect()
+        let Some(tables) = self.distances else {
+            return Vec::new();
+        };
+        let by_rule = tables.names_by_rule().map(|name| format!("{name}.dtw50"));
+        tables.names().iter().cloned().chain(by_rule).collect()
     }
 }
 
@@ -101,7 +112,8 @@ pub fn with_syzygy<S: Variant>(spec: &Path) -> Option<PathBuf> {
 /// Those of a list's folders that hold any tables of a game that also has those
 /// of distances.
 pub fn with_tables<K: Tabled<Shakmaty: Variant>>(spec: &Path) -> Option<PathBuf> {
-    matching::<K::Shakmaty>(spec, |dir| {
-        distances::dir_has_files::<K>(dir).unwrap_or(false)
-    })
+    let kinds = |dir: &Path| distances::kinds::<K>(dir).unwrap_or_default();
+    // The other kinds are of no use by themselves.
+    let distances = folders(spec).any(|dir| kinds(&dir).contains(&Kind::Dtw));
+    matching::<K::Shakmaty>(spec, |dir| distances && !kinds(dir).is_empty())
 }

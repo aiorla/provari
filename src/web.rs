@@ -545,6 +545,12 @@ fn search<R: Searched>(
     let needed = dfpn::proofs_needed(Some(seconds * threads as f64), nodes);
     let split = dfpn::split(memory, needed);
     let mut search = R::search(inputs, &root, deadline, split, threads)
+        .and_then(|mut search| {
+            if dfpn::cramped(memory, needed) {
+                search.compact_table()?;
+            }
+            Ok(search)
+        })
         .map_err(|_| format!("This browser cannot give a search {memory} MB."))?;
     search.set_attacker(attacker);
     search.set_stop(&STOP);
@@ -554,6 +560,8 @@ fn search<R: Searched>(
     }
     if let Some(most) = most {
         search.set_most(most);
+        // As in `provari prove`.
+        search.set_below_win(shorten);
     }
     if request["estimate"].as_bool().unwrap_or(false) {
         search.keep_estimate(true);

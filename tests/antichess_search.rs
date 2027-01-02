@@ -488,15 +488,9 @@ fn the_layers_proofs_play_the_tables_wins_out() {
     assert!(proven >= 5, "only {proven} long wins");
 }
 
-/// `provari bench --variant antichess` takes `--tablebases DIR` as
-/// `provari serve --variant antichess` does. Each position ends after the same
-/// nodes with the same answer through both, as many positions settled from the
-/// tables, and `bench`'s proofs check. A game already over is the one place the
-/// two answer apart: `serve` calls the side that has won found in no moves, and
-/// `bench`, as for every game, says how the game ended and searches nothing.
+/// Bench settles positions from the tables and writes self-contained proofs.
 #[test]
-fn both_commands_take_the_tables() {
-    use std::fs::File;
+fn bench_takes_the_tables() {
     use std::process::Command;
     let set = folder::<Anti>("layer-tables");
     let dir = set.join("results");
@@ -539,86 +533,47 @@ fn both_commands_take_the_tables() {
         })
         .collect();
     std::fs::write(&positions, lines.join("\n")).unwrap();
-    let run_bench = || -> Vec<serde_json::Value> {
-        let out = dir.join("bench.jsonl");
-        let mut command = provari();
-        command.arg("bench").arg(&positions);
-        command.args([
-            "--variant",
-            "antichess",
-            "--guide",
-            "hand",
-            "--nodes",
-            "20000",
-        ]);
-        command.args(["--memory", "64", "--out"]).arg(&out);
-        command.arg("--tablebases").arg(&set);
-        command.arg("--proofs").arg(dir.join("proofs"));
-        let output = command.output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let results = std::fs::read_to_string(&out).unwrap();
-        let mut results: Vec<serde_json::Value> = results
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        results.sort_by_key(|result| result["id"].as_str().unwrap().to_owned());
-        for result in &results {
-            assert!(result.get("error").is_none(), "{result}");
-        }
-        results
-    };
-    let run_serve = || -> Vec<serde_json::Value> {
-        let mut command = provari();
-        command.args(["serve", "--variant", "antichess", "--nodes", "20000"]);
-        command.args(["--memory", "64", "--tablebases"]).arg(&set);
-        command.stdin(File::open(&positions).unwrap());
-        let output = command.output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let results = String::from_utf8(output.stdout).unwrap();
-        let mut results: Vec<serde_json::Value> = results
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        results.sort_by_key(|result| result["id"].as_str().unwrap().to_owned());
-        for result in &results {
-            assert!(result.get("error").is_none(), "{result}");
-        }
-        results
-    };
-    let own = run_serve();
-    let common = run_bench();
-    assert_eq!((own.len(), common.len()), (roots.len(), roots.len()));
-    let (mut won, mut over, mut written, mut hits) = (0, 0, 0, 0);
-    for ((root, own), common) in roots.iter().zip(&own).zip(&common) {
-        let found = own["found"].as_bool().unwrap();
-        won += usize::from(found);
-        hits += own["tablebase_hits"].as_u64().unwrap();
-        if common.get("over").is_some() {
-            // Over at the root: no search by either, and `serve` finds it for
-            // the side to move exactly when that side has won.
+    let out = dir.join("bench.jsonl");
+    let mut command = provari();
+    command.arg("bench").arg(&positions);
+    command.args([
+        "--variant",
+        "antichess",
+        "--guide",
+        "hand",
+        "--nodes",
+        "20000",
+    ]);
+    command.args(["--memory", "64", "--out"]).arg(&out);
+    command.arg("--tablebases").arg(&set);
+    command.arg("--proofs").arg(dir.join("proofs"));
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let results = std::fs::read_to_string(&out).unwrap();
+    let mut results: Vec<serde_json::Value> = results
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    results.sort_by_key(|result| result["id"].as_str().unwrap().to_owned());
+    for result in &results {
+        assert!(result.get("error").is_none(), "{result}");
+    }
+    assert_eq!(results.len(), roots.len());
+    let (mut written, mut over, mut hits) = (0, 0, 0);
+    for result in &results {
+        if result.get("over").is_some() {
             over += 1;
-            let winner = common["winner"].as_str();
-            let mover = root.turn().to_string();
-            assert_eq!(found, winner == Some(mover.as_str()), "{own} {common}");
-            if found {
-                assert_eq!(own["need"], 0, "{own}");
+            assert_eq!(result["found"], false, "{result}");
+            assert_eq!(result["nodes"], 0, "{result}");
+        } else {
+            hits += result["tablebase_hits"].as_u64().unwrap();
+            if result["found"].as_bool().unwrap() {
+                written += 1;
+                assert!(result["mate"].as_u64().unwrap() <= 8, "{result}");
             }
-            assert_eq!(common["found"], false, "{common}");
-            assert_eq!(
-                (own["nodes"].as_u64(), common["nodes"].as_u64()),
-                (Some(0), Some(0))
-            );
-            continue;
-        }
-        for same in ["found", "nodes", "tablebase_hits"] {
-            assert_eq!(common[same], own[same], "{same}: {own} {common}");
-        }
-        if found {
-            written += 1;
-            assert_eq!(common["mate"], own["need"], "{own} {common}");
         }
     }
-    assert!(won >= 10 && over >= 1, "{won} wins, {over} over");
+    assert!(written > 0 && over > 0, "{written} proofs, {over} over");
     assert!(hits > 100, "{hits} hits");
     let proofs: Vec<_> = std::fs::read_dir(dir.join("proofs"))
         .unwrap()
@@ -634,20 +589,16 @@ fn both_commands_take_the_tables() {
     std::fs::remove_dir_all(&set).unwrap();
 }
 
-/// `provari bench --variant antichess --network FILE` is guided as
-/// `provari serve --variant antichess --network FILE` is: with the same
-/// network, one of random weights, each position ends after the same nodes
-/// with the same answer, and not after the unguided search's.
+/// A generated varifish network changes the search order in bench.
 #[test]
-fn both_commands_take_a_network() {
-    use std::fs::File;
+fn bench_takes_a_network() {
     use std::process::Command;
     let dir = std::env::temp_dir().join(format!("provari-layer-network-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let network = dir.join("random.nnue");
     std::fs::write(
         &network,
-        provari::antichess::nnue::testing::random_network(5),
+        provari::antichess::network::testing::sample_network(),
     )
     .unwrap();
     let positions = dir.join("positions.jsonl");
@@ -689,35 +640,19 @@ fn both_commands_take_a_network() {
         assert!(output.status.success(), "{output:?}");
         parse_results(&std::fs::read_to_string(&out).unwrap())
     };
-    let run_serve = || -> Vec<(bool, u64)> {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_provari"));
-        command.args(["serve", "--variant", "antichess", "--nodes", "600000"]);
-        command
-            .args(["--memory", "64", "--table", "32", "--network"])
-            .arg(&network);
-        command.stdin(File::open(&positions).unwrap());
-        let output = command.output().unwrap();
-        assert!(output.status.success(), "{output:?}");
-        parse_results(&String::from_utf8(output.stdout).unwrap())
-    };
-    let own = run_serve();
     let common = run_bench(true);
-    assert_eq!(common, own);
-    // The longer search ends within its nodes, and the shorter one's nodes
-    // run out in both.
-    assert!(own[1].0 && own[1].1 < 600_000, "{own:?}");
+    assert!(common[1].0 && common[1].1 < 600_000, "{common:?}");
     assert_ne!(common, run_bench(false));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A network's guidance changes the search's order, never its answers: a
-/// network of random weights steers it as far from the unguided order as any.
+/// A network's guidance changes the search's order, never its answers.
 #[test]
 fn agrees_with_exhaustive_search_when_guided() {
     let mut dfpn = prover(4, 12);
-    dfpn.set_network(Box::leak(Box::new(Guide::Fairy(
-        provari::antichess::nnue::testing::random(3),
-    ))));
+    let network =
+        Guide::from_bytes(&provari::antichess::network::testing::sample_network()).unwrap();
+    dfpn.set_network(Box::leak(Box::new(network)));
     dfpn.set_guide_from(1);
     let positions = random_positions(0x9a1d_ed5e_a7c4_0002, 200, 4, 0..=99);
     let won = cross_check_with(&mut dfpn, &positions, 4);

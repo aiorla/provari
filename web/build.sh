@@ -112,6 +112,15 @@ else
   echo "needs sha256sum or shasum" >&2
   exit 1
 fi
+# A model that names its network's SHA-256 belongs to that one alone. The page
+# loads the two without comparing them.
+if [ -n "$model" ]; then
+  own=$(sed -n 's/.*"network_sha256": *"\([0-9a-f]*\)".*/\1/p' "$model")
+  if [ -n "$own" ] && [ "$own" != "$(sha256 "$(cat "$work/network-atomic")")" ]; then
+    echo "$model belongs to another network than $(cat "$work/network-atomic")" >&2
+    exit 1
+  fi
+fi
 target=wasm32-wasip1-threads
 sysroot=$(rustc --print sysroot)
 # WASI's start for a library, which Rust links into it: the worker calls its

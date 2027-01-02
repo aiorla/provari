@@ -168,6 +168,12 @@ impl Dfpn {
         self.search.clear_but_lessons();
     }
 
+    /// Says whether the searches to come look for a shorter win than one that
+    /// is known (`dfpn::Dfpn::set_below_win`).
+    pub fn set_below_win(&mut self, below: bool) {
+        self.search.set_below_win(below);
+    }
+
     /// The shortest proof kept of a position, by its key (`rules::key`), that
     /// holds at `counter` within `budget` White moves: none for a finished
     /// game or one the tables settled, which are not kept.
@@ -440,7 +446,6 @@ mod tests {
         use crate::antichess::aid::Guide;
         let bytes = crate::antichess::network::tests::file();
         let network: &'static Guide = Box::leak(Box::new(Guide::from_bytes(&bytes).unwrap()));
-        assert!(matches!(network, Guide::Varifish(_)));
         let chess = crate::nnue::tests::start_of::<crate::chess::position::Standard>();
         assert!(Guide::from_bytes(&chess).is_err_and(|error| error.contains("Antichess")));
         let pos = root(D6).unwrap();

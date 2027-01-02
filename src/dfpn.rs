@@ -90,6 +90,7 @@ pub use self::learned::Marks;
 use self::patience::{Spent, Tried};
 use crate::board::{Move, Position};
 use crate::chess::{Play, ProbeOutcome, Rules};
+use crate::distances::Settled;
 use crate::model::FEATURES;
 use crate::pause::Pause;
 use crate::proofs::{Proof, Proofs};
@@ -167,6 +168,8 @@ pub mod chess;
 mod estimate;
 mod fitted;
 pub(crate) mod guide;
+#[cfg(feature = "known")]
+pub mod known;
 mod learned;
 pub(crate) mod network;
 mod patience;
@@ -181,6 +184,10 @@ pub use network::Networked;
 pub trait Board: Clone + Send + Sync {
     /// The position's Zobrist hash, its 50-move counter left out.
     fn hash(&self) -> u64;
+    /// The next 32 bits of shakmaty's 128-bit key, which begins with `hash`.
+    /// They are worked out from scratch.
+    #[cfg(feature = "known")]
+    fn tag(&self) -> u32;
     /// The 50-move counter.
     fn halfmoves(&self) -> u32;
     fn turn(&self) -> Color;
@@ -283,10 +290,14 @@ pub struct Sampler<P = Position> {
     /// Whether to take only positions that the search expands for the first
     /// time, as far as its table still knows.
     pub first_only: bool,
+    /// The proof number of the position being expanded (`guide::today`), as
+    /// Atomic's model gives it before any correction, or 0.
+    today: f32,
     /// How many positions it chose from, the defender's and the attacker's.
     pub seen: [u64; 2],
     rng: u64,
-    pub kept: [Vec<(P, usize)>; 2],
+    /// Each with its depth and that number.
+    pub kept: [Vec<(P, usize, f32)>; 2],
 }
 
 impl<P: Board> Sampler<P> {
@@ -296,6 +307,7 @@ impl<P: Board> Sampler<P> {
             min_pieces,
             keep,
             first_only: false,
+            today: 0.0,
             seen: [0; 2],
             rng: seed | 1,
             kept: [Vec::new(), Vec::new()],
@@ -315,7 +327,7 @@ impl<P: Board> Sampler<P> {
         let side = usize::from(attacking);
         self.seen[side] += 1;
         if self.kept[side].len() < self.keep {
-            self.kept[side].push((pos.clone(), depth));
+            self.kept[side].push((pos.clone(), depth, self.today));
             return;
         }
         self.rng ^= self.rng << 13;
@@ -323,7 +335,7 @@ impl<P: Board> Sampler<P> {
         self.rng ^= self.rng << 17;
         let slot = (self.rng % self.seen[side]) as usize;
         if slot < self.keep {
-            self.kept[side][slot] = (pos.clone(), depth);
+            self.kept[side][slot] = (pos.clone(), depth, self.today);
         }
     }
 }
@@ -376,6 +388,17 @@ impl Value {
             multi_cycle: false,
             fifty: false,
             began: 0,
+        }
+    }
+}
+
+/// What tables settle at a position's own 50-move counter.
+impl From<Settled> for Value {
+    fn from(settled: Settled) -> Value {
+        match settled {
+            Settled::Won { .. } => Value::WON,
+            Settled::Refuted { from: 0 } => Value::DRAWN,
+            Settled::Refuted { .. } => Value::DRAWN_FIFTY,
         }
     }
 }
@@ -551,6 +574,13 @@ impl<V: Rules> Clone for Settings<'_, V> {
 
 pub struct Dfpn<'a, V: Rules = variant::Atomic> {
     attacker: Color,
+    #[cfg(feature = "known")]
+    bounds: Option<&'a dyn known::Known>,
+    /// Moves that the root leaves out, and then the root's key.
+    #[cfg(feature = "known")]
+    without: Vec<Move>,
+    #[cfg(feature = "known")]
+    avoided: Option<u64>,
     /// What this thread keeps for the variant.
     var: State<'a, V>,
     /// The table and the proofs, which other threads may share.
@@ -686,6 +716,21 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         Dfpn::from_tables(attacker, variant, deadline, table, proofs, threads)
     }
 
+    /// A separate, single-thread search for repeated short looks. Only the
+    /// guide and caches in `shared` survive clearing its small tables.
+    fn small_search(
+        &self,
+        shared: Shared<'a, V>,
+        cells: learned::Cells,
+    ) -> Result<Self, TryReserveError> {
+        let table = Table::with_clusters(1 << 10, false)?;
+        let proofs = Proofs::with_places(1 << 12, false)?;
+        let mut search = Dfpn::from_tables(self.attacker, shared, self.deadline, table, proofs, 1)?;
+        let store = Arc::get_mut(&mut search.store).expect("one thread has it");
+        store.cells = cells;
+        Ok(search)
+    }
+
     fn from_tables(
         attacker: Color,
         variant: Shared<'a, V>,
@@ -730,6 +775,12 @@ impl<'a, V: Rules> Dfpn<'a, V> {
     fn with_store(store: Arc<Store>, settings: Settings<'a, V>) -> Dfpn<'a, V> {
         Dfpn {
             attacker: settings.attacker,
+            #[cfg(feature = "known")]
+            bounds: None,
+            #[cfg(feature = "known")]
+            without: Vec::new(),
+            #[cfg(feature = "known")]
+            avoided: None,
             var: State::new(settings.variant),
             together: store.threads > 1,
             filtering: store.table.filtering(),
@@ -796,6 +847,17 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         }
     }
 
+    /// Has the table hold half again as many entries in its memory, for a
+    /// search that is very short of it (`cramped`), where the game allows it
+    /// (`Rules::COMPACT_TABLE`). Only before the first search.
+    pub fn compact_table(&mut self) -> Result<(), TryReserveError> {
+        if !V::COMPACT_TABLE {
+            return Ok(());
+        }
+        let store = Arc::get_mut(&mut self.store).expect("no thread searches yet");
+        store.table.compact()
+    }
+
     /// Searches for a win of `attacker`, who need not be the side to move.
     pub fn set_attacker(&mut self, attacker: Color) {
         self.attacker = attacker;
@@ -845,6 +907,42 @@ impl<'a, V: Rules> Dfpn<'a, V> {
     /// Accepts only wins in at most `moves` attacker moves.
     pub fn set_most(&mut self, moves: u32) {
         self.most = Some(moves);
+    }
+
+    /// Says whether the limit on the moves lies below a win that is known, as in
+    /// the passes of `shorten`, and returns what was said before. Most such
+    /// searches end without a win, which Antichess's settles sooner for it.
+    pub fn set_below_win(&mut self, below: bool) -> bool {
+        <V::Aid as crate::chess::Aid<V>>::set_below_win(&mut self.var.aid, below)
+    }
+
+    /// Whether the limit lies below a win that is known (`set_below_win`).
+    #[inline(always)]
+    fn below_win(&self) -> bool {
+        <V::Aid as crate::chess::Aid<V>>::below_win(&self.var.aid)
+    }
+
+    /// How much dearer than the second best a child may get, as a share of it,
+    /// before the search turns to that one. Where a longer win is known most
+    /// visits are to positions searched before, and the more so near the limit.
+    /// A search short of moves (`Aid::short`) learns little from turning to
+    /// another of the attacker's.
+    #[inline(always)]
+    fn room(&self, attacking: bool, remaining: u32) -> (u32, u32) {
+        let near = remaining < NEAR;
+        if !self.below_win() {
+            (1, V::EPSILON)
+        } else if attacking && <V::Aid as crate::chess::Aid<V>>::short(&self.var.aid) {
+            (if near { 8 } else { 2 }, 1)
+        } else {
+            (1, if near { 1 } else { V::EPSILON })
+        }
+    }
+
+    /// Whether the attacker certainly can't win in the `left` moves it has.
+    #[inline(always)]
+    fn out_of_moves(&self, pos: &V::Board, left: u32) -> bool {
+        self.exact && left < 16 && V::cannot_win_within(pos, self.attacker, left, self.below_win())
     }
 
     /// Plays tablebase wins out rather than count them as won where they are
@@ -1013,10 +1111,41 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             Status::Open => {}
         }
         self.root_attacking = shakmaty::Position::turn(root) == self.attacker;
+        let begun = shakmaty::Board::new();
+        let home = shakmaty::Position::board(root)
+            .iter()
+            .filter(|&(square, piece)| begun.piece_at(square) == Some(piece))
+            .count() as u32;
         let root = V::Board::of(root);
+        #[cfg(feature = "known")]
+        {
+            self.avoided = (!self.without.is_empty()).then(|| root.hash());
+        }
+        #[cfg(feature = "known")]
+        if self.root_attacking
+            && let Some(bounds) = self.bounds.and_then(|b| b.bounds(root.hash()))
+            && bounds.tag == root.tag()
+            && let Some(value) = bounds.value(root.halfmoves(), self.remaining(0))
+            && (self.without.is_empty() || value.numbers.proof != 0)
+        {
+            self.root_numbers = Some((value.numbers.proof, value.numbers.disproof));
+            return bounds.win.filter(|_| value.numbers.proof == 0);
+        }
         self.line_root = Some(root.clone());
-        if let Some(signs) = &mut self.signs {
-            signs.begin(self.nodes, root.hash(), root.pieces(), self.most);
+        let aid = &mut self.var.aid;
+        <V::Aid as crate::chess::Aid<V>>::begins(aid, &root, self.attacker, self.most);
+        if self.signs.is_some() {
+            let value = V::view(self, &root);
+            let begins = estimate::Root {
+                hash: root.hash(),
+                pieces: root.pieces(),
+                home,
+                value: if self.root_attacking { value } else { -value },
+                most: self.most,
+            };
+            if let Some(signs) = &mut self.signs {
+                signs.begin(self.nodes, begins);
+            }
             self.heavy = Signs::least(self.nodes);
         }
         let numbers = if self.together {
@@ -1056,9 +1185,17 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                 let helper = std::thread::Builder::new().stack_size(crate::STACK);
                 // A thread that cannot start drops its part: the others search
                 // without it.
+                #[cfg(feature = "known")]
+                let (bounds, without, avoided) = (self.bounds, self.without.clone(), self.avoided);
                 let started = helper.spawn_scoped(scope, move || {
                     let _part = part;
                     let mut search = Dfpn::with_store(shared, settings);
+                    #[cfg(feature = "known")]
+                    {
+                        search.bounds = bounds;
+                        search.without = without;
+                        search.avoided = avoided;
+                    }
                     search.seed = seed.wrapping_add(SEED_SPREAD.wrapping_mul(thread as u64));
                     let numbers = search.search_root(root);
                     (numbers, search.var)
@@ -1134,6 +1271,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         self.signs = None;
         self.heavy = u64::MAX;
         <V::Aid as crate::chess::Aid<V>>::set_shortening(&mut self.var.aid, true);
+        let below = self.set_below_win(true);
         let outcome = loop {
             if length <= 1 {
                 // No win is shorter than one move.
@@ -1165,6 +1303,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             }
         };
         <V::Aid as crate::chess::Aid<V>>::set_shortening(&mut self.var.aid, false);
+        self.set_below_win(below);
         outcome
     }
 
@@ -1211,8 +1350,13 @@ impl<'a, V: Rules> Dfpn<'a, V> {
         *lock(&store.mates_dropped) = None;
         self.filtering = store.table.filtering();
         self.full = false;
-        self.stopped = false;
         self.mates_dropped = None;
+        self.forget_root();
+    }
+
+    /// Forgets how the last `solve` went, but not what its tables hold.
+    fn forget_root(&mut self) {
+        self.stopped = false;
         self.root_numbers = None;
         if let Some(signs) = &mut self.signs {
             **signs = Signs::default();
@@ -1384,11 +1528,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                 return value;
             }
         }
-        if self.path.is_empty()
-            && self.exact
-            && remaining < 16
-            && V::cannot_win_within(pos, self.attacker, remaining)
-        {
+        if self.path.is_empty() && self.out_of_moves(pos, remaining) {
             return self.settle(key, counter, Value::DRAWN, 1);
         }
         self.tick();
@@ -1411,6 +1551,9 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             self.buffers.resize_with(level + 1, Vec::new);
         }
         let mut children = std::mem::take(&mut self.buffers[level]);
+        if let Some(sampler) = &mut self.sampler {
+            sampler.today = 0.0;
+        }
         let step = self.score(pos, attacking, remaining, &mut children);
         V::scored(
             self,
@@ -1420,6 +1563,11 @@ impl<'a, V: Rules> Dfpn<'a, V> {
             remaining,
             &mut children,
         );
+        #[cfg(feature = "known")]
+        if level == 0 && children.is_empty() && !self.without.is_empty() {
+            self.buffers[level] = children;
+            return Value::DRAWN;
+        }
         if let Some(sampler) = &mut self.sampler
             && (known.is_none() || !sampler.first_only)
         {
@@ -1591,7 +1739,8 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                 continue;
             }
             let current = children[best].value.numbers;
-            let mut most = widen(second, V::EPSILON);
+            let dearest = widen(second, self.room(attacking, remaining));
+            let mut most = dearest;
             let turn_ends = self.turn_ends;
             if V::PATIENCE > 0 && attacking {
                 let turn;
@@ -1612,8 +1761,7 @@ impl<'a, V: Rules> Dfpn<'a, V> {
                     ),
                 )
             } else {
-                let target =
-                    dual_target.unwrap_or_else(|| disproof_limit.min(widen(second, V::EPSILON)));
+                let target = dual_target.unwrap_or_else(|| disproof_limit.min(dearest));
                 let w = if V::WEIGHTED_DEFENCE && has_weights {
                     children[best].weight
                 } else {
@@ -1984,6 +2132,10 @@ impl<'a, V: Rules> Dfpn<'a, V> {
     /// Starts loading what a child's scoring reads: its filter words while the
     /// filter is read, else its table cluster and proof slot at once.
     fn prefetch_child(&self, hash: u64, remaining: u32, filtering: bool) {
+        #[cfg(feature = "known")]
+        if let Some(known) = self.bounds {
+            known.prefetch(hash);
+        }
         if filtering {
             self.prefetch_seen(hash, remaining);
         } else {
@@ -2736,6 +2888,15 @@ pub fn split(memory_mb: usize, needed_mb: usize) -> (usize, usize) {
     ((memory_mb - proofs).min(MOST_ONE), proofs)
 }
 
+/// Whether a search's budget leaves it very little memory: under 2.5 bytes
+/// for each node, where the proofs alone may need `PROOF_BYTES_A_NODE`.
+/// Atomic then takes fewer nodes with more entries in its table, whose
+/// numbers are rounded (`Dfpn::compact_table`). With more memory they gain
+/// nothing.
+pub fn cramped(memory_mb: usize, needed_mb: usize) -> bool {
+    needed_mb > memory_mb + memory_mb / 5
+}
+
 /// The proofs' megabytes a search's budget needs, the less of what its time
 /// limit and its nodes need.
 pub fn proofs_needed(seconds: Option<f64>, nodes: Option<u64>) -> usize {
@@ -3229,15 +3390,22 @@ fn capped(value: u32) -> u32 {
     value.min(INFINITY)
 }
 
-/// The 1+ε trick, ε = 1/`epsilon` (`Rules::EPSILON`): a child may run
-/// until it is somewhat worse than the second-best one, which spares many
-/// switches between near-equal children.
+/// Fewer of the attacker's moves left than this are near the limit (`room`).
+const NEAR: u32 = 7;
+
+/// The 1+ε trick, ε = `room.0 / room.1`: a child may run until it is so much
+/// dearer than the second-best one, which spares many switches between
+/// near-equal children.
 #[inline(always)]
-fn widen(second: u32, epsilon: u32) -> u32 {
+fn widen(second: u32, room: (u32, u32)) -> u32 {
     if second >= INFINITY {
         INFINITY
     } else {
-        capped(second + 1 + second / epsilon)
+        capped(
+            (second / room.1)
+                .saturating_mul(room.0)
+                .saturating_add(second + 1),
+        )
     }
 }
 
@@ -3247,7 +3415,7 @@ mod tests {
     use std::sync::atomic::Ordering::Relaxed;
     use std::time::{Duration, Instant};
 
-    use shakmaty::{Position as _, uci::UciMove, variant::Atomic};
+    use shakmaty::{Color, Position as _, uci::UciMove, variant::Atomic};
 
     use super::guide::{perturb_model_step, scale};
     use super::{
@@ -3255,6 +3423,7 @@ mod tests {
         share, split,
     };
     use crate::board::{Move, Position, from_fen};
+    use crate::chess::format::longest_line;
     use crate::tablebase::Tablebase;
 
     /// The length of a search's win as `provari prove` writes its proof, in
@@ -3434,17 +3603,78 @@ mod tests {
         children[0].value.numbers
     }
 
+    fn scaled_by_model(attacking: bool, step: f32) -> Numbers {
+        let factors = super::guide::model_factors(attacking, step);
+        scaled(attacking, super::GuideStep::Model { step, factors })
+    }
+
+    #[test]
+    fn a_chess_prediction_corrects_only_new_proofs_and_rounds_once() {
+        let child = |proof, fresh| Child {
+            m: Default::default(),
+            hash: 0,
+            counter: 0,
+            value: Value::open(Numbers { proof, disproof: 3 }),
+            exploded: false,
+            winning: false,
+            score: 0,
+            simulated: 0,
+            fresh,
+            group: false,
+            weight: 1,
+        };
+        // The attacker's number counts only new moves, the defender's the
+        // known reply too, whose number stays as it is.
+        let children = [child(1, false), child(2, true), child(4, true)];
+        assert_eq!(super::guide::today(&children, true, 1.25), 2.5);
+        assert_eq!(super::guide::today(&children, false, 1.25), 8.5);
+        // Gentle multiplies new proofs by 2.875. The unrounded minimum
+        // is 5.75, the sum with the known defence 45.5. Predict 16.
+        for (attacking, share, expected) in [
+            (true, 0.0, [6, 12, 17, 11]),
+            (false, 0.0, [6, 12, 17, 11]),
+            (true, 0.25, [7, 15, 22, 11]),
+            (false, 0.25, [4, 9, 13, 11]),
+            (true, 1.0, [16, 32, 48, 11]),
+            (false, 1.0, [2, 4, 6, 11]),
+        ] {
+            let mut children = [
+                child(2, true),
+                child(4, true),
+                child(6, true),
+                child(11, false),
+            ];
+            let mut ordinary = children.clone();
+            let band = 1.25;
+            scale(
+                &mut ordinary,
+                attacking,
+                Some(super::GuideStep::Gentle(band)),
+            );
+            scale(
+                &mut children,
+                attacking,
+                Some(super::GuideStep::Proof {
+                    log: 4.0,
+                    share,
+                    band,
+                }),
+            );
+            for ((new, old), proof) in children.iter().zip(ordinary).zip(expected) {
+                assert_eq!(new.value.numbers.proof, proof);
+                assert_eq!(new.value.numbers.disproof, old.value.numbers.disproof);
+            }
+        }
+    }
+
     #[test]
     fn positive_model_noise_does_not_reduce_disproof_estimate() {
         // A step near 2, raised by positive noise: it stays below 2, where
         // the formula would change, so the disproof estimate only grows.
         let step = 1.991_977_6;
         let unit = 0.812_429_8;
-        let native = scaled(true, super::GuideStep::Model(step));
-        let changed = scaled(
-            true,
-            super::GuideStep::Model(perturb_model_step(step, unit)),
-        );
+        let native = scaled_by_model(true, step);
+        let changed = scaled_by_model(true, perturb_model_step(step, unit));
         assert_eq!((native.proof, native.disproof), (4, 263));
         assert_eq!((changed.proof, changed.disproof), (4, 264));
     }
@@ -3456,7 +3686,7 @@ mod tests {
         for (attacking, expected) in [(true, [10, 5, 3]), (false, [18, 10, 6])] {
             let proofs = [4.0f32, 5.0, 6.0].map(|logit| {
                 let chance = 1.0 / (1.0 + (-logit).exp());
-                scaled(attacking, super::GuideStep::Model(2.0 * chance)).proof
+                scaled_by_model(attacking, 2.0 * chance).proof
             });
             assert_eq!(proofs, expected, "{attacking}");
         }
@@ -3551,6 +3781,14 @@ mod tests {
             let mut wins = Vec::new();
             let shortening = search.shorten(&root, first, first_nodes, |search, length| {
                 wins.push((length, search.nodes));
+                let (line, at_table) = longest_line(search, &root, length).unwrap();
+                assert_eq!((line.len() as u32, at_table), (2 * length - 1, false));
+                let mut end = root.clone();
+                for m in line {
+                    assert!(end.is_legal(m));
+                    end.play_unchecked(m);
+                }
+                assert_eq!(end.outcome().winner(), Some(Color::White));
             });
             let fewest = crate::search::Search::new(&root, None, deadline, 1 << 20)
                 .solve(&root, first)
@@ -4002,7 +4240,8 @@ mod tests {
 
     /// Under a limit, Antichess's guide takes positions below the root with
     /// the attacker to move for harder than its network does, and without one
-    /// for no harder.
+    /// for no harder. Where the limit lies below a known win, disproof numbers
+    /// count in eighths and the network half as much for them.
     #[test]
     fn antichess_corrects_its_guide_by_side_only_under_a_limit() {
         use super::guide::GuideStep;
@@ -4018,10 +4257,11 @@ mod tests {
         let pos = crate::chess::position::Position::<crate::chess::position::Anti>::of(&root);
         // The root's step, and the same position's further down the line,
         // which the network finds no easier or harder than the root.
-        let steps = |attacker, most| {
+        let steps = |attacker, most, below| {
             let mut search = Dfpn::<Antichess>::for_rules(attacker, (1, 1), 1).unwrap();
             search.aid().set_network(&network);
             search.most = most;
+            search.set_below_win(below);
             [0, 1].map(|level| {
                 let left = most.unwrap_or(u32::MAX);
                 <Hints as Aid<Antichess>>::expands(search.aid(), &pos, level, left);
@@ -4034,19 +4274,25 @@ mod tests {
                 }
             })
         };
-        let near = |(proof, disproof): (f32, f32), even: f32, by: f32| {
-            (proof / even / by - 1.0).abs() < 1e-3 && (disproof / even * by - 1.0).abs() < 1e-3
+        let near = |(proof, disproof): (f32, f32), even: [f32; 2], by: [f32; 2]| {
+            (proof / even[0] / by[0] - 1.0).abs() < 1e-3
+                && (disproof / even[1] * by[1] - 1.0).abs() < 1e-3
         };
-        for (attacker, most, by) in [
-            (shakmaty::Color::White, None, 1.0),
-            (shakmaty::Color::White, Some(30), 1.25f32.exp()),
-            (shakmaty::Color::Black, None, 1.0),
-            (shakmaty::Color::Black, Some(30), 1.0),
+        let (white, black) = (shakmaty::Color::White, shakmaty::Color::Black);
+        for (attacker, most, below, by) in [
+            (white, None, false, 0.0f32),
+            (white, Some(30), false, 1.25),
+            (white, Some(30), true, 1.25),
+            (black, None, false, 0.0),
+            (black, Some(30), false, 0.0),
         ] {
-            let [first, second] = steps(attacker, most);
-            let even = first.0;
-            assert!(near(first, even, 1.0), "{attacker} {most:?} {first:?}");
-            assert!(near(second, even, by), "{attacker} {most:?} {second:?}");
+            let [first, second] = steps(attacker, most, below);
+            let (parts, share) = if below { (8.0, 0.5) } else { (1.0, 1.0) };
+            let even = [first.0, first.0 / parts];
+            let case = format!("{attacker} {most:?} {below}");
+            assert!(near(first, even, [1.0; 2]), "{case} {first:?}");
+            let by = [by.exp(), (share * by).exp()];
+            assert!(near(second, even, by), "{case} {second:?}");
         }
     }
 
@@ -4091,7 +4337,7 @@ mod tests {
 
         let network =
             Network::from_bytes(&crate::antichess::network::testing::sample_network()).unwrap();
-        let root = crate::chess::parse_fen("8/8/7P/8/6N1/8/8/7n w - - 0 1").unwrap();
+        let root = crate::chess::parse_fen("8/8/8/6N1/P7/8/5PP1/3n4 w - - 0 1").unwrap();
         let new = |threads| {
             let mut search =
                 Dfpn::<Antichess>::for_rules(shakmaty::Color::White, (16, 8), threads).unwrap();
@@ -4270,6 +4516,44 @@ mod tests {
         Dfpn::try_with_threads(root, None, Guide::Hand, deadline, memory, threads).unwrap()
     }
 
+    /// Only Atomic's table rounds, and only once it is asked to. A budget asks
+    /// for it where it leaves under 2.5 bytes for each node.
+    #[test]
+    fn only_atomic_holds_more_in_its_table() {
+        use super::{cramped, proofs_needed};
+        use crate::table::{Known, Table};
+        use crate::variant::{Antichess, Chess};
+        use shakmaty::Color::White;
+
+        let read_back = |table: &Table| {
+            let entry = Known::Open {
+                proof: 32769,
+                disproof: 1,
+                began: 0,
+            };
+            table.put(1, entry, 1, false);
+            let Some(Known::Open { proof, .. }) = table.get(1, false) else {
+                panic!("lost open entry");
+            };
+            proof
+        };
+        let memory = split(4, 3);
+        let mut chess = Dfpn::<Chess>::for_rules(White, memory, 1).unwrap();
+        let mut anti = Dfpn::<Antichess>::for_rules(White, memory, 1).unwrap();
+        let mut atomic = together(&Atomic::default(), 1, memory);
+        assert_eq!(read_back(atomic.table()), 32769);
+        chess.compact_table().unwrap();
+        anti.compact_table().unwrap();
+        atomic.compact_table().unwrap();
+        assert_eq!(read_back(chess.table()), 32769);
+        assert_eq!(read_back(anti.table()), 32769);
+        assert_eq!(read_back(atomic.table()), 32784);
+
+        let billions = |n: u64| proofs_needed(None, Some(n * 1_000_000_000));
+        assert!(cramped(800, billions(1)) && cramped(8192, billions(4)));
+        assert!(!cramped(2560, billions(1)));
+    }
+
     /// Threads that search together prove the wins one thread proves, each
     /// with a proof the checker confirms, also under a limit on moves, and
     /// settle a root with no win so short as refuted; they leave no mark of
@@ -4282,8 +4566,11 @@ mod tests {
             "r1b1kb1r/pp1p1qp1/2n1p3/1B3P1p/3PP3/2P5/PP4PP/R2QK2R w KQkq - 0 1",
         ] {
             let root = from_fen(fen).unwrap().to_atomic();
-            for threads in [2, 4] {
+            for (threads, compact) in [(2, false), (4, false), (4, true)] {
                 let mut search = together(&root, threads, split(4, 0));
+                if compact {
+                    search.compact_table().unwrap();
+                }
                 assert!(search.solve(&root).is_some(), "{fen} with {threads}");
                 assert!(!search.stopped && !search.proofs_full());
                 checked_length(&search, &root);

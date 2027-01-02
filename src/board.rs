@@ -177,10 +177,6 @@ impl Kind for Atom {
         pos.ep_square(EnPassantMode::Legal).map_or(0, file_hash)
     }
 
-    fn hash(_: &u64) -> u64 {
-        0
-    }
-
     fn cannot_win(pos: &Position, color: Color) -> bool {
         crate::moves::cannot_win(pos, color)
     }

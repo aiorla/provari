@@ -1846,8 +1846,7 @@ fn atomic_threads_prove_and_refute_what_one_does() {
     }
 }
 
-/// `provari eval --variant antichess` prints varifish's Antichess network's
-/// evaluations, and with the `antichess` feature Fairy-Stockfish's too.
+/// `provari eval --variant antichess` prints varifish's evaluations.
 #[test]
 fn eval_reads_antichess_networks() {
     use std::io::Write;
@@ -1897,21 +1896,6 @@ fn eval_reads_antichess_networks() {
         "6K1/8/8/8/8/3k4/8/5n2 w - - 22 15",
     ];
     assert_eq!(eval(&varifish, &fens), vec![-1839, 1122, 1362]);
-
-    #[cfg(feature = "antichess")]
-    {
-        let fairy = dir.join("fairy.nnue");
-        std::fs::write(&fairy, provari::antichess::nnue::testing::random_network(5)).unwrap();
-        let guide = provari::antichess::aid::Guide::load(&fairy).unwrap();
-        let expected: Vec<i32> = fens
-            .iter()
-            .map(|fen| {
-                let pos: shakmaty::variant::Antichess = provari::chess::parse_fen(fen).unwrap();
-                guide.evaluate(&pos)
-            })
-            .collect();
-        assert_eq!(eval(&fairy, &fens), expected);
-    }
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

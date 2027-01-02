@@ -715,6 +715,18 @@ pub fn prune(bytes: &[u8], keep: &[usize], description: &str) -> Result<Vec<u8>,
 }
 
 impl Network {
+    pub fn load(path: &std::path::Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        Self::from_bytes(&bytes).map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    /// The evaluation for the side to move.
+    pub fn evaluate(&self, pos: &shakmaty::variant::Antichess) -> i32 {
+        use shakmaty::Position as _;
+        let first = self.refresh_board(pos.board());
+        self.evaluate_for(&first, pos.turn())
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Result<Network, String> {
         let Some((version, hash)) = Dense::file_header(bytes) else {
             return Err("the network file ends early".into());

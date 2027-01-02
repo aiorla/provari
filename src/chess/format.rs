@@ -34,7 +34,7 @@ use shakmaty::Color;
 
 use crate::board::Move;
 use crate::chess::position::{Kind, Position};
-use crate::chess::{Rules, packed};
+use crate::chess::{Ending, Rules, packed};
 use crate::dfpn::Dfpn;
 use crate::tablebase::{ending_name, one_king_each, parse_ending};
 
@@ -271,7 +271,7 @@ pub fn from_search_as<G: Proved>(
     tables: Option<Verdicts<'_, G::Kind>>,
 ) -> Result<Written, String> {
     let (attacker, source) = (search.attacker(), searched(search));
-    let told = |pos: &Position<G::Kind>| search.distance(pos);
+    let told = |pos: &Position<G::Kind>, by_rule| search.distance(pos, by_rule);
     write_as(version, root, attacker, most, tables, Some(&told), source)
 }
 
@@ -292,8 +292,69 @@ pub fn outline_search<G: Proved>(
     tables: Option<Verdicts<'_, G::Kind>>,
 ) -> Result<Outline, String> {
     let (attacker, source) = (search.attacker(), searched(search));
-    let told = |pos: &Position<G::Kind>| search.distance(pos);
+    let told = |pos: &Position<G::Kind>, by_rule| search.distance(pos, by_rule);
     outline(root, attacker, most, tables, &told, source)
+}
+
+/// How many positions `longest_line` looks into before it gives up. Most lines take
+/// fewer than a hundred.
+const TRIES: u32 = 10_000;
+
+/// A longest line of the win in `moves` attacker moves that a search has found, by the
+/// lengths of the proofs that it keeps. That takes less than a millisecond, where
+/// `outline_search` walks the whole proof. None where no line takes so many moves: a
+/// proof kept since can be shorter than the win counts on, and the next pass of
+/// `Dfpn::shorten` then soon finds a shorter win.
+pub fn longest_line<G: Proved>(search: &Dfpn<'_, G>, root: &G::Pos, moves: u32) -> Option<Longest> {
+    let (mut line, mut tries) = (Vec::new(), TRIES);
+    let at_table = lasts(search, &Position::of(root), moves, &mut line, &mut tries)?;
+    Some((line, at_table))
+}
+
+/// Adds to `line` the moves from `pos` to a win that takes exactly `left` attacker
+/// moves, if there are such, and tells whether it is one of the tables'.
+fn lasts<G: Proved>(
+    search: &Dfpn<'_, G>,
+    pos: &Position<G::Kind>,
+    left: u32,
+    line: &mut Vec<shakmaty::Move>,
+    tries: &mut u32,
+) -> Option<bool> {
+    let kept = search.proof(pos.key(), pos.counter());
+    let kept = kept.filter(|proof| proof.length <= left);
+    // Most replies lose sooner.
+    if kept.is_some_and(|proof| proof.length < left) {
+        return None;
+    }
+    let attacks = pos.turn() == search.attacker();
+    let moves = pos.legal_moves_only();
+    match pos.ending(moves.as_slice().len()) {
+        Ending::Open => {}
+        Ending::Won(winner) if winner == search.attacker() => {
+            return (left == 0).then_some(false);
+        }
+        _ => return None,
+    }
+    let proof = kept.or_else(|| G::recomputed(search, pos))?;
+    if proof.length != left || *tries == 0 {
+        return None;
+    }
+    *tries -= 1;
+    if attacks && left == 0 {
+        return Some(true);
+    }
+    // Tables of distances tell a win without its move.
+    let only = proof.m.as_ref().map(std::slice::from_ref);
+    let end = only.unwrap_or(moves.as_slice()).iter().find_map(|&m| {
+        line.push(pos.to_shakmaty(m));
+        let left = left - u32::from(attacks);
+        let end = lasts(search, &pos.play(m), left, line, tries);
+        if end.is_none() {
+            line.pop();
+        }
+        end
+    });
+    end.or((left == 0).then_some(true))
 }
 
 /// The side to move of a FEN.

@@ -4,8 +4,9 @@
 use shakmaty::Color;
 
 use super::varibases::{Counts, PAWN};
-use super::{Set, Tablebases, Tabled, before};
+use super::{Set, Tablebases, Tabled, Values};
 use crate::antichess::last_king::last_king;
+use crate::board::Move;
 use crate::chess::position::{Anti, Position};
 
 impl Tabled for Anti {
@@ -20,18 +21,22 @@ impl Tabled for Anti {
     }
 
     /// The side to move may have pieces no more.
-    fn value(set: &Set, pos: &Position<Anti>) -> Option<u8> {
+    fn value<V: Values>(tables: &V, pos: &Position<Anti>) -> Option<u16> {
         if !pos.has_pieces(pos.turn()) {
             return Some(0);
         }
         if !pos.has_capture() {
-            return set.read(pos);
+            return tables.read(pos);
         }
-        let mut best = u8::MAX;
+        let mut best = u16::MAX;
         for &m in pos.legal_captures().as_slice() {
-            best = best.min(before(Self::value(set, &pos.play(m))?));
+            best = best.min(V::before(Self::value(tables, &pos.play(m))?));
         }
         Some(best)
+    }
+
+    fn leaves_out(pos: &Position<Anti>, m: Move) -> bool {
+        pos.is_capture(m)
     }
 
     fn next(counts: &Counts) -> Vec<Counts> {

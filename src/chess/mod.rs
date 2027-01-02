@@ -371,6 +371,30 @@ pub trait Aid<R: Rules>: 'static {
     /// passes (default no-op).
     fn set_shortening(_: &mut Self::State<'_>, _active: bool) {}
 
+    /// Tells the aid whether the limit lies below a win that is known, so that
+    /// most searches end without one, and returns what it was told before
+    /// (default: no difference).
+    fn set_below_win(_: &mut Self::State<'_>, _below: bool) -> bool {
+        false
+    }
+
+    /// Whether it was told so.
+    #[inline(always)]
+    fn below_win(_: &Self::State<'_>) -> bool {
+        false
+    }
+
+    /// Whether it was told so of a search that leaves the attacker few moves to
+    /// spare from its start.
+    #[inline(always)]
+    fn short(_: &Self::State<'_>) -> bool {
+        false
+    }
+
+    /// Tells the aid where a search begins, which side it searches for, and how
+    /// many moves a win may take, if limited (default no-op).
+    fn begins(_: &mut Self::State<'_>, _root: &R::Board, _attacker: Color, _most: Option<u32>) {}
+
     /// Tells the aid whether such a pass goes on without its guide for now,
     /// and returns whether passes take turns at that: only where asking the
     /// guide costs much (default: never).
@@ -396,8 +420,13 @@ pub trait Aid<R: Rules>: 'static {
     }
 
     /// What the search's tables of distances tell of a position, for its side to
-    /// move. The proof's writer plays the wins out that they tell.
-    fn distance(_: &Self::State<'_>, _pos: &R::Board) -> Option<crate::distances::Entry> {
+    /// move, without the 50-move rule or by it (`Tablebases::by_rule`). The proof's
+    /// writer plays the wins out that they tell.
+    fn distance(
+        _: &Self::State<'_>,
+        _pos: &R::Board,
+        _by_rule: bool,
+    ) -> Option<crate::distances::Entry> {
         None
     }
 }
@@ -506,6 +535,13 @@ pub trait Rules: Sized + 'static {
         true
     }
 
+    /// What the network thinks of a search's root for the side to move, in
+    /// centipawns: a sign of what the search still needs (`Dfpn::estimate`),
+    /// 0 where the game's estimates don't read it.
+    fn view(_search: &Dfpn<'_, Self>, _root: &Self::Board) -> i32 {
+        0
+    }
+
     /// Whether the defender, to move, is known to win at once: a new position
     /// where it is needs no search.
     #[inline(always)]
@@ -540,9 +576,15 @@ pub trait Rules: Sized + 'static {
         (1, 1)
     }
     /// Exact horizon pruning: returns `true` only when `attacker` is
-    /// mathematically guaranteed not to win within `left` attacker moves.
+    /// mathematically guaranteed not to win within `left` attacker moves. Where
+    /// a longer win is known (`Aid::set_below_win`) it may take longer to say so.
     #[inline(always)]
-    fn cannot_win_within(_pos: &Self::Board, _attacker: Color, _left: u32) -> bool {
+    fn cannot_win_within(
+        _pos: &Self::Board,
+        _attacker: Color,
+        _left: u32,
+        _below_win: bool,
+    ) -> bool {
         false
     }
 
@@ -550,6 +592,12 @@ pub trait Rules: Sized + 'static {
     /// (`Dfpn::drop_short`): only where the game works a dropped one out
     /// again (`recomputed`). Without it a search whose proofs fill stops.
     const DROPS_SHORT: bool = false;
+
+    /// Whether the table may hold more entries in less room, whose open
+    /// numbers and work are rounded (`Dfpn::compact_table`). Work must only
+    /// decide replacement (`PATIENCE` is zero).
+    const COMPACT_TABLE: bool = false;
+
     /// Whether the search keeps the history of moves: how often each, by
     /// its piece and destination, proved a position for the attacker or
     /// refuted one for the defender, which a child carries as its score.
@@ -892,8 +940,12 @@ impl Rules for variant::Antichess {
     }
 
     #[inline(always)]
-    fn cannot_win_within(pos: &Self::Board, attacker: Color, left: u32) -> bool {
-        pos.cannot_win_within(attacker, left)
+    fn cannot_win_within(pos: &Self::Board, attacker: Color, left: u32, below_win: bool) -> bool {
+        if below_win {
+            pos.cannot_finish_within(attacker, left)
+        } else {
+            pos.cannot_win_within(attacker, left)
+        }
     }
 
     #[inline(always)]

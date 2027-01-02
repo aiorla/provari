@@ -22,7 +22,7 @@
 //! as a line of JSON for programs, as `bench` always does. `--progress
 //! SECONDS` reports how a search goes that often, 0 for never, in JSON lines
 //! for `--json` and `bench`. Results report the budgets a search had. The
-//! strongest evaluation there is guides the search: a provability model
+//! strongest evaluation there is guides the search: a model
 //! (`--model FILE`), else the game's network (`--network FILE`), else
 //! a hand-crafted one. Searches whose command line names none take the
 //! game's own, found by name in the working directory or next to the program
@@ -39,8 +39,7 @@
 //! `--variant chess`, `chess960`, `3check`, `crazyhouse` and `antichess` have
 //! `prove`, `bench` and `check` do the same for those variants (`cli_chess`),
 //! and `--variant atomic-layer` for Atomic on the search those games share,
-//! without what Atomic's own adds; Antichess's own command (`serve`) stays in
-//! `cli_antichess` behind the `antichess` feature.
+//! without what Atomic's own adds.
 //! `prove` and `bench` are one code for every game (`run`), which asks a game
 //! for what its commands have of their own (`Commanded`): so each game's
 //! results hold the same fields, a game's name (`variant`) but for Atomic's.
@@ -56,7 +55,9 @@ use shakmaty::{Color, Position as _, variant::Atomic};
 // `check` shares no code with the rest, in either direction: see its
 // documentation.
 use provari::chess::Rules;
-use provari::chess::format::{Decides, Proved, Walked, from_search, outline_search};
+use provari::chess::format::{
+    Decides, Longest, Proved, Walked, from_search, longest_line, outline_search,
+};
 use provari::{
     STACK, board, checkpoint, dfpn, format, lines, model, nnue, position, tablebase, variant, walk,
 };
@@ -66,8 +67,6 @@ use dfpn::{Board as _, Dfpn, Guide};
 use tablebase::Tablebase;
 
 mod benchmark;
-#[cfg(feature = "antichess")]
-mod cli_antichess;
 mod cli_chess;
 mod cli_tables;
 mod signal;
@@ -215,11 +214,6 @@ struct Options {
     checkpoint: Option<PathBuf>,
     /// Seconds between periodic checkpoints during `provari prove`.
     checkpoint_every: Option<f64>,
-    /// Antichess `serve`: the MB of `--memory` for the table, the rest for
-    /// proofs.
-    table: Option<usize>,
-    /// Antichess `serve`: keeps what earlier searches learned.
-    share: bool,
 }
 
 fn main() {
@@ -240,7 +234,6 @@ fn main() {
             Err(error) => Err(error),
         },
         "bench" => bench(rest),
-        "serve" => serve(rest),
         "eval" => evaluate(rest),
         "line" => line(rest),
         "refine" => refine(rest),
@@ -267,24 +260,6 @@ fn main() {
     if let Err(error) = result {
         eprintln!("error: {error}");
         std::process::exit(2);
-    }
-}
-
-/// `provari serve`, which Antichess alone has (`cli_antichess`).
-fn serve(args: &[String]) -> Result<(), String> {
-    let (free, options) = parse(args)?;
-    if options.checkpoint.is_some() {
-        return Err("--checkpoint is for prove".into());
-    }
-    if options.variant != "antichess" {
-        return Err("serve is for --variant antichess".into());
-    }
-    #[cfg(feature = "antichess")]
-    return cli_antichess::serve(&free, &options);
-    #[cfg(not(feature = "antichess"))]
-    {
-        let _ = free;
-        Err("serve needs a provari built with --features antichess".into())
     }
 }
 
@@ -336,6 +311,7 @@ Main options:
   --tablebase-wins         stop proofs at tablebase wins instead of mating
   --tablebase-playout M    DTZ mate playout: auto, 0 (off), or max pieces
   --network FILE           the game's network, to guide the search
+  --model FILE             matching model for Atomic, chess or Chess960
   --shorten                after a win, looks for shorter ones in the budget
   --checkpoint PATH        saves progress on pause/timeout and resumes from it
   --checkpoint-every S     also saves a checkpoint every S seconds while running
@@ -388,8 +364,6 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Options), String> {
         variant_given: false,
         checkpoint: None,
         checkpoint_every: None,
-        table: None,
-        share: false,
     };
     let mut free = Vec::new();
     let mut iter = args.iter();
@@ -474,8 +448,6 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Options), String> {
                 }
                 _ => return Err("--checkpoint-every takes positive seconds".into()),
             },
-            "--table" => options.table = Some(value()?.parse().map_err(|_| "bad --table")?),
-            "--share" => options.share = true,
             // A misspelled option would otherwise pass for a FEN's field, a
             // move or a file, and a run go on without it.
             unknown if unknown.starts_with("--") => {
@@ -486,15 +458,6 @@ fn parse(args: &[String]) -> Result<(Vec<String>, Options), String> {
     }
     if options.checkpoint_every.is_some() && options.checkpoint.is_none() {
         return Err("--checkpoint-every needs --checkpoint".into());
-    }
-    if options.variant != "antichess" {
-        let antichess = [
-            ("--table", options.table.is_some()),
-            ("--share", options.share),
-        ];
-        if let Some((name, _)) = antichess.iter().find(|(_, given)| *given) {
-            return Err(format!("{name} is for --variant antichess"));
-        }
     }
     Ok((free, options))
 }
@@ -518,8 +481,7 @@ impl Options {
     /// share its memory.
     fn memory(&self) -> (usize, usize) {
         let threads = self.threads as f64;
-        let seconds = self.time_limit().map(|seconds| seconds * threads);
-        let needed = dfpn::proofs_needed(seconds, self.nodes);
+        let needed = self.needed();
         if let Some(memory) = self.memory {
             return dfpn::split(memory, needed);
         }
@@ -529,6 +491,19 @@ impl Options {
         };
         let table = filled.next_power_of_two().clamp(16, 4096);
         (table, (table / 2).max(needed))
+    }
+
+    /// The megabytes of proofs that the budget needs.
+    fn needed(&self) -> usize {
+        let threads = self.threads as f64;
+        let seconds = self.time_limit().map(|seconds| seconds * threads);
+        dfpn::proofs_needed(seconds, self.nodes)
+    }
+
+    /// Whether `--memory` is very little for the budget.
+    fn cramped(&self) -> bool {
+        self.memory
+            .is_some_and(|memory| dfpn::cramped(memory, self.needed()))
     }
 
     /// Each search's memory in all, table and proofs.
@@ -695,17 +670,20 @@ fn default_file(what: &str) -> Option<Result<PathBuf, String>> {
 
 /// The options a search of `game` takes: where they name no network or
 /// model, and `--guide` asks for no less, the game's default ones
-/// (`default_file`), each that is missing told to `warn`. A game guided by
-/// varifish's network alone reads `--guide hand` or `none` as no network,
-/// and `network` as its network.
+/// (`default_file`), each that is missing told to `warn`. Only Atomic
+/// interprets all four guide choices itself.
 fn with_defaults(options: &Options, game: Game, warn: &mut dyn FnMut(&str)) -> Options {
     let guide = options.guide.as_deref();
     let mut options = options.clone();
-    if game.model.is_none() && matches!(guide, Some("hand" | "none" | "network")) {
+    let atomic = game.name == variant::Atomic::NAME;
+    if !atomic && matches!(guide, Some("hand" | "none" | "network")) {
         options.guide = None;
+        if game.model.is_some() {
+            options.model = None;
+        }
     }
     if matches!(guide, Some("hand" | "none")) {
-        if game.model.is_none() {
+        if !atomic {
             options.network = None;
         }
         return options;
@@ -744,16 +722,21 @@ impl Inputs {
     /// `with_defaults` gave them.
     fn open(options: &Options) -> Result<Inputs, String> {
         let guide = options.guide.as_deref();
-        let network = options
-            .network
-            .as_deref()
-            .map(nnue::Network::load)
-            .transpose()?;
         let model = options
             .model
             .as_deref()
             .map(model::Model::load)
             .transpose()?;
+        let network = match options.network.as_deref() {
+            Some(path) => {
+                let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                if let Some(model) = &model {
+                    model.belongs_to(&bytes)?;
+                }
+                Some(nnue::Network::from_bytes(&bytes)?)
+            }
+            None => None,
+        };
         let inputs = Inputs {
             tables: Opened::open(options.tablebases.as_deref())?,
             network,
@@ -803,6 +786,9 @@ impl Inputs {
             options.memory(),
             options.threads,
         )?;
+        if options.cramped() {
+            search.compact_table()?;
+        }
         self.equip(&mut search);
         ready(&mut search, root, attacker, options);
         Ok(search)
@@ -827,6 +813,9 @@ impl Inputs {
             proofs_places,
             options.threads,
         )?;
+        if options.cramped() {
+            search.compact_table()?;
+        }
         self.equip(&mut search);
         ready(&mut search, root, attacker, options);
         Ok(search)
@@ -855,6 +844,8 @@ fn ready<G: Commanded>(
     }
     if let Some(most) = options.most {
         search.set_most(most);
+        // Who looks for the shortest win sets a limit below one that is known.
+        search.set_below_win(options.shorten);
     }
     // People are shown the line a search cut short stopped on, which a
     // search keeps only when asked, as it costs time.
@@ -884,7 +875,7 @@ trait Commanded: Proved {
     /// What a command opens once for all its searches: the guide and the
     /// tables its options name.
     type Inputs: Sync + Send + 'static;
-    /// The default provability model paired with this game's network.
+    /// The default model paired with this game's network.
     const MODEL: Option<&'static str> = None;
     /// The extension of a proof's file in the game's format.
     const EXTENSION: &'static str = provari::chess::format::EXTENSION;
@@ -902,21 +893,19 @@ trait Commanded: Proved {
     /// Refuses the options the game's commands do not read, rather than
     /// ignore them.
     fn refuse(options: &Options) -> Result<(), String> {
-        if options.table.is_some() {
-            return Err("--table is for serve --variant antichess".into());
-        }
-        if options.share {
-            return Err("--share is for serve --variant antichess".into());
-        }
         let aided = Self::AIDED;
         let tabled = Self::TABLEBASES;
+        let wants_model = Self::MODEL.is_some() && options.guide.as_deref() == Some("model");
+        if wants_model && options.model.is_none() {
+            return Err("--guide model needs --model".into());
+        }
         let given = [
-            ("--model", options.model.is_some()),
+            ("--model", options.model.is_some() && Self::MODEL.is_none()),
             (
                 "--network",
                 options.network.is_some() && !aided && !Self::NETWORKED,
             ),
-            ("--guide", options.guide.is_some()),
+            ("--guide", options.guide.is_some() && !wants_model),
             ("--tablebases", options.tablebases.is_some() && !tabled),
             ("--tablebase-wins", options.tablebase_wins && !tabled),
             (
@@ -1385,9 +1374,9 @@ fn run_inner<G: Commanded>(
     if let Some(stop) = stop {
         search.set_stop(stop);
     }
-    // Estimates were learnt from searches with the game's own guide.
+    // Chess's numbers hold for the playing network alone too.
     let guided = options.network.is_some()
-        && (G::MODEL.is_none() || options.model.is_some())
+        && (G::NAME != variant::Atomic::NAME || options.model.is_some())
         && matches!(options.guide.as_deref(), None | Some("model"));
     if let Some(when) = options.estimate.as_deref()
         && guided
@@ -1451,6 +1440,26 @@ fn run_inner<G: Commanded>(
     let mut trace = Vec::new();
     let mut estimate = None;
 
+    // People see the win that shortening goes on from, with the next status line.
+    let tell = |search: &Dfpn<'_, G>, length: u32, done: &Shortened| {
+        let Some(status) = options.status.as_ref().filter(|s| s.every.is_some()) else {
+            return;
+        };
+        let mut win = json!({
+            "found": true,
+            "mate": length,
+            "first_mate": done.first,
+            "mate_ms": done.ms,
+            "mate_nodes": done.nodes,
+            "shortening": true,
+            "tablebases": search.tablebase_wins(),
+        });
+        if let Some(longest) = longest_line(search, &root, length) {
+            add_line::<G>(&mut win, longest);
+        }
+        status.tell(G::said(&win, &root, attacker, None));
+    };
+
     let run_shorten = |search: &mut Dfpn<'_, G>,
                        mut best: u32,
                        mut done: Shortened,
@@ -1460,6 +1469,7 @@ fn run_inner<G: Commanded>(
      -> (u32, Shortened, Option<checkpoint::ShortenState>) {
         let mut completed_passes = done.passes;
         search.clear_stopped(Duration::ZERO);
+        tell(search, best, &done);
         loop {
             if best <= 1 {
                 done.shortest = true;
@@ -1474,10 +1484,11 @@ fn run_inner<G: Commanded>(
             let (deadline, may_continue) = next_slice(*remaining_secs, options.checkpoint_every);
             search.set_deadline(deadline);
             let prior_slice = *session_search;
-            let shortening = search.shorten(&root, best, done.nodes, |search, _| {
+            let shortening = search.shorten(&root, best, done.nodes, |search, length| {
                 done.ms =
                     prior_elapsed_ms + (prior_slice + slice_start.elapsed()).as_millis() as u64;
                 done.nodes = search.nodes;
+                tell(search, length, &done);
             });
             let slice_elapsed = slice_start.elapsed();
             *session_search += slice_elapsed;
@@ -1781,15 +1792,7 @@ fn run_inner<G: Commanded>(
             // For people: a longest line, and whether lines may end at
             // tablebase wins, which makes the length a bound.
             if longest {
-                let (line, at_table) = written.longest;
-                let line: Vec<String> = line
-                    .into_iter()
-                    .map(|m| provari::chess::move_to_uci(m, G::CHESS960))
-                    .collect();
-                result["line"] = json!(line);
-                if at_table {
-                    result["line_tablebase"] = json!(true);
-                }
+                add_line::<G>(&mut result, written.longest);
                 if written.tablebases {
                     result["tablebases"] = json!(true);
                 }
@@ -1807,6 +1810,16 @@ fn run_inner<G: Commanded>(
         result.extend(told);
     }
     result
+}
+
+/// Adds a win's longest line to a result for people, with whether a tablebase win
+/// ends it.
+fn add_line<G: Commanded>(result: &mut Value, (line, at_table): Longest) {
+    let uci = |m| provari::chess::move_to_uci(m, G::CHESS960);
+    result["line"] = json!(line.into_iter().map(uci).collect::<Vec<_>>());
+    if at_table {
+        result["line_tablebase"] = json!(true);
+    }
 }
 
 /// What `--shorten` did after the first win: its length as searched, when and
@@ -1971,6 +1984,11 @@ fn refine_as<G: Commanded>(
                     let written = if told { header.positions } else { 0 };
                     Ok((search.nodes.max(written), Some(moves)))
                 };
+                let verdicts = G::verdicts(&inputs).filter(|_| use_tb_leaves);
+                let verdicts = verdicts.as_deref();
+                let written = |moves: &walk::Moves| {
+                    provari::refine::written::<G::Kind>(&root, attacker, verdicts, moves)
+                };
                 let (moves, result) = provari::refine::refine(
                     &root,
                     attacker,
@@ -1978,10 +1996,9 @@ fn refine_as<G: Commanded>(
                     &tables,
                     &settings,
                     &mut search,
+                    &|moves| written(moves).is_ok(),
                 )?;
-                let verdicts = G::verdicts(&inputs).filter(|_| use_tb_leaves);
-                let verdicts = verdicts.as_deref();
-                provari::refine::write::<G::Kind>(&root, attacker, verdicts, &out, &moves)?;
+                provari::chess::format::save(&out, &written(&moves)?.bytes)?;
                 Ok::<_, String>(result)
             })
             .expect("cannot start the refinement")
@@ -2552,8 +2569,7 @@ mod tests {
 
     /// `--variant antichess` proves, benches and checks Antichess in every
     /// build: a bench's proofs pass `check`, a damaged one fails it, `--guide
-    /// hand` searches unguided, and `serve`-only or Atomic-only options are
-    /// refused.
+    /// hand` searches unguided, and Atomic-only options are refused.
     #[test]
     fn proves_benches_and_checks_antichess() {
         let args =
@@ -2618,10 +2634,8 @@ mod tests {
             super::check_variant(&args(&["--variant", "antichess", damaged])),
             Ok(false)
         );
-        // Atomic-only and serve-only options are refused on prove and bench.
+        // Atomic-only options are refused on prove and bench.
         assert!(super::prove(&args(&[fen, "--variant", "antichess", "--model", "m"])).is_err());
-        assert!(super::prove(&args(&[fen, "--variant", "antichess", "--table", "4"])).is_err());
-        assert!(super::prove(&args(&[fen, "--variant", "antichess", "--share"])).is_err());
         assert_eq!(
             super::prove(&args(&[
                 fen,
@@ -2638,7 +2652,6 @@ mod tests {
             ])),
             Ok(true)
         );
-        assert!(parse(&args(&["--table", "4"])).is_err());
         assert!(parse(&args(&["--variant", "horde"])).is_err());
         assert!(parse(&args(&["--variant", "antichess-layer"])).is_err());
         std::fs::remove_dir_all(base).unwrap();
@@ -2752,7 +2765,6 @@ mod tests {
             let given = [&[fen, "--variant", "chess"], refused].concat();
             assert_ne!(super::prove(&args(&given)), Ok(true), "{refused:?}");
         }
-        assert!(parse(&args(&["--variant", "chess", "--share"])).is_err());
         assert!(parse(&args(&["--tablebase-playout", "auto"])).is_ok());
         assert_eq!(
             parse(&args(&["--tablebase-playout", "0"]))
@@ -2886,9 +2898,7 @@ mod tests {
             super::check_variant(&args(&["--variant", antichess, one])),
             Ok(false)
         );
-        // Antichess's `serve` options are refused on `prove`, and tables need
-        // a valid directory.
-        assert!(super::prove(&args(&[giving, "--variant", antichess, "--share"])).is_err());
+        // Tables need a valid directory.
         let refused = args(&[giving, "--variant", antichess, "--tablebases", "none"]);
         assert_ne!(super::prove(&refused), Ok(true));
         // Atomic on the search those games share: the rook takes the pawn
@@ -2924,8 +2934,8 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
-    /// Each game guided by a network has a default one, Atomic's with its
-    /// model, which a search takes where it names none, or else is told how
+    /// Each game guided by a network has a default one, Atomic and chess
+    /// with a model, which a search takes where it names none, or else is told how
     /// to get; `--guide hand` and `none` take none, and a network named
     /// stays the one.
     #[test]
@@ -2936,6 +2946,7 @@ mod tests {
             "atomic",
             "atomic-model",
             "chess",
+            "chess-model",
             "3check",
             "crazyhouse",
             "antichess",
@@ -2948,8 +2959,8 @@ mod tests {
         assert!(super::default_file("chess960").is_none());
         for (game, wanted) in [
             ("atomic", 2),
-            ("chess", 1),
-            ("chess960", 1),
+            ("chess", 2),
+            ("chess960", 2),
             ("3check", 1),
             ("crazyhouse", 1),
             ("antichess", 1),
@@ -2966,16 +2977,29 @@ mod tests {
                 assert!(given.network.is_none() && given.model.is_none(), "{game}");
             }
         }
-        let (_, options) = parse(&args(&["--variant", "chess", "--network", "mine.nnue"])).unwrap();
-        let chess = super::Game::named("chess").unwrap();
-        let given = super::with_defaults(&options, chess, &mut |_| panic!());
-        assert_eq!(given.network.as_deref(), Some(Path::new("mine.nnue")));
-        let (_, options) = parse(&args(&["--variant", "chess", "--guide", "model"])).unwrap();
-        assert!(
-            super::with_defaults(&options, chess, &mut |_| {})
-                .guide
-                .is_some()
-        );
+        for game in ["chess", "chess960"] {
+            let chess = super::Game::named(game).unwrap();
+            assert_eq!(chess.network, "chess");
+            assert_eq!(chess.model, Some("chess-model"));
+            let (_, mut options) =
+                parse(&args(&["--variant", game, "--network", "mine.nnue"])).unwrap();
+            let given = super::with_defaults(&options, chess, &mut |_| panic!());
+            assert_eq!(given.network.as_deref(), Some(Path::new("mine.nnue")));
+            assert!(given.model.is_none());
+            options.model = Some("mine.json".into());
+            for guide in [None, Some("model"), Some("network"), Some("hand")] {
+                options.guide = guide.map(str::to_owned);
+                let given = super::with_defaults(&options, chess, &mut |_| panic!());
+                assert_eq!(given.network.is_some(), guide != Some("hand"));
+                assert_eq!(given.model.is_some(), matches!(guide, None | Some("model")));
+            }
+            let (_, options) = parse(&args(&["--variant", game, "--guide", "model"])).unwrap();
+            assert!(
+                super::with_defaults(&options, chess, &mut |_| {})
+                    .guide
+                    .is_some()
+            );
+        }
     }
 
     /// A misspelled option is refused, rather than taken for a FEN's field, a
@@ -3066,10 +3090,7 @@ mod tests {
         let args =
             |args: &[&str]| -> Vec<String> { args.iter().map(|arg| (*arg).to_owned()).collect() };
         let inputs = Inputs::default();
-        let people = Some(super::text::Status {
-            every: None,
-            terminal: false,
-        });
+        let people = Some(super::text::Status::default());
         let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
         let budget = ["--nodes", "5000", "--memory", "16"];
         let (_, options) = parse(&args(&budget)).unwrap();
@@ -3522,7 +3543,8 @@ mod tests {
 
         // 3. Mid-`--shorten` pause and resume via `run_inner` to inspect JSON directly.
         let inputs = Inputs::default();
-        let chess_inputs: <provari::variant::Chess as super::Commanded>::Inputs = (None, None);
+        let chess_inputs: <provari::variant::Chess as super::Commanded>::Inputs =
+            (None, None, None);
         let shorten_fen = "4k3/8/8/8/8/8/3Q4/4K3 w - - 0 1";
         let shorten_ckpt = base.join("shorten.ckpt");
         let shorten_p1 = base.join("shorten-1.pvr");

@@ -9,7 +9,7 @@ use std::time::Duration;
 use shakmaty::{Color, Position as _};
 
 use provari::chess::format::{self, Proved, Walked};
-use provari::chess::{Aid, Ending, Rules, ending, fen, key, listed};
+use provari::chess::{Aid, Ending, Game, Rules, ending, fen, key, listed};
 use provari::clock::Instant;
 use provari::dfpn::Dfpn;
 use provari::lines;
@@ -31,16 +31,36 @@ pub fn check_longest_line<G: Proved>(
     let (_, mut proof) = lines::open::<G::Kind>(&written.bytes, &()).unwrap();
     let (line, _) = proof.longest_line(root, &()).unwrap();
     assert_eq!((told.moves, told.tablebases), (moves, false), "{at}");
-    for (found, at_table) in [&told.longest, &written.longest] {
-        assert_eq!((found.len(), *at_table), (line.len(), false), "{at}");
-        let mut pos = root.clone();
-        for &m in found {
-            assert!(pos.is_legal(m), "{at}");
-            pos.play_unchecked(m);
-        }
-        let won = Ending::Won(search.attacker());
-        assert_eq!(ending(&pos, pos.legal_moves().len()), won, "{at}");
+    for found in [&told.longest, &written.longest] {
+        assert_eq!(found.0.len(), line.len(), "{at}");
+        check_won(root, search.attacker(), found);
     }
+}
+
+/// Holds the longest line that a search tells of a win in `length` moves while it looks
+/// for a shorter one: as long, legal, and won at its end. Tells whether there is one.
+pub fn check_line_kept<G: Proved>(search: &Dfpn<'_, G>, root: &G::Pos, length: u32) -> bool {
+    let Some(kept) = format::longest_line(search, root, length) else {
+        return false;
+    };
+    let starts = usize::from(root.turn() == search.attacker());
+    let moves = (kept.0.len() + starts) / 2;
+    assert_eq!(moves, length as usize, "{}", fen(root));
+    check_won(root, search.attacker(), &kept);
+    true
+}
+
+/// Plays a line that ends at no tablebase from `root`: its moves are legal, and they win
+/// for `attacker`.
+fn check_won<P: Game>(root: &P, attacker: Color, (line, at_table): &format::Longest) {
+    let (at, mut pos) = (fen(root), root.clone());
+    assert!(!at_table, "{at}");
+    for &m in line {
+        assert!(pos.is_legal(m), "{at}");
+        pos.play_unchecked(m);
+    }
+    let won = Ending::Won(attacker);
+    assert_eq!(ending(&pos, pos.legal_moves().len()), won, "{at}");
 }
 
 /// Plays a proof written without tables against random defences, picked by
@@ -182,10 +202,18 @@ impl<R: Rules> Prover<R> {
     /// After a win in `length` moves, looks for shorter ones within what is
     /// left of the same budget, and returns the shortest found, the passes
     /// that took, and whether no shorter win exists. `most` is the bound later
-    /// searches keep, as the passes set their own.
-    pub fn shorten(&mut self, root: &R::Pos, length: u32, most: Option<u32>) -> (u32, u32, bool) {
+    /// searches keep, as the passes set their own. The search tells a longest line
+    /// of the shortest win, and of most on the way.
+    pub fn shorten(&mut self, root: &R::Pos, length: u32, most: Option<u32>) -> (u32, u32, bool)
+    where
+        R: Proved,
+    {
         let won_at = self.search.nodes;
-        let shortening = self.search.shorten(root, length, won_at, |_, _| {});
+        let mut told = check_line_kept(&self.search, root, length);
+        let shortening = self.search.shorten(root, length, won_at, |search, length| {
+            told = check_line_kept(search, root, length);
+        });
+        assert!(told || !shortening.shortest, "{}", fen(root));
         self.nodes = self.search.nodes;
         self.search.set_bound(most);
         (shortening.length, shortening.passes, shortening.shortest)

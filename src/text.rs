@@ -7,12 +7,14 @@
 //! The status line gives the seconds, the nodes and their rate, the root's
 //! proof number and its peak. The search line follows in SAN, with the
 //! defences not yet beaten after each attacker move.
+//! While `--shorten` looks for a shorter win, the last one found comes before it.
 //!
 //! ```text
 //!  88 s  16.0M nodes   181k/s  pn 16.0k (peak 17.2k)  1. Nc7+ (1 left) Qxc7 2. c3 (7 left) b5
 //! ```
 
 use std::io::{IsTerminal, Write};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -27,8 +29,8 @@ const COLUMNS: usize = 80;
 /// stays in place: "pn 16.0k (peak 17.2k)" at most.
 const NUMBERS: usize = 21;
 
-/// And an estimate of what the search still needs: "~4.1M left (830k-520M),
-/// 12 min", but for the longest.
+/// And an estimate of what the search still needs: "150M-10G+ left,
+/// 25 min-15 h+", but for the longest.
 const NEEDS: usize = 28;
 
 /// A count in five characters at most: 159, 1.7k, 16.0k, 181k, 29.8M.
@@ -66,54 +68,169 @@ fn duration(ms: u64) -> String {
     }
 }
 
-/// A longer time as people read it: 40 s, 12 min, 5 h, 3 days.
+/// The step that a value is nearest to, by their ratio.
+fn nearest(value: f64, steps: &[f64]) -> f64 {
+    let off = |step: f64| (value / step).ln().abs();
+    let nearer = |best: f64, &step: &f64| if off(step) < off(best) { step } else { best };
+    steps.iter().fold(steps[0], nearer)
+}
+
+/// A time that is only an estimate, as a round number: 40 s, 1.5 min, 8 h,
+/// 3 days.
 fn long(seconds: f64) -> String {
-    let count = |unit: f64| (seconds / unit).round() as u64;
-    match seconds {
-        ..90.0 => format!("{} s", count(1.0)),
-        ..5_400.0 => format!("{} min", count(60.0)),
-        ..172_800.0 => format!("{} h", count(3_600.0)),
-        _ => format!("{} days", count(86_400.0)),
+    let steps = [
+        1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 15.0, 20.0, 25.0, 30.0, 40.0, 50.0, 100.0,
+    ];
+    let (unit, name, steps) = match seconds {
+        ..55.0 => (1.0, "s", &steps[..15]),
+        ..3_300.0 => (60.0, "min", &steps[..15]),
+        ..80_000.0 => (3_600.0, "h", &steps[..11]),
+        _ => (86_400.0, "days", &steps[..]),
+    };
+    match nearest(seconds.max(1.0) / unit, steps) {
+        1.0 if name == "days" => "1 day".to_owned(),
+        count => format!("{count} {name}"),
     }
 }
 
-/// A count that is only an estimate, in two digits: 830k, 4.1M, 52M, 2.0G.
+/// A count that is only an estimate, as a round number: 800k, 4M, 50M, 1.5G.
 fn rough(n: u64) -> String {
-    let tens = 10u64.pow(n.max(1).ilog10().saturating_sub(1));
-    let text = short((n + tens / 2) / tens * tens);
-    match text.split_once('.') {
-        Some((whole, rest)) if whole.len() > 1 => format!("{whole}{}", &rest[1..]),
-        _ => text,
+    let unit = 10f64.powi(n.max(1).ilog10() as i32);
+    let steps = [1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0];
+    let round = nearest(n.max(1) as f64 / unit, &steps) * unit;
+    short(round as u64).replace(".0", "")
+}
+
+/// The average speed of a search's progress lines, the later ones counting
+/// for more. A single line's jumps about, and times by it would too.
+#[derive(Default)]
+struct Pace {
+    lines: f64,
+    speed: f64,
+}
+
+impl Pace {
+    /// The average with one more line, in nodes a second.
+    fn with(&mut self, rate: f64) -> f64 {
+        self.lines += 1.0;
+        self.speed += (rate - self.speed) * 2.0 / (self.lines + 1.0);
+        self.speed
     }
 }
 
-/// What a record says that the search still needs (`Dfpn::estimate`).
+/// What a record says that its search still needs (`Dfpn::estimate`), at a
+/// speed in nodes a second.
 struct Needs {
-    /// The nodes, and the range that holds eight in ten such searches, as far
-    /// as the estimate looks, in nodes.
-    left: Option<u64>,
-    range: String,
+    /// The nodes until a tenth of the searches that went like it had won, half
+    /// of them and nine tenths, none past the horizon; of one that is likely
+    /// refuted, until so many had ended.
+    low: Option<u64>,
+    half: Option<u64>,
+    high: Option<u64>,
+    /// As far as the estimate looks, in nodes, and the chances of a win and of
+    /// a refutation by then.
     horizon: u64,
-    /// The chance of a win by then, and whether another end is likelier.
     won: f64,
-    doubtful: bool,
+    refuted: f64,
+    speed: f64,
 }
 
-fn needs(record: &Value) -> Option<Needs> {
-    let estimate = record.get("estimate")?;
-    let count = |key: &str| estimate[key].as_u64();
-    let horizon = count("horizon")?;
-    let end = |key: &str| count(key).map_or_else(|| format!("over {}", rough(horizon)), rough);
-    let left = count("left");
-    let chance = |key: &str| estimate[key].as_f64().unwrap_or_default();
-    let won = chance("won");
-    Some(Needs {
-        left,
-        range: format!("{}-{}", end("low"), end("high")),
-        horizon,
-        won,
-        doubtful: left.is_none() || won < chance("refuted"),
-    })
+impl Needs {
+    fn of(record: &Value, speed: f64) -> Option<Needs> {
+        let estimate = record.get("estimate")?;
+        let count = |key: &str| estimate[key].as_u64();
+        let chance = |key: &str| estimate[key].as_f64().unwrap_or_default();
+        let (nodes, horizon) = (record["nodes"].as_u64()?, count("horizon")?);
+        let refuted = chance("refuted");
+        let [low, half, high] = if refuted >= 0.5 {
+            ["low", "left", "high"].map(count)
+        } else {
+            let wins = estimate["wins"].as_array()?;
+            [0.1, 0.5, 0.9].map(|share| won_by(share, wins, nodes, horizon))
+        };
+        Some(Needs {
+            low,
+            half,
+            high,
+            horizon,
+            won: chance("won"),
+            refuted,
+            speed: speed.max(1.0),
+        })
+    }
+
+    /// A mark in nodes and in the time they take. One past the horizon is as
+    /// `past` words the horizon.
+    fn mark(&self, mark: Option<u64>, past: fn(String) -> String) -> [String; 2] {
+        let told = |nodes: u64| [rough(nodes), long(nodes as f64 / self.speed)];
+        mark.map_or_else(|| told(self.horizon).map(past), told)
+    }
+
+    /// In a few words, for a status line.
+    fn brief(&self) -> String {
+        let mark = |mark| self.mark(mark, |horizon| format!("{horizon}+"));
+        let ([low, soon], [high, late]) = (mark(self.low), mark(self.high));
+        let [far, _] = mark(None);
+        if self.refuted >= 0.5 {
+            format!("likely refuted in {low}-{high}, {soon}-{late}")
+        } else if self.half.is_some() {
+            format!("{low}-{high} left, {soon}-{late}")
+        } else if self.low.is_some() && self.won > self.refuted {
+            format!("{far} left, with luck {low}, {soon}")
+        } else {
+            format!("{far} left, maybe no win")
+        }
+    }
+
+    /// In sentences, for a search that stopped.
+    fn say(&self) -> String {
+        let mark = |mark| self.mark(mark, |horizon| format!("over {horizon}"));
+        let ([low, soon], [high, late]) = (mark(self.low), mark(self.high));
+        let ([half, then], [far, end]) = (mark(self.half), mark(None));
+        let mut text = if self.refuted >= 0.5 {
+            format!(
+                "Likely refuted after {low}-{high} nodes more, {soon}-{late}. \
+                 Half of such searches had ended after {half} more, {then}."
+            )
+        } else if self.half.is_some() {
+            format!(
+                "Likely still needs {low}-{high} nodes, {soon}-{late}. \
+                 Half of such searches had won after {half} more, {then}."
+            )
+        } else if self.low.is_some() && self.won > self.refuted {
+            format!("Likely still needs {far} nodes, {end}, or with luck {low}, {soon}.")
+        } else {
+            format!("Likely still needs {far} nodes, {end}, if it can be won.")
+        };
+        text.push_str(&format!(
+            "\nChance of a win within {} nodes more: {}",
+            rough(self.horizon),
+            percent(self.won)
+        ));
+        if self.refuted >= 0.005 {
+            text.push_str(&format!(", of a refutation: {}", percent(self.refuted)));
+        }
+        text.push('.');
+        text
+    }
+}
+
+/// The nodes after which a share of the searches like one at `nodes` had won:
+/// `wins` has the shares each time that the nodes double, the last at the
+/// horizon, and between two of them the share grows evenly with the doublings.
+fn won_by(share: f64, wins: &[Value], nodes: u64, horizon: u64) -> Option<u64> {
+    let nodes = nodes.max(1) as f64;
+    let end = (1.0 + horizon as f64 / nodes).log2();
+    let (mut from, mut before) = (0.0, 0.0);
+    for (win, doublings) in wins.iter().filter_map(Value::as_f64).zip(1..) {
+        let to = f64::from(doublings).min(end);
+        if win >= share {
+            let at = from + (to - from) * (share - before) / (win - before);
+            return Some((nodes * (at.exp2() - 1.0)).round() as u64);
+        }
+        (from, before) = (to, win);
+    }
+    None
 }
 
 /// A chance in per cent, never none nor certain.
@@ -182,13 +299,15 @@ pub fn progress<P: Position + Clone>(
 
 /// A progress record as a status line, in `width` columns less one when
 /// given, the line's last plies dropped to fit and spaces after it to cover
-/// a longer one before. An estimate of what the search still needs comes
-/// before the root's numbers, which give way to it.
-pub fn status<P: Position + Clone>(
+/// a longer one before. An estimate of what the search still needs, in times
+/// at `speed` nodes a second, comes before the root's numbers, which give way
+/// to it.
+fn status<P: Position + Clone>(
     record: &Value,
     root: &P,
     attacker: Color,
     width: Option<usize>,
+    speed: f64,
 ) -> String {
     let number = |key: &str| record[key].as_u64().unwrap_or_default();
     let (numbers, plies) = progress(record, root, attacker);
@@ -199,19 +318,7 @@ pub fn status<P: Position + Clone>(
         short(number("rate")),
     );
     let room = width.map_or(usize::MAX, |width| width.saturating_sub(1));
-    let needs = needs(record).map(|needs| {
-        let mut text = match needs.left {
-            Some(left) => {
-                let seconds = left as f64 / number("rate").max(1) as f64;
-                format!("~{} left ({}), {}", rough(left), needs.range, long(seconds))
-            }
-            None => format!("over {} left", rough(needs.horizon)),
-        };
-        if needs.doubtful {
-            text.push_str(", maybe no win");
-        }
-        format!("{text:<NEEDS$}")
-    });
+    let needs = Needs::of(record, speed).map(|needs| format!("{:<NEEDS$}", needs.brief()));
     let estimated = needs.is_some();
     for part in needs.into_iter().chain([format!("{numbers:<NUMBERS$}")]) {
         if !estimated || text.len() + 2 + part.len() <= room {
@@ -239,12 +346,14 @@ pub fn status<P: Position + Clone>(
 /// Where status lines go, if anywhere, for `--progress` (`seconds`): every
 /// so many seconds, 0 for never, by default every second where standard
 /// error is a terminal, rewritten in place there, a line each elsewhere.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Status {
     pub every: Option<Duration>,
     /// Whether standard error is a terminal, whose width is read again for
     /// each line, as it may change.
     pub terminal: bool,
+    /// What the next status line comes after (`tell`).
+    news: Arc<Mutex<Option<String>>>,
 }
 
 impl Status {
@@ -254,16 +363,33 @@ impl Status {
             Some(seconds) => (seconds > 0.0).then(|| Duration::from_secs_f64(seconds)),
             None => terminal.then_some(Duration::from_secs(1)),
         };
-        Status { every, terminal }
+        Status {
+            every,
+            terminal,
+            ..Status::default()
+        }
+    }
+
+    /// Prints `news` before the next status line, unless `tell` comes again first:
+    /// shorter wins can follow each other within milliseconds.
+    pub fn tell(&self, news: String) {
+        *self.news.lock().unwrap() = Some(news);
     }
 
     /// Prints each progress record of a search of `root` for `attacker` as a
     /// status line.
     pub fn sink<P: Position + Clone + 'static>(&self, root: P, attacker: Color) -> ProgressSink {
-        let terminal = self.terminal;
+        let shown = self.clone();
+        let mut pace = Pace::default();
         Box::new(move |record| {
-            let width = terminal.then(columns);
-            let line = status(record, &root, attacker, width);
+            let news = shown.news.lock().unwrap().take();
+            if let Some(news) = news {
+                shown.clear();
+                let _ = writeln!(std::io::stderr(), "{news}");
+            }
+            let width = shown.terminal.then(columns);
+            let speed = pace.with(record["rate"].as_f64().unwrap_or_default());
+            let line = status(record, &root, attacker, width, speed);
             let mut stderr = std::io::stderr().lock();
             // Standard error that has gone takes nothing more.
             let _ = match width {
@@ -451,7 +577,9 @@ pub fn result<P: Position + Clone>(
             duration(found_ms),
             nodes(found_nodes)
         ));
-        if result["shortest"] == true && number("first_mate").is_some() {
+        if result["shortening"] == true {
+            text.push_str(" Looking for a shorter win.");
+        } else if result["shortest"] == true && number("first_mate").is_some() {
             text.push_str(" No shorter win exists.");
         }
         let line = plies(root, attacker, list("line"), &[]);
@@ -494,24 +622,10 @@ pub fn result<P: Position + Clone>(
                 number(disproof)
             ));
         }
-        if let Some(needs) = needs(result) {
-            let rate = number("nodes").unwrap_or_default() as f64
-                / number("ms").unwrap_or_default().max(1) as f64
-                * 1000.0;
-            let horizon = rough(needs.horizon);
-            text.push_str(&match needs.left {
-                Some(left) => format!(
-                    "\nLikely ends after {} nodes more, {} ({} in eight of ten such searches).",
-                    rough(left),
-                    long(left as f64 / rate.max(1.0)),
-                    needs.range,
-                ),
-                None => format!("\nLikely needs over {horizon} nodes more, if it can be won."),
-            });
-            text.push_str(&format!(
-                "\nChance of a win within {horizon} nodes more: {}.",
-                percent(needs.won)
-            ));
+        let ms = number("ms").unwrap_or_default().max(1) as f64;
+        let speed = number("nodes").unwrap_or_default() as f64 / ms * 1000.0;
+        if let Some(needs) = Needs::of(result, speed) {
+            text.push_str(&format!("\n{}", needs.say()));
         }
     }
     if let Some(checkpoint) = result["checkpoint"].as_str()
@@ -524,10 +638,10 @@ pub fn result<P: Position + Clone>(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
     use shakmaty::Color;
 
-    use super::{duration, long, progress, result, rough, short, status};
+    use super::{Pace, duration, long, progress, result, rough, short, status, won_by};
 
     #[test]
     fn counts_fit_five_characters() {
@@ -553,27 +667,62 @@ mod tests {
         assert_eq!(duration(99_949), "99.9 s");
         assert_eq!(duration(165_400), "165 s");
         let cases = [
-            (0, "0"),
-            (7, "7"),
-            (1_749, "1.7k"),
+            (0, "1"),
+            (7, "8"),
+            (1_749, "2k"),
             (99_600, "100k"),
-            (834_567, "830k"),
-            (4_149_999, "4.1M"),
-            (51_700_000, "52M"),
+            (834_567, "800k"),
+            (4_149_999, "4M"),
+            (51_700_000, "50M"),
+            (1_420_000_000, "1.5G"),
             (9_990_000_000, "10G"),
         ];
         for (n, text) in cases {
             assert_eq!(rough(n), text, "{n}");
         }
         let cases = [
-            (31.4, "31 s"),
-            (700.0, "12 min"),
+            (0.2, "1 s"),
+            (31.4, "30 s"),
+            (58.0, "1 min"),
+            (85.0, "1.5 min"),
+            (700.0, "10 min"),
+            (3_400.0, "1 h"),
             (18_000.0, "5 h"),
+            (81_000.0, "1 day"),
             (250_000.0, "3 days"),
         ];
         for (seconds, text) in cases {
             assert_eq!(long(seconds), text, "{seconds}");
         }
+    }
+
+    /// The marks of a win lie between two doublings of the nodes as its
+    /// chance does, and none past the horizon.
+    #[test]
+    fn finds_when_a_share_had_won() {
+        let wins = [0.0, 0.2, 0.6, 0.7].map(|chance| json!(chance));
+        let at = |share| won_by(share, &wins, 1000, 9000);
+        assert_eq!(at(0.1), Some(1828));
+        assert_eq!(at(0.2), Some(3000));
+        assert_eq!(at(0.6), Some(7000));
+        // The nodes double 3.3 times until the horizon.
+        assert_eq!(at(0.7), Some(9000));
+        assert_eq!(at(0.71), None);
+    }
+
+    /// One slow line hardly moves the average speed, a lasting change does.
+    #[test]
+    fn paces_by_the_lines_so_far() {
+        let mut pace = Pace::default();
+        assert!((pace.with(200.0) - 200.0).abs() < 1e-9);
+        for _ in 0..98 {
+            pace.with(200.0);
+        }
+        assert!((pace.with(100.0) - 198.0).abs() < 0.1);
+        for _ in 0..200 {
+            pace.with(100.0);
+        }
+        assert!(pace.with(100.0) < 112.0);
     }
 
     #[test]
@@ -598,45 +747,50 @@ mod tests {
             "disproof": 321, "peak": 17_246,
             "line": ["d5a5", "c1d2", "a5b6", "c3d5"], "open": [30, 2, 38, 7],
         });
-        let line = status(&record, &root, Color::White, None);
+        let line = |record: &Value, width| status(record, &root, Color::White, width, 181_234.0);
         assert_eq!(
-            line,
+            line(&record, None),
             " 88 s  16.0M nodes   181k/s  pn 16.0k (peak 17.2k)  4... Qa5 5. Bd2 (38 left) Qb6 \
              6. Nd5"
         );
-        let fitted = status(&record, &root, Color::White, Some(80));
+        let fitted = line(&record, Some(80));
         assert_eq!(fitted.len(), 79);
         assert_eq!(
             fitted.trim_end(),
             " 88 s  16.0M nodes   181k/s  pn 16.0k (peak 17.2k)  4... Qa5 5. Bd2 (38 left)"
         );
-        let narrow = status(&record, &root, Color::White, Some(20));
-        assert_eq!(narrow, " 88 s  16.0M nodes ");
+        assert_eq!(line(&record, Some(20)), " 88 s  16.0M nodes ");
         // What the search still needs comes first, then what has room.
         let mut told = record.clone();
         told["estimate"] = json!({
-            "low": 834_567, "left": 19_300_000, "high": 97_100_000, "horizon": 9_980_000_000u64,
+            "low": 834_567, "left": 19_300_000, "high": 97_100_000, "horizon": 9_983_987_655u64,
             "won": 0.98, "refuted": 0.01,
+            "wins": [0.1, 0.3, 0.5, 0.7, 0.9, 0.95, 0.97, 0.98, 0.98, 0.98],
         });
-        let line = status(&told, &root, Color::White, Some(80));
         assert_eq!(
-            line.trim_end(),
-            " 88 s  16.0M nodes   181k/s  ~19M left (830k-97M), 2 min   4... Qa5"
+            line(&told, Some(80)).trim_end(),
+            " 88 s  16.0M nodes   181k/s  15M-500M left, 1.5 min-50 min  4... Qa5"
         );
-        let line = status(&told, &root, Color::White, None);
-        assert!(line.contains("2 min   pn 16.0k (peak 17.2k)  4... Qa5 5. Bd2 (38 left) Qb6"));
-        for end in ["low", "left", "high"] {
-            told["estimate"][end] = json!(null);
-        }
-        told["estimate"]["won"] = json!(0.02);
-        let line = status(&told, &root, Color::White, Some(80));
-        assert!(
-            line.contains("  over 10G left, maybe no win   4... Qa5"),
-            "{line}"
-        );
+        assert!(line(&told, None).contains("pn 16.0k (peak 17.2k)  4... Qa5 5. Bd2 (38 left) Qb6"));
+        // A win that isn't sure to come, one that takes luck, and one that is
+        // less likely than a refutation.
+        let mut says = |wins: [f64; 10], refuted: f64, words: &str| {
+            told["estimate"]["wins"] = json!(wins);
+            told["estimate"]["won"] = json!(wins[9]);
+            told["estimate"]["refuted"] = json!(refuted);
+            let line = line(&told, Some(80));
+            assert!(line.contains(&format!("/s  {words}  ")), "{line}");
+        };
+        let likely = [0.1, 0.3, 0.5, 0.6, 0.7, 0.8, 0.8, 0.8, 0.8, 0.8];
+        says(likely, 0.0, "15M-10G+ left, 1.5 min-15 h+");
+        let luck = [0.0, 0.1, 0.2, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3];
+        says(luck, 0.2, "10G+ left, with luck 50M, 4 min");
+        says(luck, 0.4, "10G+ left, maybe no win");
+        says([0.02; 10], 0.0, "10G+ left, maybe no win");
+        says([0.02; 10], 0.9, "likely refuted in 800k-100M, 5 s-8 min");
         // A line that turns illegal stops there.
         let wrong = json!({ "line": ["d5a5", "e1e8"], "open": [1, 1] });
-        assert!(status(&wrong, &root, Color::White, None).ends_with("4... Qa5"));
+        assert!(line(&wrong, None).ends_with("4... Qa5"));
     }
 
     /// Results read as sentences: a win with its longest line and its
@@ -688,6 +842,16 @@ mod tests {
             "White mates in 7, shortened from 8, found in 97 ms and 3.3k nodes. \
              No shorter win exists."
         );
+        let meanwhile = json!({
+            "found": true, "mate": 7, "first_mate": 8, "mate_ms": 97, "mate_nodes": 3304,
+            "shortening": true, "line": ["f5e6", "h8h6"],
+        });
+        assert_eq!(
+            result(&meanwhile, &root, Color::White, None, "atomic"),
+            "White mates in 7, shortened from 8, found in 97 ms and 3.3k nodes. \
+             Looking for a shorter win.\n\
+             Longest line: 1. fxe6 Rh6"
+        );
         let at_once = json!({
             "found": true, "mate": 1, "first_mate_ms": 0, "nodes": 1, "ms": 0, "line": ["d1d7"],
         });
@@ -713,29 +877,49 @@ mod tests {
              The root's numbers: pn 16.0k, dn 3.2k."
         );
         let mut told = unproven.clone();
-        told["estimate"] = json!({
-            "low": 834_567, "left": 19_300_000, "high": null, "horizon": 9_998_000_000u64,
-            "won": 0.783, "refuted": 0.01,
-        });
-        let said = result(&told, &root, Color::White, None, "atomic");
-        assert!(
-            said.ends_with(
-                "dn 3.2k.\n\
-                 Likely ends after 19M nodes more, 2 min \
-                 (830k-over 10G in eight of ten such searches).\n\
-                 Chance of a win within 10G nodes more: 78%."
-            ),
-            "{said}"
+        let mut says = |wins: &[f64], refuted: f64, words: &str| {
+            told["estimate"] = json!({
+                "low": 834_567, "left": 19_300_000, "high": 97_100_000, "horizon": 9_998_000_000u64,
+                "won": wins.last(), "refuted": refuted, "wins": wins,
+            });
+            let said = result(&told, &root, Color::White, None, "atomic");
+            assert_eq!(said.split_once("dn 3.2k.\n").unwrap().1, words);
+        };
+        let sure = [
+            0.1, 0.3, 0.5, 0.7, 0.9, 0.95, 0.96, 0.97, 0.98, 0.99, 0.99, 0.99, 0.99,
+        ];
+        says(
+            &sure,
+            0.0,
+            "Likely still needs 2M-60M nodes, 10 s-6 min. \
+             Half of such searches had won after 15M more, 1.5 min.\n\
+             Chance of a win within 10G nodes more: 99%.",
         );
-        told["estimate"]["left"] = json!(null);
-        told["estimate"]["won"] = json!(0.002);
-        let said = result(&told, &root, Color::White, None, "atomic");
-        assert!(
-            said.ends_with(
-                "\nLikely needs over 10G nodes more, if it can be won.\n\
-                 Chance of a win within 10G nodes more: under 1%."
-            ),
-            "{said}"
+        says(
+            &sure.map(|chance| chance * 0.8),
+            0.02,
+            "Likely still needs 2M-over 10G nodes, 15 s-over 15 h. \
+             Half of such searches had won after 20M more, 2 min.\n\
+             Chance of a win within 10G nodes more: 79%, of a refutation: 2%.",
+        );
+        says(
+            &sure.map(|chance| chance * 0.2),
+            0.0,
+            "Likely still needs over 10G nodes, over 15 h, or with luck 15M, 1.5 min.\n\
+             Chance of a win within 10G nodes more: 20%.",
+        );
+        says(
+            &[0.002; 13],
+            0.3,
+            "Likely still needs over 10G nodes, over 15 h, if it can be won.\n\
+             Chance of a win within 10G nodes more: under 1%, of a refutation: 30%.",
+        );
+        says(
+            &[0.002; 13],
+            0.98,
+            "Likely refuted after 800k-100M nodes more, 5 s-10 min. \
+             Half of such searches had ended after 20M more, 2 min.\n\
+             Chance of a win within 10G nodes more: under 1%, of a refutation: 98%.",
         );
         let over = json!({ "found": false, "over": "variant_loss", "winner": "white" });
         let exploded =

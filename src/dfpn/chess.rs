@@ -213,9 +213,9 @@ impl<'a, R: Rules> Dfpn<'a, R> {
     }
 
     /// What the search's tables of distances tell of a position, for its side to
-    /// move.
-    pub fn distance(&self, pos: &R::Board) -> Option<crate::distances::Entry> {
-        R::Aid::distance(&self.var.aid, pos)
+    /// move, without the 50-move rule or by it.
+    pub fn distance(&self, pos: &R::Board, by_rule: bool) -> Option<crate::distances::Entry> {
+        R::Aid::distance(&self.var.aid, pos, by_rule)
     }
 
     /// Accepts only wins in at most `most` attacker moves, or of any length.
@@ -244,6 +244,18 @@ impl<'a, R: Rules> Dfpn<'a, R> {
     pub(super) fn credit(&mut self, pos: &R::Board, m: Move, attacking: bool) {
         let count = &mut self.var.history[usize::from(attacking)][pos.piece_to(m)];
         *count = count.saturating_add(1);
+    }
+
+    /// Whether the search leaves out this move of its root (`set_without`).
+    #[inline(always)]
+    fn left_out(&self, level: usize, m: Move) -> bool {
+        #[cfg(feature = "known")]
+        return level == 0 && self.without.contains(&m);
+        #[cfg(not(feature = "known"))]
+        {
+            let _ = (level, m);
+            false
+        }
     }
 
     /// Scores a position's moves into `children`, with `remaining` attacker
@@ -275,7 +287,7 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         let mover = pos.mover_for(attacking, last || group);
         let mut scratch = std::mem::take(&mut self.var.scratch);
         let held = self.list(pos, &mover, left, &mut scratch, |m| {
-            if R::Board::loses(&mover, m) {
+            if R::Board::loses(&mover, m) || self.left_out(level, m) {
                 Take::Skip
             } else if !((last || group) && R::Board::plain(&mover, m)) {
                 Take::List
@@ -396,7 +408,10 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         let mover = pos.mover_for(true, true);
         let mut scratch = std::mem::take(&mut self.var.scratch);
         self.list(pos, &mover, left, &mut scratch, |m| {
-            if R::Board::plain(&mover, m) && !R::Board::loses(&mover, m) {
+            if R::Board::plain(&mover, m)
+                && !R::Board::loses(&mover, m)
+                && !self.left_out(self.path.len(), m)
+            {
                 Take::List
             } else {
                 Take::Skip
@@ -577,7 +592,7 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         }
         let after = pos.after(m, hash);
         let attacking = after.turn() == self.attacker;
-        if self.exact && left < 16 && R::cannot_win_within(&after, self.attacker, left) {
+        if self.out_of_moves(&after, left) {
             return Value::DRAWN;
         }
         if !attacking && R::escapes(&after) {
@@ -616,6 +631,10 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         }
         if spent || after.cannot_win(self.attacker) {
             return Value::DRAWN;
+        }
+        #[cfg(feature = "known")]
+        if attacking && let Some(value) = self.external(hash, counter, left, || after.tag()) {
+            return value;
         }
         let mut moves = moves as u32;
         if attacking && let Some(kept) = R::kept(&after) {
@@ -697,13 +716,21 @@ impl<'a, R: Rules> Dfpn<'a, R> {
         }
     }
 
+    #[inline]
+    fn settled_proof(&self, pos: &R::Board) -> Option<Proof> {
+        let proof = R::Aid::proof(&self.var.aid, pos, pos.turn() == self.attacker);
+        #[cfg(feature = "known")]
+        let proof = self.or_external(pos, proof);
+        proof
+    }
+
     /// The proof of a position the attacker has won that is not kept: a
     /// finished game, or one the game's aid settles (`chess::Aid`).
     pub(crate) fn finished(&self, pos: &R::Board) -> Option<Proof> {
         let moves = pos.moves();
         match pos.ending(moves) {
             Ending::Won(winner) if winner == self.attacker => Some(Proof::FINISHED),
-            Ending::Open => R::Aid::proof(&self.var.aid, pos, pos.turn() == self.attacker),
+            Ending::Open => self.settled_proof(pos),
             _ => None,
         }
     }
@@ -891,7 +918,7 @@ where
             return Some((proof.length, proof.limit));
         }
         if K::ANTI
-            && let Some(proof) = R::Aid::proof(&self.var.aid, pos, true)
+            && let Some(proof) = self.settled_proof(pos)
             && proof.length <= remaining
             && proof.limit >= counter
         {
@@ -900,11 +927,7 @@ where
         if counter > LAST || *budget == 0 || remaining == 0 || self.on_line(pos.hash(), line) {
             return None;
         }
-        if K::ANTI
-            && self.exact
-            && remaining < 16
-            && pos.cannot_win_within(self.attacker, remaining)
-        {
+        if K::ANTI && self.out_of_moves(pos, remaining) {
             return None;
         }
         if !K::ANTI {
@@ -1000,11 +1023,7 @@ where
         if counter > LAST || self.on_line(pos.hash(), line) || pos.cannot_win(self.attacker) {
             return None;
         }
-        if K::ANTI
-            && self.exact
-            && remaining < 16
-            && pos.cannot_win_within(self.attacker, remaining)
-        {
+        if K::ANTI && self.out_of_moves(pos, remaining) {
             return None;
         }
         let mut length = 0u32;

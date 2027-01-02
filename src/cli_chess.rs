@@ -1,7 +1,7 @@
 //! `--variant chess`, `chess960`, `3check`, `crazyhouse` and `antichess`:
 //! provari's commands for standard chess and for the variants on its board,
-//! the attacker's forced wins (`provari::chess`), each guided by varifish's
-//! network for the game where `--network` names one, and with `--tablebases`
+//! the attacker's forced wins (`provari::chess`), guided by the game's
+//! network and, in chess, its proof model, and with `--tablebases`
 //! where the game has them.
 //! `--variant atomic-layer` is Atomic on that search and under these commands,
 //! with none of what Atomic's own search adds (`--variant atomic`, the
@@ -29,6 +29,7 @@ use provari::chess::format::Decides;
 use provari::chess::{Networks, Rules};
 use provari::dfpn::Dfpn;
 use provari::lines::Verdicts;
+use provari::model::ProofModel;
 use provari::nnue::{Evaluated, Network};
 use provari::tablebase::Syzygy;
 use provari::variant::{AtomicLayer, Chess, Chess960, Crazyhouse, ThreeCheck};
@@ -48,19 +49,29 @@ impl Commanded for AtomicLayer {
     }
 }
 
-/// Standard chess and Chess960 (sharing chess's network and Syzygy tables).
+/// Standard chess and Chess960 share the network, proof model and Syzygy tables.
 macro_rules! chess_tabled {
     ($($game:ty),*) => {$(
         impl Commanded for $game {
             type Inputs = (
                 Option<Network<<<Self as Networks>::Kind as Evaluated>::Net>>,
                 Option<Syzygy<shakmaty::Chess>>,
+                Option<ProofModel>,
             );
             const NETWORKED: bool = true;
+            const MODEL: Option<&'static str> = Some("chess-model");
             const TABLEBASES: bool = true;
 
             fn open(options: &Options) -> Result<Self::Inputs, String> {
-                let network = options.network.as_deref().map(Network::load).transpose()?;
+                let (network, model) = if let Some(path) = &options.model {
+                    let net = options.network.as_deref().ok_or("a chess model needs --network")?;
+                    let bytes = std::fs::read(net).map_err(|e| format!("{}: {e}", net.display()))?;
+                    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    let model = ProofModel::from_text(&text, &bytes)?;
+                    (Some(Network::from_bytes(&bytes)?), Some(model))
+                } else {
+                    (options.network.as_deref().map(Network::load).transpose()?, None)
+                };
                 let tables = options
                     .tablebases
                     .as_deref()
@@ -68,36 +79,36 @@ macro_rules! chess_tabled {
                         Syzygy::<shakmaty::Chess>::open(dir).map_err(|e| format!("tablebases: {e}"))
                     })
                     .transpose()?;
-                Ok((network, tables))
+                Ok((network, tables, model))
             }
 
-            fn equip<'a>(search: &mut Dfpn<'a, Self>, (network, tables): &'a Self::Inputs) {
+            fn equip<'a>(search: &mut Dfpn<'a, Self>, (network, tables, model): &'a Self::Inputs) {
                 if let Some(network) = network {
-                    search.aid().set_network(network);
+                    search.aid().set_guide(network, model.as_ref());
                 }
                 if let Some(tables) = tables {
                     search.aid().set_tablebase(tables);
                 }
             }
 
-            fn verdicts((_, tables): &Self::Inputs) -> Option<Box<Decides<'_, Self::Kind>>> {
+            fn verdicts((_, tables, _): &Self::Inputs) -> Option<Box<Decides<'_, Self::Kind>>> {
                 let tables = tables.as_ref()?;
                 Some(Box::new(|pos| tables.decides(pos)))
             }
 
-            fn verdict((_, tables): &Self::Inputs, pos: &Self::Pos) -> Option<bool> {
+            fn verdict((_, tables, _): &Self::Inputs, pos: &Self::Pos) -> Option<bool> {
                 Verdicts::verdict(&tables.as_ref(), pos)
             }
 
-            fn tablebase_move((_, tables): &Self::Inputs, pos: &Self::Pos) -> Option<shakmaty::Move> {
+            fn tablebase_move((_, tables, _): &Self::Inputs, pos: &Self::Pos) -> Option<shakmaty::Move> {
                 tables.as_ref()?.best_winning_move(pos)
             }
 
-            fn tablebase_pieces((_, tables): &Self::Inputs) -> u32 {
+            fn tablebase_pieces((_, tables, _): &Self::Inputs) -> u32 {
                 tables.as_ref().map_or(0, Syzygy::proof_pieces)
             }
 
-            fn tablebase_wdl_sha256((_, tables): &Self::Inputs) -> Result<String, String> {
+            fn tablebase_wdl_sha256((_, tables, _): &Self::Inputs) -> Result<String, String> {
                 tables
                     .as_ref()
                     .map_or_else(|| Ok(String::new()), Syzygy::wdl_fingerprint)
@@ -130,8 +141,7 @@ macro_rules! networked {
 chess_tabled!(Chess, Chess960);
 networked!(ThreeCheck, Crazyhouse);
 
-/// Antichess is guided by varifish's network for the game (`--network FILE`;
-/// in a program with the `antichess` feature Fairy-Stockfish's too), settles
+/// Antichess uses varifish's network for the game (`--network FILE`), settles
 /// positions from varibases' tables of distances to a win (`.dtw.vbt`), and
 /// probes Lichess's Syzygy WDL/DTZ tables (`.gtbw`/`.stbw`, `.gtbz`/`.stbz`),
 /// both passed via `--tablebases DIR[:DIR]`.
