@@ -591,7 +591,9 @@ for (const [game, fens] of Object.entries(GAMES)) {
       worker.postMessage({ id: at, type, ...payload });
     });
   await loadGame(ask, game);
-  const guide = files.network === undefined ? [] : ["--network", new URL(files.network, base).pathname];
+  const guide = ["network", "model"]
+    .filter((file) => files[file] !== undefined)
+    .flatMap((file) => [`--${file}`, new URL(files[file], base).pathname]);
   const budget = ["--nodes", String(nodes), "--memory", String(memory)];
   const theirs = (fen, ...more) => run("prove", fen, "--variant", game, "--json", ...budget, ...guide, ...more);
   /** Walks a longest line of the open proof, asking the page's view and `provari line` at each step. */

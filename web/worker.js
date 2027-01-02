@@ -104,11 +104,14 @@ function ok(reply) {
   return reply;
 }
 
-async function fetched(url) {
+/** The response to a request for `url`, which must not be an error. */
+async function okResponse(url) {
   const response = await fetch(url);
   if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
-  return new Uint8Array(await response.arrayBuffer());
+  return response;
 }
+
+const fetched = async (url) => new Uint8Array(await (await okResponse(url)).arrayBuffer());
 
 /**
  * The module at `url`, compiled as it downloads, so that browsers may keep
@@ -117,8 +120,7 @@ async function fetched(url) {
  * as WebAssembly, or the browser cannot compile a download.
  */
 async function compiled(url) {
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+  const response = await okResponse(url);
   const bytes = response
     .clone()
     .arrayBuffer()
@@ -134,36 +136,41 @@ async function compiled(url) {
 }
 
 /**
- * Fetches a large file, reporting its share received as `{loading: what,
- * share, bytes}` every tenth of a second: `bytes` is what crosses the network
- * (compressed, if the server compresses it), and the share counts the file
- * as received, against its size `total`.
+ * Fetches large files together, reporting the share of them all received as
+ * `{loading: what, share, bytes}` every tenth of a second: `bytes` is what
+ * crosses the network (compressed, if the server compresses it), and the
+ * share counts the files as received, against their size `total`.
  */
-async function fetchedWithProgress(url, what, total) {
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
-  const bytes = Number(response.headers.get("Content-Length")) || total;
-  const reader = response.body.getReader();
-  const chunks = [];
+async function fetchedWithProgress(urls, what, total) {
+  const responses = await Promise.all(urls.map(okResponse));
+  const lengths = responses.map((response) => Number(response.headers.get("Content-Length")));
+  const bytes = lengths.every((length) => length > 0) ? lengths.reduce((sum, length) => sum + length) : total;
   let received = 0;
   let reported = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    received += value.length;
-    if (performance.now() - reported > 100) {
-      reported = performance.now();
-      postMessage({ loading: what, share: total > 0 ? Math.min(1, received / total) : null, bytes });
+  const read = async (response) => {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let length = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      length += value.length;
+      received += value.length;
+      if (performance.now() - reported > 100) {
+        reported = performance.now();
+        postMessage({ loading: what, share: total > 0 ? Math.min(1, received / total) : null, bytes });
+      }
     }
-  }
-  const whole = new Uint8Array(received);
-  let offset = 0;
-  for (const chunk of chunks) {
-    whole.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return whole;
+    const whole = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of chunks) {
+      whole.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return whole;
+  };
+  return Promise.all(responses.map(read));
 }
 
 /** The pages of memory the module takes at least, from its import of it. */
@@ -507,12 +514,12 @@ function tables() {
 
 /**
  * Loads the module and, for a search, its game's files from the build's
- * manifest (`games`): the game's network, and Atomic's model and tables, the
- * tables while the network downloads; other requests wait for the tables only
- * where they need them. Files are named after their contents, so that
- * browsers never mix two builds, and the tables after theirs, in a folder of
- * their own (`tables_folder`); a network may be another build's file, named
- * from this one's folder.
+ * manifest (`games`): the game's network with the model that belongs to it,
+ * if any, and Atomic's tables while they download; other requests wait for
+ * the tables only where they need them. Files are named after their contents,
+ * so that browsers never mix two builds, and the tables after theirs, in a
+ * folder of their own (`tables_folder`); a network may be another build's
+ * file, named from this one's folder.
  */
 async function load({ base, manifest, game = "atomic", search, stop }) {
   const started = performance.now();
@@ -550,10 +557,12 @@ async function load({ base, manifest, game = "atomic", search, stop }) {
   opened.catch(() => {});
   if (files.network !== undefined) {
     postMessage({ loading: "network" });
-    const network = await fetchedWithProgress(base + files.network, "network", files.network_bytes ?? 0);
+    const names = [files.network, files.model].filter((name) => name !== undefined);
+    const total = (files.network_bytes ?? 0) + (files.model_bytes ?? 0);
+    const [network, model] = await fetchedWithProgress(names.map((name) => base + name), "network", total);
     ok(json(provari.load_network(...put(encoder.encode(game)), ...put(network))));
+    if (model !== undefined) ok(json(provari.load_model(...put(encoder.encode(game)), ...put(model))));
   }
-  if (files.model !== undefined) ok(json(provari.load_model(...put(await fetched(base + files.model)))));
   if (tablesAt.names.length > 0) postMessage({ loading: "tablebases" });
   const pieces = await opened;
   return { result: { pieces, build, channel, ms: Math.round(performance.now() - started) } };

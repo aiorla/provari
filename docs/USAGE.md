@@ -469,21 +469,22 @@ Atomic by default) and the files the build gives it:
 
 ```sh
 web/build.sh --network atomic=data/network-78e9ca352d8f.nnue \
-    --model data/model-cc0903776669.json --tablebases DIR \
-    --network chess=nets/chess-36f9fbc7c134.nnue \
-    --network chess960=nets/chess-36f9fbc7c134.nnue \
+    --model atomic=data/model-cc0903776669.json --tablebases DIR \
+    --network chess=data/chess-ed0602447c77.nnue \
+    --model chess=data/chess-model-f4facdda50f4.json \
+    --network chess960=data/chess-ed0602447c77.nnue \
+    --model chess960=data/chess-model-f4facdda50f4.json \
     --network 3check=data/3check-ae396b7e8123.nnue \
     --network crazyhouse=data/crazyhouse-b39a7a9b9831.nnue \
     --network antichess=data/antichess-f0223e0d8dbd.nnue \
     [--share DIR]... [OUT]
 ```
 
-The browser uses Atomic's pair and the 3–4 piece Atomic tables in DIR.
-The worker fetches the tables when a proof or search first needs them.
-For chess and Chess960 this example uses Stockfish's playing network from
-[varifish's networks release](https://github.com/aiorla/varifish/releases/download/networks/chess-36f9fbc7c134.nnue)
-in `nets/`, shared with Analyse. Only Atomic takes a model in the browser.
-The other files in `data/` come from `data/fetch.sh`. A game without a network is searched without one. With `--share DIR`,
+The files in `data/` come from `data/fetch.sh`, and the build takes the 3–4
+piece Atomic tables in DIR. A model belongs to its game's network, and chess
+and Chess960 share their pair. A search's worker fetches its game's network and
+model when it starts, and the tables when a proof or search first needs them.
+A game without a network is searched without one. With `--share DIR`,
 a folder served beside the build's (varifish's build for a game, say), a
 file whose bytes are already there is named there rather than copied, so
 that a browser fetches it once for both. `manifest.json`

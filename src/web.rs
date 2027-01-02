@@ -12,9 +12,9 @@
 //! a request's `variant`, Atomic's by default. A worker loads what its game
 //! needs once: for Atomic the network, the model and the tables to prove
 //! positions, and the tables alone to show positions, open proofs and check
-//! them; for chess, Chess960 (chess's network), Three-check, Crazyhouse and
-//! Antichess, varifish's network for the game, whose
-//! search it guides once loaded, as `--network` does. A search's other
+//! them; for chess and Chess960 the network that they share and its model;
+//! for Three-check, Crazyhouse and Antichess varifish's network for the game.
+//! They guide the search once loaded, as `--network` and `--model` do. A search's other
 //! threads each run in a worker of their own on this module's memory, which
 //! the page's worker starts before the search spawns them (`web/worker.js`).
 //! That worker is busy until the search ends, so a page that browses while
@@ -41,7 +41,7 @@ use crate::chess::{Game, Networks, Rules, check, listed, move_to_uci};
 use crate::clock::Instant;
 use crate::dfpn::{self, Dfpn, Guide};
 use crate::lines::{self, Verdicts};
-use crate::model::Model;
+use crate::model::{Model, ProofModel};
 use crate::nnue::{Evaluated, Network};
 use crate::tablebase::{Memory, Tablebase, Verdict};
 use crate::variant;
@@ -60,7 +60,8 @@ unsafe extern "C" {
 type Whole<G> = Network<<<G as Networks>::Kind as Evaluated>::Net>;
 
 /// What a worker loads once: Atomic's network, model and tables (apart for
-/// the checker), and the other games' networks (Chess and Chess960 share one).
+/// the checker), and the other games' networks (Chess and Chess960 share one,
+/// with its model).
 #[derive(Default)]
 struct Inputs {
     network: Option<Network>,
@@ -68,6 +69,7 @@ struct Inputs {
     tables: Option<Tablebase>,
     checker_tables: Option<shakmaty_syzygy::Tablebase<Atomic>>,
     chess: Option<Whole<variant::Chess>>,
+    proof: Option<ProofModel>,
     three_check: Option<Whole<variant::ThreeCheck>>,
     crazyhouse: Option<Whole<variant::Crazyhouse>>,
     antichess: Option<crate::antichess::aid::Guide>,
@@ -180,7 +182,7 @@ macro_rules! public_games {
                     inputs: &'a Inputs,
                 ) -> Result<(), TryReserveError> {
                     if let Some(network) = &inputs.$field {
-                        search.aid().set_network(network);
+                        search.aid().set_guide(network, inputs.proof.as_ref());
                     }
                     Ok(())
                 }
@@ -226,23 +228,35 @@ pub unsafe extern "C" fn load_network(
     }))
 }
 
-/// Loads Atomic's provability model from its file's text.
+/// Loads the model that belongs to a game's network, from its file's text:
+/// Atomic's provability model, or the proof model of chess and Chess960. The
+/// build has compared the pair (`web/build.sh`).
 ///
 /// # Safety
 ///
-/// As `input`.
+/// As `input`, for both the game's name and the text.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn load_model(ptr: *mut u8, len: usize) -> u64 {
+pub unsafe extern "C" fn load_model(
+    name_ptr: *mut u8,
+    name_len: usize,
+    ptr: *mut u8,
+    len: usize,
+) -> u64 {
     // SAFETY: as the caller promises.
-    let bytes = unsafe { input(ptr, len) };
-    answer(
-        text(bytes)
-            .and_then(|text| Model::from_text(&text))
-            .map(|model| {
-                STATE.with_borrow_mut(|state| state.inputs.model = Some(model));
-                json!({ "ok": true })
-            }),
-    )
+    let (name, bytes) = unsafe { (input(name_ptr, name_len), input(ptr, len)) };
+    answer(text(name).and_then(|name| {
+        let file = text(bytes)?;
+        STATE.with_borrow_mut(|State { inputs, .. }| {
+            match name.as_str() {
+                variant::Atomic::NAME => inputs.model = Some(Model::from_text(&file)?),
+                variant::Chess::NAME | variant::Chess960::NAME => {
+                    inputs.proof = Some(ProofModel::from_text(&file, None)?);
+                }
+                other => return Err(format!("provari has no model for {other}")),
+            }
+            Ok(json!({ "ok": true }))
+        })
+    }))
 }
 
 /// Adds one of Atomic's tablebase files, named as on disk; `open_tables`

@@ -4,16 +4,18 @@
 # one shared memory, which a page has only when cross-origin isolated (served
 # with `Cross-Origin-Opener-Policy: same-origin` and
 # `Cross-Origin-Embedder-Policy: require-corp`), and the data the worker
-# loads for its game: Atomic's network and model and the 3-4 piece tables of
-# wins and losses from the tablebases given, if any (1.2 MB, where the
-# 5-piece ones take 0.4 GB), and varifish's network for each other game
-# given. Into web/dist, or into the directory given.
+# loads for its game: its network and model, those given, and for Atomic the
+# 3-4 piece tables of wins and losses from the tablebases given, if any
+# (1.2 MB, where the 5-piece ones take 0.4 GB). Into web/dist, or into the
+# directory given.
 #
-# --network GAME=FILE gives a game's network: provari's own for `atomic`, or
-# varifish's for `chess`, `3check`, `crazyhouse` or `antichess`, as its
-# releases carry it, and chess's for `chess960`; --model FILE gives Atomic's
-# provability model, which belongs to its network. A game without a network is
-# searched without one.
+# --network GAME=FILE gives a game's network: provari's own for `atomic` and
+# for `chess` and `chess960`, which share one, or varifish's for `3check`,
+# `crazyhouse` or `antichess`, as its releases carry it. --model GAME=FILE
+# gives the model that belongs to the network of `atomic`, `chess` or
+# `chess960`; without a game it is Atomic's. Chess and Chess960 also take a
+# network without a model, as Stockfish's. A game without a network is searched
+# without one.
 #
 # With --share DIR, a folder served beside the one built (another engine's
 # build, as varifish's for a game), a file whose bytes that folder already
@@ -26,11 +28,11 @@
 # beside it, and the tables are in a folder named after theirs, so that
 # browsers may keep them all; manifest.json names them, each game's under
 # `games`, and a page fetches it fresh.
-# Usage: web/build.sh [--network GAME=FILE]... [--model FILE] [--tablebases DIR]
-#   [--share DIR]... [OUT]
+# Usage: web/build.sh [--network GAME=FILE]... [--model GAME=FILE]...
+#   [--tablebases DIR] [--share DIR]... [OUT]
 set -e
 usage() {
-  echo "usage: web/build.sh [--network GAME=FILE]... [--model FILE] [--tablebases DIR] [--share DIR]... [OUT]" >&2
+  echo "usage: web/build.sh [--network GAME=FILE]... [--model GAME=FILE]... [--tablebases DIR] [--share DIR]... [OUT]" >&2
   exit 2
 }
 # Paths given are taken from where the script is called.
@@ -42,9 +44,10 @@ absolute() {
 }
 # The games the module proves, as `--variant` names them.
 games="atomic chess chess960 3check crazyhouse antichess"
+# Those whose network can have a model.
+modelled="atomic chess chess960"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-model=
 tablebases=
 shares=
 out=
@@ -65,11 +68,32 @@ while [ $# -gt 0 ]; do
       absolute "$file" > "$work/network-$game"
       shift
       ;;
-    --model | --tablebases | --share)
+    --model)
+      [ $# -gt 1 ] || usage
+      game=${2%%=*}
+      file=${2#*=}
+      case " $games " in
+        *" $game "*) [ "$file" != "$2" ] || usage ;;
+        *)
+          game=atomic
+          file=$2
+          ;;
+      esac
+      case " $modelled " in
+        *" $game "*) ;;
+        *)
+          echo "--model is for one of: $modelled" >&2
+          exit 2
+          ;;
+      esac
+      [ -n "$file" ] || usage
+      absolute "$file" > "$work/model-$game"
+      shift
+      ;;
+    --tablebases | --share)
       [ $# -gt 1 ] || usage
       path=$(absolute "$2")
       case $1 in
-        --model) model=$path ;;
         --tablebases) tablebases=$path ;;
         --share) shares="$shares ${path%/}" ;;
       esac
@@ -84,15 +108,17 @@ cd "$(dirname "$0")/.."
 out=${out:-$PWD/web/dist}
 out=${out%/}
 for game in $games; do
-  if [ -f "$work/network-$game" ] && [ ! -f "$(cat "$work/network-$game")" ]; then
-    echo "no such file: $(cat "$work/network-$game")" >&2
+  for given in "$work/network-$game" "$work/model-$game"; do
+    if [ -f "$given" ] && [ ! -f "$(cat "$given")" ]; then
+      echo "no such file: $(cat "$given")" >&2
+      exit 1
+    fi
+  done
+  if [ -f "$work/model-$game" ] && [ ! -f "$work/network-$game" ]; then
+    echo "--model $game=FILE needs its network too: --network $game=FILE" >&2
     exit 1
   fi
 done
-if [ -n "$model" ] && { [ ! -f "$model" ] || [ ! -f "$work/network-atomic" ]; }; then
-  echo "--model needs its file and Atomic's network (--network atomic=FILE)" >&2
-  exit 1
-fi
 if [ -n "$tablebases" ] && [ ! -d "$tablebases" ]; then
   echo "no such directory: $tablebases" >&2
   exit 1
@@ -112,15 +138,18 @@ else
   echo "needs sha256sum or shasum" >&2
   exit 1
 fi
-# A model that names its network's SHA-256 belongs to that one alone. The page
-# loads the two without comparing them.
-if [ -n "$model" ]; then
+# A model names its network's SHA-256, which only Atomic's older ones lack, and
+# belongs to that one alone. The page loads the two without comparing them.
+for game in $modelled; do
+  [ -f "$work/model-$game" ] || continue
+  model=$(cat "$work/model-$game")
+  network=$(cat "$work/network-$game")
   own=$(sed -n 's/.*"network_sha256": *"\([0-9a-f]*\)".*/\1/p' "$model")
-  if [ -n "$own" ] && [ "$own" != "$(sha256 "$(cat "$work/network-atomic")")" ]; then
-    echo "$model belongs to another network than $(cat "$work/network-atomic")" >&2
+  if [ "$own" != "$(sha256 "$network")" ] && [ "$game$own" != atomic ]; then
+    echo "$model belongs to another network than $network" >&2
     exit 1
   fi
-fi
+done
 target=wasm32-wasip1-threads
 sysroot=$(rustc --print sysroot)
 # WASI's start for a library, which Rust links into it: the worker calls its
@@ -165,8 +194,8 @@ for share in $shares; do
 done
 # Copies a file under its name with a digest of its contents, with a gzipped
 # copy beside it for servers that send it compressed, and prints the name. A
-# file already copied, as one network given for two games (chess's for
-# Chess960), is named again without a second copy.
+# file already copied, as the network and the model that chess and Chess960
+# share, is named again without a second copy.
 named() {
   digest=$(sha256 "$1" | cut -c1-12)
   if [ ! -f "$out/$2-$digest.$3" ]; then
@@ -212,21 +241,23 @@ if [ -n "$tablebases" ]; then
     LC_ALL=C sort | sha256 - | cut -c1-12)
   mv "$out/tables" "$out/$folder"
 fi
-# Each game's files: its network, with its size as a page receives it,
-# decompressed, for its progress, and Atomic's model and tables.
+# A file's size as a page receives it, decompressed, for its progress.
+size() { wc -c < "$1" | tr -d ' '; }
+# Each game's files: its network, its model, and Atomic's tables.
 entries=
 for game in $games; do
   entry=
   if [ -f "$work/network-$game" ]; then
     file=$(cat "$work/network-$game")
     network=$(placed "$file" network nnue)
-    bytes=$(wc -c < "$file" | tr -d ' ')
-    entry="\"network\": \"$network\", \"network_bytes\": $bytes"
+    entry="\"network\": \"$network\", \"network_bytes\": $(size "$file")"
+  fi
+  if [ -f "$work/model-$game" ]; then
+    file=$(cat "$work/model-$game")
+    model=$(placed "$file" model json)
+    entry="$entry, \"model\": \"$model\", \"model_bytes\": $(size "$file")"
   fi
   if [ "$game" = atomic ]; then
-    if [ -n "$model" ]; then
-      entry="$entry${entry:+, }\"model\": \"$(placed "$model" model json)\""
-    fi
     entry="$entry${entry:+, }\"tables_folder\": \"$folder\", \"tables\": [$tables]"
   fi
   entries="$entries${entries:+, }\"$game\": {$entry}"

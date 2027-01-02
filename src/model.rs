@@ -340,12 +340,15 @@ impl ProofModel {
         .to_string()
     }
 
-    pub fn from_text(text: &str, network: &[u8]) -> Result<Self, String> {
+    /// Reads a model's file and refuses any `network`, by its file's bytes,
+    /// but the one that it names. Without one the caller answers for the pair,
+    /// as the browser build does, which has compared them.
+    pub fn from_text(text: &str, network: Option<&[u8]>) -> Result<Self, String> {
         let file: Value = serde_json::from_str(text).map_err(|e| format!("model: {e}"))?;
         if file["target"] != "chess-log2-proof-v1" {
             return Err("expected a chess proof-number model".into());
         }
-        if file["network_sha256"] != fingerprint(network) {
+        if network.is_some_and(|network| file["network_sha256"] != fingerprint(network)) {
             return Err("the chess model needs its matching --network".into());
         }
         let (shares, include_forced) = Self::correction(&file["correction"])?;
@@ -561,14 +564,16 @@ mod tests {
             let layers = serde_json::json!({"stacks": stacks, "weights": to_base64(&weights)});
             ProofModel::file(layers, b"first")
         };
-        assert!(ProofModel::from_text(&file(&stacks), b"first").is_err());
+        assert!(ProofModel::from_text(&file(&stacks), None).is_err());
         stacks.fill(Some(0));
         let good = file(&stacks);
-        let model = ProofModel::from_text(&good, b"first").unwrap();
-        assert_eq!(model.shares, [0.25; 2]);
-        assert!(!model.include_forced);
-        assert!(ProofModel::from_text(&good, b"other").is_err());
-        assert!(ProofModel::from_text("{}", b"first").is_err());
+        for network in [None, Some(&b"first"[..])] {
+            let model = ProofModel::from_text(&good, network).unwrap();
+            assert_eq!(model.shares, [0.25; 2]);
+            assert!(!model.include_forced);
+        }
+        assert!(ProofModel::from_text(&good, Some(b"other")).is_err());
+        assert!(ProofModel::from_text("{}", None).is_err());
         assert_eq!(ProofModel::log_proof(600, true), ProofModel::CENTER - 1.0);
         assert_eq!(ProofModel::log_proof(600, false), ProofModel::CENTER + 1.0);
     }

@@ -97,8 +97,8 @@ With [Rust](https://rustup.rs), run `cargo build --release` and
   and [varifish], both based on [Stockfish] (Copyright (C) 2004-2026
   The Stockfish developers).
 - Standard chess and Chess960 use Stockfish’s NNUE, originally trained on
-  [Leela Chess Zero data][lc0] under the [ODbL]. For native searches,
-  provari teaches it further on proof numbers from its own searches.
+  [Leela Chess Zero data][lc0] under the [ODbL], which provari taught further
+  on proof numbers from its own searches.
 - Atomic’s network is varifish’s, taught further on positions from provari’s
   own searches. varifish trained it on self-play data labelled by networks
   derived from Belzedar’s `atomic_run3b_e202_l05`.

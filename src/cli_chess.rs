@@ -67,7 +67,7 @@ macro_rules! chess_tabled {
                     let net = options.network.as_deref().ok_or("a chess model needs --network")?;
                     let bytes = std::fs::read(net).map_err(|e| format!("{}: {e}", net.display()))?;
                     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-                    let model = ProofModel::from_text(&text, &bytes)?;
+                    let model = ProofModel::from_text(&text, Some(&bytes))?;
                     (Some(Network::from_bytes(&bytes)?), Some(model))
                 } else {
                     (options.network.as_deref().map(Network::load).transpose()?, None)
